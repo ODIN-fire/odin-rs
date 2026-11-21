@@ -108,7 +108,7 @@ impl<I,U,M> NexradActor<I,U,M> where I: DataRefAction<NexradStore>, U: DataRefAc
                     info!("restored {} cached NEXRAD mosaics", store.mosaics.len());
                     self.mosaic_builder = Some( Arc::new( std::sync::Mutex::new( builder)));
                 }
-                Err(e) => warn!("NEXRAD mosaic disabled: {e}")
+                Err(e) => { warn!("NEXRAD mosaic disabled: {e}"); odin_common::report_config_error( format!("NEXRAD mosaic disabled: {e}")); }
             }
         }
         self.init_action.execute( &store).await;
@@ -223,7 +223,10 @@ impl_actor! { match msg for Actor<NexradActor<I,U,M>, NexradActorMsg>
 
     _Start_ => cont! {
         let hself = self.hself.clone();
-        if let Err(e) = self.start( hself).await { error!("failed to start NEXRAD import: {e}") }
+        if let Err(e) = self.start( hself).await {
+            error!("failed to start NEXRAD import: {e}");
+            odin_common::report_config_error( format!("failed to start NEXRAD import: {e}"));
+        }
     }
 
     _Terminate_ => stop! {

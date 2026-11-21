@@ -289,7 +289,7 @@ way to deal with the intrinsic race condition between connection requests and ex
 implementations of `data_available()` and `init_connection()` share common code which should be factored out into separate functions.
 There is a prominent exception to this symmetry rule. If the `SpaService` uses several *DataActors* and clients have to get a list of 
 entities (e.g. satellites) they can expect data for then this list will be sent only - and un-conditionally - by `init_connection()` 
-(e.g. see `odin_goesr::goesr_service::GoesrHotspotService` or `odin_orbital::hotspot_service::OrbitalHotspotService`).
+(e.g. see `odin_goesr::goesr_service::GoesrService` or `odin_orbital::hotspot_service::OrbitalHotspotService`).
 
 This leaves us with data updates, which are always initiated by the *DataActor*. When its internal data model changes the *DataActor*
 executes a `DataAction` that is stored in one of its fields which is set from the actor system instantiation site (`main()`) to an

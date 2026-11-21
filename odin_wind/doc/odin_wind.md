@@ -252,7 +252,7 @@ WindConfig(
     wind_height: 10, // above ground in meters
 
     //dem: Server("http://localhost:9019"),
-    dem: File("$ODIN_ROOT/data/3dep13-conus-i16/3dep13-conus-i16.vrt"),
+    dem: File("$ODIN_ROOT/data/odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt"),
     dem_res: 25.0, // pixel size in meters
 )
 ```

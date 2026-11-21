@@ -66,8 +66,10 @@ pub use live_importer::*;
 pub mod goesr_service;
 pub use goesr_service::*;
 
-mod geo;
+pub mod geo;
 use geo::{GoesrBoundingBox, GoesrProjection, get_bounds};
+
+pub mod geo_clr;
 
 define_load_config! {}
 define_load_asset! {}

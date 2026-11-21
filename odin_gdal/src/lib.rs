@@ -55,7 +55,7 @@ use gdal_sys::{self,
 };
 use geo::{Coord, Rect};
 
-use odin_build::pkg_cache_dir;
+use odin_build::{pkg_cache_dir, define_load_config};
 use odin_common::{
     BoundingBox, IndexBounds2D,
     fs::{existing_non_empty_file_from_path,get_filename_extension},
@@ -104,10 +104,60 @@ lazy_static! {
 /// use this to protect non-threadsafe GDAL operations
 static GLOB_GDAL_MUTEX: Mutex<usize> = Mutex::new(0);
 
+define_load_config!{}
+
+/// process wide GDAL settings (`gdal.ron`), which are applied when this crate is loaded (before `main`)
+#[derive(serde::Deserialize,Debug,Clone,Default)]
+pub struct GdalConfig {
+    /// max size of the GDAL raster block cache (`GDAL_CACHEMAX`). None keeps the GDAL default (5% of RAM). Note the
+    /// cache holds blocks of all open datasets (e.g. tiles of written GeoTIFFs until they are closed), i.e. large
+    /// caches can cause memory spikes in servers
+    #[serde(default)]
+    pub cache_max: Option<GdalCacheMax>,
+}
+
+/// GDAL block cache size specification
+#[derive(serde::Deserialize,Debug,Clone,Copy,PartialEq)]
+pub enum GdalCacheMax {
+    Mb(u64),      // absolute size in megabytes
+    Percent(f64), // percentage of physical RAM
+}
+
+impl GdalCacheMax {
+    /// the GDAL_CACHEMAX config option value (GDAL interprets values below 100000 as megabytes, otherwise as bytes)
+    pub fn spec (&self)->String {
+        match self {
+            GdalCacheMax::Mb(mb) => if *mb < 100_000 { mb.to_string() } else { (mb * 1024 * 1024).to_string() },
+            GdalCacheMax::Percent(p) => format!("{}%", p.clamp( 0.0, 100.0))
+        }
+    }
+}
+
+/// apply a GdalConfig. An explicit GDAL_CACHEMAX environment variable takes precedence over the config value. This
+/// has to be called before GDAL allocates its block cache, i.e. before any raster IO (normally it is called from our
+/// crate initializer)
+pub fn apply_gdal_config (config: &GdalConfig) {
+    if let Some(cache_max) = &config.cache_max {
+        if std::env::var("GDAL_CACHEMAX").is_err() {
+            if let Err(e) = gdal::config::set_config_option( "GDAL_CACHEMAX", &cache_max.spec()) {
+                odin_common::report_config_error( format!("failed to set GDAL_CACHEMAX to {}: {e}", cache_max.spec()));
+            }
+        }
+    }
+}
+
 #[constructor(0)]
 extern "C" fn _initialize_gdal() {
-    //println!("setting GDAL error handler");
     gdal::config::set_error_handler(no_error_output);
+
+    // gdal.ron is optional, but if there is one it has to be valid. Panics would abort the process (we are not in main yet)
+    let res = std::panic::catch_unwind( || load_config::<GdalConfig>( "gdal.ron"));
+    match res {
+        Ok(Ok(config)) => apply_gdal_config( &config),
+        Ok(Err(odin_build::OdinBuildError::ResourceNotFoundError(_))) => {}
+        Ok(Err(e)) => odin_common::report_config_error( format!("invalid gdal.ron: {e}")),
+        Err(_) => odin_common::report_config_error( "loading gdal.ron failed"),
+    }
 }
 
 fn no_error_output (cpl_et: CplErrType, ec: i32, msg: &str) {}
@@ -789,6 +839,8 @@ pub fn unset_band_statistics (band: &mut RasterBand)->Result<()> {
     Ok(())
 }
 
+/// the linear range of a (1-dimensional, equidistant) coordinate variable such as the `x` and `y` scan angles of
+/// GOES-R netCDF files, computed from the first and last value (with band scale and offset applied)
 pub fn get_linear_range<T> (ds: &Dataset, band_index: usize)->Result<LinearRange<f64>>
     where T: GdalValueType + Into<f64> + Sub<Output=T>
 {
@@ -806,7 +858,7 @@ pub fn get_linear_range<T> (ds: &Dataset, band_index: usize)->Result<LinearRange
     band.read_into_slice( ((n-1) as isize, 0isize), (1,1), (1,1), &mut data, None)?;
     let last = data[0].into() * scale + offset;
 
-    let inc = (last - first) / (n as f64);
+    let inc = if n > 1 { (last - first) / ((n - 1) as f64) } else { 0.0 }; // n values span n-1 increments
 
     Ok( LinearRange::new( first, inc, n) )
 }

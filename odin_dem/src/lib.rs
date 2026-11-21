@@ -294,9 +294,19 @@ pub async fn query_res_dem (base_url: &str, bbox: &BoundingBox<f64>, srs: DemSRS
 /// get heights (in meters) for a slice of (lon,lat) positions (in degrees)
 /// use sub_no_data to specify optional NoData value (which likely is stored in the DEM as a large negative value)
 pub fn get_dem_heights (vrt_file: impl AsRef<Path>, sub_no_data: Option<f64>, pts: &[(f64,f64)]) -> Result<Vec<f64>>  {
-    let vrt_path = vrt_file.as_ref();
-    vrt_path.try_exists()?;
+    check_dem_file( vrt_file.as_ref())?;
     Ok( odin_gdal::get_values_for_vrt_positions( vrt_file, 1, sub_no_data, pts)? )
+}
+
+/// check that a local DEM file exists. A missing file is a configuration error, which is reported on the console
+pub fn check_dem_file (path: &Path)->Result<()> {
+    if path.is_file() {
+        Ok(())
+    } else {
+        let msg = format!("DEM file {path:?} does not exist");
+        odin_common::report_config_error( &msg);
+        Err( op_failed( msg))
+    }
 }
 
 pub async fn query_dem_heights (base_url: &str, no_data: Option<f64>, pts: &[(f64,f64)]) -> Result<Vec<f64>> {
@@ -328,6 +338,15 @@ pub enum DemSource {
 }
 
 impl DemSource {
+    /// check if this source is usable (local files exist). Failures are configuration errors that are reported on the
+    /// console. Clients should call this when they are initialized so that config errors are reported early
+    pub fn check (&self)->Result<()> {
+        match self {
+            DemSource::Server(_) => Ok(()),
+            DemSource::File(path) => check_dem_file( &path.0)
+        }
+    }
+
     pub async fn get_heights (&self, no_data: Option<f64>, locations: &[(f64,f64)]) -> Result<Vec<f64>> {
         match self {
             DemSource::Server(url) => {

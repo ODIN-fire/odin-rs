@@ -19,6 +19,8 @@
 //! it according to the requested WMS style:
 //!  - "cmap" : categorical (8 or 16 bit integer) data with a value lookup table from a data source specific color map
 //!  - "alpha": continuous (integer or float) data with a single (requested) color and the value mapped to the alpha channel
+//!  - "rgba" : pre-rendered RGB(A) byte imagery (e.g. satellite images), warped with bilinear resampling from the
+//!    dataset overview level that matches the requested resolution
 //! Nodata pixels are rendered with a (requested) nodata color. This does not require any derived data products.
 //!
 //! This module provides the generic parts (request parsing, layer configuration, rendering, caching and the request
@@ -254,6 +256,9 @@ pub enum WmsStyleConfig {
     /// continuous data mapped to the alpha channel of a single color. The value range \[min,max\] can be overridden by
     /// the vendor specific VRANGE=min,max GetMap parameter, the color is set with the vendor specific COLOR=RRGGBB parameter
     Alpha { min: f64, max: f64 },
+    /// pre-rendered 8 bit RGB or RGBA imagery (bands 1-3 are red, green, blue and the optional band 4 is alpha). Images
+    /// are rendered from the overview level that matches the requested resolution (datasets should have overviews)
+    Rgba,
 }
 
 /// the runtime representation of a configured WMS layer
@@ -286,6 +291,7 @@ pub struct WmsStyle {
 pub enum Colorizer {
     Lut { lut: ValueLut, entries: Vec<CmapEntry> },
     Alpha { min: f64, max: f64 },
+    Rgba,
 }
 
 impl WmsLayer {
@@ -312,6 +318,12 @@ impl WmsLayer {
                 }
                 WmsStyleConfig::Alpha{min,max} => {
                     WmsStyle { name: "alpha", title: "value mapped to alpha channel of COLOR", colorizer: Colorizer::Alpha{ min: *min, max: *max } }
+                }
+                WmsStyleConfig::Rgba => {
+                    if band.band_type() != GdalDataType::UInt8 || ds.raster_count() < 3 {
+                        return Err( misc_error( format!("rgba style requires 3 or 4 byte bands in layer {}", config.name)))
+                    }
+                    WmsStyle { name: "rgba", title: "RGB(A) image", colorizer: Colorizer::Rgba }
                 }
             };
             if styles.iter().any( |s| s.name == style.name) {
@@ -356,7 +368,7 @@ impl WmsLayer {
         let nd = format!("{:02x}{:02x}{:02x}{:02x}", nd[0], nd[1], nd[2], nd[3]);
 
         match &style.colorizer {
-            Colorizer::Lut{..} => format!("{}_{}", style.name, nd),
+            Colorizer::Lut{..} | Colorizer::Rgba => format!("{}_{}", style.name, nd),
             Colorizer::Alpha{min,max} => {
                 let (rgb, min, max) = alpha_params( *min, *max, req);
                 format!("{}_{}_{:02x}{:02x}{:02x}_{}_{}", style.name, nd, rgb[0], rgb[1], rgb[2], min, max)
@@ -408,6 +420,11 @@ impl WmsLayer {
 
     /// compute a PNG image for the given GetMap request. Note this is blocking and should be called from a blocking context
     pub fn render_png (&self, style: &WmsStyle, req: &WmsGetMap)->Result<Vec<u8>> {
+        if let Colorizer::Rgba = style.colorizer {
+            let rgba = self.read_rgba( req)?;
+            return encode_png( &rgba, req.width, req.height)
+        }
+
         let vs = self.read_values( req)?;
         let nd_rgba = nodata_rgba( req);
 
@@ -417,9 +434,49 @@ impl WmsLayer {
                 let (rgb, min, max) = alpha_params( *min, *max, req);
                 colorize_alpha( &vs, &self.nodata, nd_rgba, rgb, min, max)
             }
+            Colorizer::Rgba => unreachable!()
         };
 
         encode_png( &rgba, req.width, req.height)
+    }
+
+    /// warp the requested area of an RGB(A) dataset (bilinear) into interleaved RGBA pixels. We open the coarsest
+    /// overview level that is still at least as fine as the requested resolution since the warp itself does not use
+    /// overviews (which would make low resolution requests slow and aliased). Pixels outside the dataset are transparent
+    fn read_rgba (&self, req: &WmsGetMap)->Result<Vec<u8>> {
+        let factor = request_res_m( req) / self.res_m;
+        let n_ovr = Dataset::open( &self.path)?.rasterband(1)?.overview_count()?.max(0) as u32;
+        let mut level: Option<u32> = None; // overview i has a downsampling factor of 2^(i+1)
+        for i in 0..n_ovr { if 2f64.powi( i as i32 + 1) <= factor { level = Some(i) } }
+
+        let src_ds = match level {
+            Some(i) => {
+                let opt = format!("OVERVIEW_LEVEL={i}");
+                Dataset::open_ex( &self.path, gdal::DatasetOptions { open_options: Some( &[opt.as_str()]), ..Default::default() })?
+            }
+            None => Dataset::open( &self.path)?
+        };
+        let n_bands = src_ds.raster_count().min(4);
+        let tgt_srs = SpatialRef::from_epsg( req.srs.epsg())?;
+
+        let mut warp = SimpleWarpBuilder::new( &src_ds, "")?;
+        warp.set_tgt_srs( &tgt_srs);
+        warp.set_tgt_extent_from_bbox( &req.bbox);
+        warp.set_tgt_size( req.width as i32, req.height as i32);
+        warp.set_resample_alg( ResampleAlg::Bilinear);
+        warp.set_tgt_format( "MEM")?;
+        let tgt_ds = warp.exec()?;
+
+        let n = (req.width * req.height) as usize;
+        let mut rgba = vec![ 0u8; n * 4];
+        for b in 0..n_bands {
+            let vs: Vec<u8> = get_rasterband_as_vec::<u8>( &tgt_ds, b + 1)?;
+            for (k, v) in vs.into_iter().enumerate() { rgba[ k*4 + b] = v }
+        }
+        if n_bands < 4 { // RGB: everything that is not black is opaque (warp initializes outside pixels with 0)
+            for k in 0..n { if rgba[k*4] | rgba[k*4+1] | rgba[k*4+2] != 0 { rgba[k*4+3] = 255 } }
+        }
+        Ok(rgba)
     }
 
     /// warp the requested area into a MEM dataset of the requested size and return its values
@@ -467,9 +524,9 @@ fn get_res_m (ds: &Dataset, geo_bounds: &[f64;4])->Result<f64> {
     let gt = ds.geo_transform()?;
     let res = gt[1].abs().max( gt[5].abs());
 
-    if ds.spatial_ref()?.is_geographic() {
+    if ds.spatial_ref()?.is_geographic() { // max of lon/lat cell sizes, consistent with request_res_m()
         let lat = ((geo_bounds[1] + geo_bounds[3]) / 2.0).to_radians();
-        Ok( res * M_PER_DEG_LON_EQUATOR * lat.cos())
+        Ok( (gt[1].abs() * M_PER_DEG_LON_EQUATOR * lat.cos()).max( gt[5].abs() * M_PER_DEG_LAT))
     } else {
         Ok( res * ds.spatial_ref()?.linear_units()) // linear_units is meters per unit
     }

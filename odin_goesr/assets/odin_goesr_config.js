@@ -1,8 +1,19 @@
 export const config = {
     layer: {
       name: "/fire/detection/GOES-R",
-      description: "GOES-R ABI Fire / Hotspot Characterization",
+      description: "GOES-R Hotspots and GeoColor imagery",
       show: false,
+    },
+    // GeoColor imagery (if the server has a GoesrGeoClrActor)
+    geoclr: {
+        followLatest: true,  // initially show (and follow) the newest time step
+        opacity: 1.0,
+        // Cesium selects imagery levels based on terrain tiles (globe maximumScreenSpaceError), which on high DPI displays
+        // shows 256 pixel tiles at about half the screen resolution. We declare 256 pixel tiles (so that GeoColor
+        // uses the same levels as other imagery) but request images with `oversample` times the resolution
+        oversample: 2,
+        maximumLevel: 8,     // most detailed (geographic tiling scheme) level we request (~150m with oversample 2, images have 500m cells)
+        wmsUrl: "goesr/wms",
     },
     maxMissingMin: 15,
     pixelLevel: 'all',

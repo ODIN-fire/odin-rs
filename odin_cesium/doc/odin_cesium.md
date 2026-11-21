@@ -9,7 +9,13 @@ This crate provides two main services:
 - `CesiumService` is responsible for providing the 3rd party CesiumJS code for the virtual globe rendering, and the
   `odin-rs` specific user interface code that controls it. It also includes some general UI elements that are always
   present (e.g. clock)
-- `ImgLayerService` is a configurable service to provide and control background imagery from own and external (proxied) sources.
+- `ImgLayerService` is a configurable service to provide and control background imagery from own and external (proxied) sources. Imagery
+  sources are either base maps (source property `base: true`, which is the default for sources that are exclusive in the
+  `globe` group) or overlays. Base map layers are always below overlay layers. Modules that provide imagery which should
+  replace the base map without covering overlays (e.g. `odin_goesr` GeoColor satellite images) insert their layers with
+  `addImageryLayerAboveBase(layer)`. Modules that add imagery layers dynamically (e.g. from websocket messages) have to
+  wait for `imageryReadyPromise` since setting the registered imagery layers (after all modules are initialized)
+  replaces all existing layers. See [Imagery Resolution](#imagery-resolution) for how to get sharp imagery
   It is especially the layer that controls the map display
 
 ## How to interactively use the Cesium Display
@@ -76,6 +82,62 @@ the `cesium_asset` option this has to correspond with the downloaded/installed v
 
 To see the current CesiumJS version please visit https://cesium.com/downloads/.
 
+
+## Imagery Resolution
+
+CesiumJS does not select the level of imagery tiles based on the imagery itself but on the terrain tiles they are
+draped over, which are controlled by the globe tile detail (`viewer.scene.globe.maximumScreenSpaceError`, default 2).
+Since CesiumJS 1.86 this value is in CSS pixels, i.e. on high DPI displays (`devicePixelRatio` 2, which we use as
+`resolutionScale`) 256 pixel imagery tiles are shown at about half of the screen resolution. For a GOES-R GeoColor
+image this was measured as 49% of the sharpness of a cubic resample of the source image at the zoom level where image
+cells match screen pixels.
+
+`maximumScreenSpaceError` can be set in `odin_cesium_config.js` (Cesium default 2). Lower values give sharper imagery
+and terrain, but they are global and have two side effects:
+
+- more tile requests: 1 instead of 2 needed ~2.5-4x more terrain and imagery tiles and 2-3x longer loading of oblique
+  views
+- labels of raster base maps (e.g. natgeo, opentopomap) become too small to read since these tiles are drawn for the
+  default level selection
+
+> **Pitfall**: `odin_cesium_config.js` is normally overridden by `$ODIN_ROOT/assets/odin_cesium/odin_cesium_config.js`
+> since that copy contains the private Cesium Ion access token (see [How to access CesiumJS](#how-to-access-cesiumjs)).
+> Changes of the repository copy have no effect in this case, i.e. settings such as `maximumScreenSpaceError` have to
+> be changed in the `$ODIN_ROOT` copy (application specific copies such as
+> `$ODIN_ROOT/assets/<crate>/<app>/odin_cesium/odin_cesium_config.js` take precedence over that one). Use a hard reload
+> in the browser to make sure the changed config is not taken from the browser cache.
+
+The value can be tried interactively in the browser console:
+
+```js
+let m = await import('./asset/odin_cesium/odin_cesium.js');
+m.viewer.scene.globe.maximumScreenSpaceError = 1.5; m.viewer.scene.requestRender();
+```
+
+### Oversampling WMS Layers
+
+Data layers that need full resolution (which is probably relevant for all WMS data layers) should not lower the global
+`maximumScreenSpaceError` but **oversample**: declare 256 pixel tiles (which determines the tile level Cesium selects,
+i.e. the same levels as other imagery) but request images with a multiple of that resolution (which Cesium uses as
+textures). For WMS servers this can be done with a `UrlTemplateImageryProvider` GetMap template:
+
+```js
+let px = 256 * oversample; // e.g. 2
+let provider = new Cesium.UrlTemplateImageryProvider({
+    url: `${wmsUrl}?service=WMS&version=1.1.1&request=GetMap&layers=${layerName}&styles=&srs=EPSG:4326` +
+         `&format=image/png&transparent=true&width=${px}&height=${px}` +
+         `&bbox={westDegrees},{southDegrees},{eastDegrees},{northDegrees}`,
+    tilingScheme: new Cesium.GeographicTilingScheme(),
+    tileWidth: 256,   // declared tile size - not the image size
+    tileHeight: 256,
+    maximumLevel: maxLevel, // reduce by log2(oversample) compared to non-oversampled tiles
+});
+```
+
+With `oversample: 2` the GeoColor sharpness went from 49% to 78% (the same as with `maximumScreenSpaceError: 1`) with
+the tile count of the default setting, at the cost of 4x larger images per tile. Note that declaring larger tiles
+(`tileWidth: 512`) does not work - Cesium selects a coarser level for them, i.e. the result has the same screen
+resolution. See `odin_goesr` (`odin_goesr.js`, `oversample` in `odin_goesr_config.js`) for an example.
 
 ## Local Terrain
 

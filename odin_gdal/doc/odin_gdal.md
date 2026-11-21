@@ -5,6 +5,20 @@
 The role of `odin_gdal` is to simplify import and use of this complex library by means of adding utility functions and tools on top of
 the underlying [gdal](https://crates.io/crates/gdal) crate that does the linking to the native gdal libraries.
 
+### process wide GDAL settings
+
+`odin_gdal` applies its `GdalConfig` (`configs/gdal.ron`) when the crate is loaded (before `main`, i.e. before GDAL
+allocates its block cache). Currently this is the max size of the GDAL raster block cache (`GDAL_CACHEMAX`):
+
+```ron
+GdalConfig( cache_max: Some(Mb(256)) ) // or Some(Percent(<% of RAM>)), None for the GDAL default (5% of RAM)
+```
+
+The cache holds blocks of all open datasets, e.g. tiles of WMS layers and of written GeoTIFFs until they are closed. The
+GDAL default can be very large on servers, which causes memory spikes when large rasters are written (e.g. 1.43GB instead
+of 1.07GB peak memory for an `odin_goesr` 500m GeoColor mosaic). An explicit `GDAL_CACHEMAX` environment variable takes
+precedence over the config value. Invalid configs are reported on the console.
+
 
 ### WMS Server
 
@@ -18,6 +32,9 @@ and colorized according to the requested WMS style:
   by a `cmap::CmapReader` function that is provided by the respective data source crate
 - `alpha` : a single color (vendor specific `COLOR=RRGGBB` parameter) with the value mapped to the alpha channel, for
   continuous integer or float data. The value range is configured and can be overridden with `VRANGE=min,max`
+- `rgba` : pre-rendered 8 bit RGB(A) imagery (e.g. satellite images such as `odin_goesr` GeoColor), warped with bilinear
+  resampling. Since the warp itself does not use overviews, images are rendered from the dataset overview level that
+  matches the requested resolution (datasets should have overviews), which keeps zoomed out requests fast
 
 Nodata pixels (declared band nodata, configured nodata values, nodata color map entries and NaN) are rendered with the
 vendor specific `NDCOLOR=RRGGBBAA` color (transparent by default). `wms_srv::WmsService` contains the request handlers

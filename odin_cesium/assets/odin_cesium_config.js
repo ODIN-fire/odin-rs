@@ -14,6 +14,10 @@ export const config = {
     showTerrain: true,
     requestRenderMode: true,
     targetFrameRate: -1,
+    // globe tile detail (Cesium default is 2 CSS pixels). Imagery levels are selected based on terrain tiles, i.e. this
+    // also determines imagery sharpness (with 2 on high DPI displays imagery is shown at ~half the screen resolution).
+    // Lower values give sharper imagery/terrain at the cost of more tile requests (1 ~ 2.5-4x more tiles than 2)
+    maximumScreenSpaceError: 2,
     defaultViews: [
       // default views (will be locally shared if not yet set)
       {key: "view/globe/US",               default: { lat: 38.4705, lon: -97.2921, alt: 10370000} },

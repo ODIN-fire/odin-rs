@@ -191,3 +191,48 @@ fn test_dynamic_layers () {
     assert_eq!( wms.layer_names(), vec!["b"]);
     assert!( !cache_dir.join("a").exists());
 }
+
+#[test]
+fn test_rgba () {
+    // RGBA image: red west half, blue east half, transparent NW quadrant. Overviews are used for coarse requests
+    let path = tmp_path( "wms_rgba.tif");
+    {
+        let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
+        let mut ds = driver.create_with_band_type::<u8,_>( &path, N, N, 4).unwrap();
+        ds.set_geo_transform( &[-122.0, 0.01, 0.0, 38.0, 0.0, -0.01]).unwrap();
+        ds.set_spatial_ref( &SpatialRef::from_epsg(4326).unwrap()).unwrap();
+        for b in 0..4 {
+            let vs: Vec<u8> = (0..N*N).map( |i| {
+                let (x, y) = (i % N, i / N);
+                match b {
+                    0 => if x < N/2 { 255 } else { 0 },
+                    1 => 0,
+                    2 => if x < N/2 { 0 } else { 255 },
+                    _ => if x < N/2 && y < N/2 { 0 } else { 255 }
+                }
+            }).collect();
+            ds.rasterband( b+1).unwrap().write( (0,0), (N,N), &mut Buffer::new( (N,N), vs)).unwrap();
+        }
+        ds.build_overviews( "NEAREST", &[2, 4], &[]).unwrap();
+    }
+
+    let layer = WmsLayer::new( &layer_config( &path, vec![], vec![ WmsStyleConfig::Rgba ]), None).unwrap();
+    let px = render( &layer, &get_map( "styles="));
+    assert_eq!( px(10,10)[3], 0);            // transparent quadrant
+    assert_eq!( px(10,70), [255,0,0,255]);   // red
+    assert_eq!( px(90,30), [0,0,255,255]);   // blue
+
+    // coarse request (4x larger area -> overview level 1), pixels outside the dataset are transparent
+    let q = format!("service=WMS&version=1.1.1&request=GetMap&format=image/png&layers=test&srs=EPSG:4326&bbox=-123.5,35.5,-119.5,39.5&width={N}&height={N}&styles=");
+    let q: HashMap<String,String> = q.split('&').filter_map( |kv| kv.split_once('=')).map( |(k,v)| (k.to_string(), v.to_string())).collect();
+    let Ok(WmsRequest::GetMap(gm)) = parse_wms_request( &q) else { panic!("not a GetMap request") };
+    let px = render( &layer, &gm);
+    assert_eq!( px(5,5)[3], 0);              // outside
+    assert_eq!( px(42,60), [255,0,0,255]);   // red part of the dataset (cols 37..62, rows 37..62)
+    assert_eq!( px(58,45), [0,0,255,255]);   // blue part
+
+    // non-byte data is rejected
+    let fpath = tmp_path( "wms_rgba_f32.tif");
+    create_ds( &fpath, vec![ 0.5f32; N*N], None);
+    assert!( WmsLayer::new( &layer_config( &fpath, vec![], vec![ WmsStyleConfig::Rgba ]), None).is_err());
+}

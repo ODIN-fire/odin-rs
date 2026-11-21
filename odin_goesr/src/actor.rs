@@ -22,7 +22,7 @@ use odin_actor::prelude::*;
 use odin_server::{WsMsg, spa::{SpaServerMsg, SpaService, DataAvailable, SendWsMsg, BroadcastWsMsg}};
 use crate::{
     load_config, GoesrHotspotSet, GoesrHotspotStore, GoesrSatelliteInfo,
-    goesr_service::{GoesrHotspotService,GoesrHotspotSat},
+    goesr_service::{GoesrService,GoesrHotspotSat},
     live_importer::{LiveGoesrHotspotImporter,LiveGoesrHotspotImporterConfig},
     errors::{Result,OdinGoesrError}
 };
@@ -61,6 +61,7 @@ impl <T,I,U> GoesrHotspotActor<T,I,U>
 {
     pub fn new (config: GoesrImportActorConfig, goesr_importer: T, init_action: I, update_action: U) -> Self {
         let hotspot_store = GoesrHotspotStore::new(config.max_records);
+        if let Some(dem) = &config.dem { let _ = dem.check(); } // report config errors early (on the console)
 
         GoesrHotspotActor{config, hotspot_store, goesr_importer, init_action, update_action}
     }
@@ -98,9 +99,13 @@ impl_actor! { match msg for Actor< GoesrHotspotActor<T,I,U>, GoesrHotspotImportA
 
     ExecSnapshotAction => cont! { msg.0.execute( &self.hotspot_store).await; }
 
-    Initialize => cont! { self.init(msg.0).await; }
+    Initialize => cont! {
+        if let Err(e) = self.init(msg.0).await { error!("GOES-R hotspot initialization failed: {e}"); odin_common::report_config_error( format!("GOES-R hotspot initialization failed: {e}")); }
+    }
 
-    Update => cont! { self.update(msg.0).await; }
+    Update => cont! {
+        if let Err(e) = self.update(msg.0).await { error!("GOES-R hotspot update failed: {e}"); }
+    }
 
     ImportError => cont! { error!("{:?}", msg.0); }
 
@@ -137,7 +142,7 @@ pub fn spawn_goesr_hotspot_actors (actor_system: &mut ActorSystem, hserver: Acto
             let hserver: ActorHandle<SpaServerMsg> = hserver.clone() =>
             |hotspots:GoesrHotspotSet| {
                 //let data = ws_msg!("odin_goesr/odin_goesr.js",hotspots).to_json()?;
-                let ws_msg = WsMsg::json( GoesrHotspotService::mod_path(), "hotspots", hotspots)?;
+                let ws_msg = WsMsg::json( GoesrService::mod_path(), "hotspots", hotspots)?;
                 Ok( hserver.try_send_msg( BroadcastWsMsg{ws_msg})? )
             }
         };

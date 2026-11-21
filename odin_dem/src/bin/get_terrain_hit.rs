@@ -37,7 +37,7 @@ define_cli! { ARGS [about="get_terrain_hit - compute terrain intersection of a r
     grid: bool [help="use an in-memory UTM DemGrid around the ray origin instead of the native DEM", long],
     res: f64 [help="DemGrid resolution [m] (only with --grid)", long, default_value="30"],
     resample: String [help="DemGrid resampling algorithm (GDAL name: near, bilinear, cubic..) (only with --grid)", long, default_value="bilinear"],
-    dem: Option<String> [help="odin_dem server URL or DEM VRT file (default: $ODIN_ROOT/data/odin_dem/3dep13-conus-i16/3dep13-conus-i16.vrt)", long]
+    dem: Option<String> [help="odin_dem server URL or DEM VRT file (default: $ODIN_ROOT/data/odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt)", long]
 }
 
 #[tokio::main]
@@ -47,7 +47,7 @@ async fn main ()->Result<()> {
     let src = match &ARGS.dem {
         Some(s) if s.starts_with("http://") || s.starts_with("https://") => DemSource::Server( s.clone()),
         Some(s) => DemSource::File( EnvPathBuf( PathBuf::from(s))),
-        None => DemSource::File( EnvPathBuf( data_dir().join("odin_dem/3dep13-conus-i16/3dep13-conus-i16.vrt")))
+        None => DemSource::File( EnvPathBuf( data_dir().join("odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt")))
     };
     let curv_coeff = ARGS.curv_coeff.unwrap_or( DEFAULT_CURV_COEFF);
     let mut rays = vec![ ("hit", ARGS.pitch) ];

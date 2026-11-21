@@ -15,7 +15,7 @@
 use odin_build;
 use odin_actor::prelude::*;
 use odin_server::prelude::*;
-use odin_goesr::{GoesrHotspotService, actor::spawn_goesr_hotspot_actors};
+use odin_goesr::{GoesrService, actor::spawn_goesr_hotspot_actors};
  
 run_actor_system!( actor_system => {
 
@@ -29,7 +29,7 @@ run_actor_system!( actor_system => {
             odin_server::load_config("spa_server.ron")?,
             "goesr",
             SpaServiceList::new()
-                .add( build_service!( => GoesrHotspotService::new( sats)) )
+                .add( build_service!( => GoesrService::new( sats)) )
         )
     )?;
 

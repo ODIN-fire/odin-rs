@@ -244,6 +244,7 @@ export const viewerReadyPromise = new Promise( async (resolve,reject) => {
 
     viewer.resolutionScale = window.devicePixelRatio; // 2.0
     viewer.scene.fxaa = true;
+    if (config.maximumScreenSpaceError) viewer.scene.globe.maximumScreenSpaceError = config.maximumScreenSpaceError; // tile detail (default 2)
     //viewer.scene.globe.depthTestAgainstTerrain=true;
 
     // event listeners
@@ -302,6 +303,7 @@ export async function postInitialize() {
     initModuleLayerViewData();
 
     await setImageryLayers(); // we can't do that before all modules have been initialized since promise resolving could change order of layers
+    resolveImageryReady();
 
     const credit = new Cesium.Credit('<a href="https://openstreetmap.org/" target="_blank">OpenStreetMap</a>');
     viewer.creditDisplay.addStaticCredit(credit);
@@ -317,14 +319,23 @@ export async function postInitialize() {
 //--- imagery providers/layers
 
 var imagerySources = [];
+
+// resolved once the registered imagery layers are set (setImageryLayers removes all previous layers). Modules that add
+// their own imagery layers dynamically (e.g. from websocket messages) have to wait for this
+var resolveImageryReady;
+export const imageryReadyPromise = new Promise( (resolve) => { resolveImageryReady = resolve; });
 var imageryRenderChangeHandlers = []; // functions to call with changed sources if layer render parameters are changed here
 
 // this has to be called from client modules *before* they await any promises to ensure proper module load order (which controls layer visibility)
+// Sources are either base maps (src.base = true, or by default sources that are exclusive in the 'globe' group) or
+// overlays. Base maps are always below overlays, other imagery layers (e.g. satellite images) can be inserted between
+// them with addImageryLayerAboveBase(..)
 export function registerImagerySource(modName, src) {
     if (src.provider) {
         if (!src.show) src.show = false;
         src.layer = undefined;
         src.modName = modName;
+        if (src.base === undefined) src.base = (src.exclusive || []).includes('globe');
         imagerySources.push(src);
     } else {
         console.error("no provider for imagery source ", modName, src.pathName);
@@ -335,8 +346,10 @@ export function registerImagerySource(modName, src) {
 async function setImageryLayers() {
     viewer.imageryLayers.removeAll(false);
 
-    for (let i = 0; i < imagerySources.length; i++) {
-        let src = imagerySources[i];
+    // base maps first (bottom), then overlays - each in order of registration
+    let sources = [ ...imagerySources.filter( src => src.base), ...imagerySources.filter( src => !src.base) ];
+    for (let i = 0; i < sources.length; i++) {
+        let src = sources[i];
 
         // optional ImageryLayer constructor options such as rectangle, cutoutRectangle, min/maxTerrainLevel or texture
         // filters (e.g. NEAREST for categorical data that should not be interpolated)
@@ -358,6 +371,25 @@ async function setImageryLayers() {
             console.error("failed to load imagery layer", src.pathName, ":", err);
         }
     }
+}
+
+/// add an imagery layer directly above the base map layers, i.e. below all overlays and data layers. This is for
+/// imagery that should replace the base map but not cover overlays (e.g. satellite images below fuel maps or weather
+/// radar layers). If the layer is already in the collection it is moved there. Note this should only be called after
+/// imageryReadyPromise is resolved (otherwise the layer gets removed when the registered imagery layers are set)
+export function addImageryLayerAboveBase (layer) {
+    let layers = viewer.imageryLayers;
+    if (layers.contains( layer)) layers.remove( layer, false);
+    let idx = 0;
+    imagerySources.forEach( src => {
+        if (src.base && src.layer && layers.contains( src.layer)) idx = Math.max( idx, layers.indexOf( src.layer) + 1);
+    });
+    layers.add( layer, idx);
+}
+
+/// is this imagery layer a base map (see registerImagerySource)
+export function isBaseImageryLayer (layer) {
+    return imagerySources.some( src => src.base && src.layer === layer);
 }
 
 function setLayerRendering (layer,render) {

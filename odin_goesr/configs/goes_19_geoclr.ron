@@ -1,0 +1,25 @@
+// GeoColor import for GOES-19 (GOES-East, CONUS sector), see odin_goesr::geo_clr
+GeoClrConfig(
+    sat_id: 60133,
+    s3_region: "us-east-1",
+    bucket: "noaa-goes19",
+    sector: Conus,     // Conus (CONUS for GOES-East, PACUS for GOES-West), Meso1, Meso2 or FullDisk
+    source: Cmip,      // Cmip (single band files at native resolution) or Mcmip (all bands in one file at 2km)
+    init_scans: 2,     // most recent complete scans to retrieve on initialization
+    keep_files: false, // keep downloaded product files after rendering
+
+    render: (
+        // output cell size at sub-satellite point: 500 (default, 1km bands sharpened with 0.5km red band, ~20MB per
+        // CONUS image with WEBP) or 1000 (~5MB per CONUS image with WEBP). 2000 is the MCMIP resolution
+        resolution_m: 500.0,
+        green: (0.45, 0.45, 0.10),         // synthetic green fractions of blue, red, veggie reflectance
+        rayleigh: true,
+        sharpen: true,                     // ratio sharpening of 1km bands with the 0.5km red band (resolution < 1000)
+        day_night_cos_sza: (0.1, 0.3),     // cos(solar zenith) range of day/night blending
+        low_cloud_btd: (1.0, 4.5),         // C13-C07 [K] range for low clouds at night
+        night_surface: (0.06, 0.03, 0.13), // nightscape RGB
+        blend_vza_deg: 10.0,               // view zenith angle blend zone for two-satellite mosaics
+        compress: "WEBP",                  // WEBP (lossy, recommended), DEFLATE/ZSTD/LZMA (lossless, 5-8x larger)
+        quality: 85,                       // WEBP_LEVEL
+    ),
+)

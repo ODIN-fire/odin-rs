@@ -21,7 +21,7 @@ use odin_common::{arc,json_writer::JsonWriter, vec_boxed};
 use odin_scrub;
 use odin_actor::prelude::*;
 use odin_server::prelude::*;
-use odin_goesr::{GoesrHotspotService, actor::spawn_goesr_hotspot_actors};
+use odin_goesr::{GoesrService, actor::spawn_goesr_hotspot_actors};
 use odin_orbital::{actor::spawn_orbital_hotspot_actors,hotspot_service::OrbitalHotspotService,firms::FirmsConfig};
 use odin_share::prelude::*;
 use odin_geolayer::GeoLayerService;
@@ -134,7 +134,7 @@ run_actor_system!( actor_system => {
     //--- spawn the GOES-R actors
     let goesr_sat_configs = vec![ "goes_18.ron", "goes_19.ron" ];
     let goesr_sats = spawn_goesr_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), &goesr_sat_configs, "fdcc")?;
-    let svc_list = svc_list.add( build_service!( => GoesrHotspotService::new( goesr_sats)));
+    let svc_list = svc_list.add( build_service!( => GoesrService::new( goesr_sats)));
 
     //--- spawn the orbital satellite actors
     let region = odin_orbital::load_region_config( "conus.ron")?;

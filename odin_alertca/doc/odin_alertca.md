@@ -110,7 +110,7 @@ AlertCaConfig(
     max_history: 10, // number of camera states we keep per camera
 
     // DEM for server side viewpoint tracking. Can also be Server("http://<serve_dem-host>:9019")
-    dem: Some(File("$ODIN_ROOT/data/odin_dem/3dep13-conus-i16/3dep13-conus-i16.vrt")),
+    dem: Some(File("$ODIN_ROOT/data/odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt")),
 )
 ```
 

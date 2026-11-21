@@ -53,13 +53,15 @@ pub fn get_bounds<T> (proj: &GoesrProjection, x_range: &LinearRange<f64>, y_rang
 /// structure that supports instrument scan/elevation angle to/from geodetic position conversion
 /// this is partly based on metadata included in the data set (NetCDF) files, of which we need at least
 /// the satellite specific `longitude_of_projection_origin` and `perspective_point_height`.
-/// See https://www.goes-r.gov/products/docs/PUG-L2+-vol5.pdf pg. 23
-#[derive(Debug)]
+/// See <https://www.goes-r.gov/products/docs/PUG-L2+-vol5.pdf> pg. 23
+#[derive(Debug,Clone)]
 pub struct GoesrProjection {
     h: f64,
     r2: f64,
     lon0: f64,
-    c: f64
+    c: f64,
+    r_eq: f64,
+    r_pol: f64,
 }
 
 impl GoesrProjection {
@@ -80,18 +82,76 @@ impl GoesrProjection {
         }
         if (lon0.is_nan() || pph.is_nan()) { return Err( OdinGoesrError::DatasetError("missing projection metadata".into())) }
 
-        let r2:f64 = pow2( r_eq / r_pol);
-        let h: f64 = pph + r_eq;
-        let c: f64 = pow2(h) - pow2(r_eq);
+        Ok( Self::new( lon0.to_degrees(), pph, r_eq, r_pol) )
+    }
 
-        Ok( GoesrProjection { h, r2, lon0, c } )
+    /// projection for given sub-satellite longitude \[deg\], perspective point height above the ellipsoid \[m\] and
+    /// ellipsoid axes \[m\] (GRS80 for GOES-R)
+    pub fn new (lon0_deg: f64, perspective_point_height: f64, r_eq: f64, r_pol: f64)->Self {
+        let r2:f64 = pow2( r_eq / r_pol);
+        let h: f64 = perspective_point_height + r_eq;
+        let c: f64 = pow2(h) - pow2(r_eq);
+        GoesrProjection { h, r2, lon0: lon0_deg.to_radians(), c, r_eq, r_pol }
+    }
+
+    /// sub-satellite longitude in degrees
+    pub fn lon0_degrees (&self)->f64 { self.lon0.to_degrees() }
+
+    /// satellite distance from earth center \[m\] (perspective point height + equatorial radius)
+    pub fn sat_distance (&self)->f64 { self.h }
+
+    /// satellite position in ECEF coordinates \[m\]
+    pub fn sat_ecef (&self)->[f64;3] { [self.h * self.lon0.cos(), self.h * self.lon0.sin(), 0.0] }
+
+    /// geodetic latitude/longitude \[deg\] of given instrument angles \[rad\], or None if the line of sight does not
+    /// intersect the earth (space pixel)
+    pub fn lat_lon_from_instrument_angles (&self, ew_scan: f64, ns_elevation: f64)->Option<(f64,f64)> {
+        let GoesrProjection{ h, r2, lon0, c, .. } = *self;
+        let (sin_x, cos_x) = ew_scan.sin_cos();
+        let (sin_y, cos_y) = ns_elevation.sin_cos();
+
+        let a = sin_x*sin_x + cos_x*cos_x * (cos_y*cos_y + r2*sin_y*sin_y);
+        let b = -2.0 * h * cos_x * cos_y;
+        let d = b*b - 4.0*a*c;
+        if d < 0.0 { return None }
+
+        let r_s = (-b - d.sqrt()) / (2.0 * a);
+        let s_x = r_s * cos_x * cos_y;
+        let s_y = -r_s * sin_x;
+        let s_z = r_s * cos_x * sin_y;
+
+        let lat = (r2 * s_z / ((h - s_x).powi(2) + s_y*s_y).sqrt()).atan();
+        let lon = lon0 - (s_y / (h - s_x)).atan();
+        Some( (lat.to_degrees(), lon.to_degrees()) )
+    }
+
+    /// instrument angles (ew_scan, ns_elevation) \[rad\] of a geodetic position \[deg\] on the ellipsoid surface, or
+    /// None if the position is not visible from the satellite (PUG L2+ vol 5, sec 4.2.8)
+    pub fn instrument_angles_from_lat_lon (&self, lat_deg: f64, lon_deg: f64)->Option<(f64,f64)> {
+        let GoesrProjection{ h, lon0, r_eq, r_pol, .. } = *self;
+        let e2 = 1.0 - (r_pol*r_pol)/(r_eq*r_eq);
+        let lat = lat_deg.to_radians();
+        let lon = lon_deg.to_radians();
+
+        let lat_c = ((r_pol*r_pol)/(r_eq*r_eq) * lat.tan()).atan();
+        let (sin_c, cos_c) = lat_c.sin_cos();
+        let r_c = r_pol / (1.0 - e2 * cos_c*cos_c).sqrt();
+        let s_x = h - r_c * cos_c * (lon - lon0).cos();
+        let s_y = -r_c * cos_c * (lon - lon0).sin();
+        let s_z = r_c * sin_c;
+
+        if h * (h - s_x) < s_y*s_y + (r_eq*r_eq)/(r_pol*r_pol) * s_z*s_z { return None } // not visible
+
+        let y = (s_z / s_x).atan();
+        let x = (-s_y / (s_x*s_x + s_y*s_y + s_z*s_z).sqrt()).asin();
+        Some( (x, y) )
     }
 
     pub fn geo_from_instrument_angles (&self, ew_scan: f64, ns_elevation: f64)->GeoPoint {
         let x = ew_scan;
         let y = ns_elevation;
 
-        let GoesrProjection{ h, r2, lon0, c } = self;
+        let GoesrProjection{ h, r2, lon0, c, .. } = self;
 
         let sin_x = x.sin();
         let cos_x = x.cos();

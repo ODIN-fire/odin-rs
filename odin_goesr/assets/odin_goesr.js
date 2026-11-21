@@ -19,7 +19,7 @@ import * as ui from "../odin_server/ui.js";
 import * as ws from "../odin_server/ws.js";
 import * as odinCesium from "../odin_cesium/odin_cesium.js";
 
-const MOD_PATH = "odin_goesr::goesr_service::GoesrHotspotService";
+const MOD_PATH = "odin_goesr::goesr_service::GoesrService";
 
 ws.addWsHandler(MOD_PATH, handleWsMessages);
 
@@ -79,12 +79,24 @@ var refDate = Number.MAX_INTEGER;
 var pointSize = config.pointSize;
 var maxMissingMin = config.maxMissingMin;
 
+//--- GeoColor time steps (rendered by the server as WMS layers, see odin_goesr::geo_clr)
+var geoclrEntries = [];       // { product, date, layer } newest first
+var geoclrShown = undefined;  // displayed entry
+var geoclrLayer = undefined;  // Cesium.ImageryLayer of the displayed entry
+var geoclrFollowLatest = config.geoclr.followLatest;
+var geoclrOpacity = config.geoclr.opacity;
+var isGoesrVisible = config.layer.show; // layer panel visibility (hotspots and GeoColor)
+var geoclrView = undefined;
+var geoclrText = undefined;
+var isUpdatingGeoClr = false; // ignore selection changes while we replace list items
+
 createIcon();
 createWindow();
 var dataSetView = initDataSetView();
 var hotspotView = initHotspotView();
 var historyView = initHistoryView();
 var maskText = ui.getVarText("goesr.mask");
+initGeoClrView();
 
 ui.setCheckBox("goesr.followLatest", followLatest);
 ui.setCheckBox("goesr.lockStep", lockStep);
@@ -99,7 +111,7 @@ function createIcon() {
     return ui.Icon(
         "./asset/odin_goesr/geo-sat-icon.svg",
         (e) => ui.toggleWindow(e, "goesr"),
-        "GOES-R hotspots",
+        "GOES-R satellites",
     );
 }
 
@@ -110,51 +122,39 @@ function createWindow() {
         "./asset/odin_goesr/geo-sat-icon.svg",
     )(
         ui.LayerPanel("goesr"),
-        ui.Panel("data sets", true)(
+        // one panel per product category (GeoColor imagery, hotspots, ..)
+        ui.Panel("geocolor", true)(
+            ui.RowContainer()(
+                (geoclrText = ui.VarText(null, "goesr.geoclr.date", "10rem")),
+                ui.HorizontalSpacer(1),
+                ui.CheckBox("follow latest", toggleFollowLatestGeoClr, "goesr.geoclr.followLatest", geoclrFollowLatest),
+            ),
+            (geoclrView = ui.List("goesr.geoclr.entries", 5, selectGeoClrEntry)),
+            ui.ListControls("goesr.geoclr.entries", null, null, null, null, clearGeoClrEntry),
+        ),
+        ui.Panel("hotspots", true)(
             ui.RowContainer()(
                 ui.CheckBox("lock step", toggleGoesrLockStep, "goesr.lockStep"),
-                ui.CheckBox(
-                    "follow latest",
-                    toggleFollowLatestGoesr,
-                    "goesr.followLatest",
-                ),
+                ui.CheckBox("follow latest", toggleFollowLatestGoesr, "goesr.followLatest"),
                 ui.HorizontalSpacer(2),
                 ui.CheckBox("G18", toggleShowGoesrSatellite, "goesr.G18"),
                 ui.CheckBox("G19", toggleShowGoesrSatellite, "goesr.G19"),
             ),
             ui.List("goesr.dataSets", 6, selectGoesrDataSet),
             ui.ListControls("goesr.dataSets"),
-        ),
-        ui.Panel("hotspots", true)(
-            ui.List(
-                "goesr.hotspots",
-                8,
-                selectGoesrHotspot,
-                null,
-                null,
-                zoomToGoesrHotspot,
-            ),
+            ui.List("goesr.hotspots", 8, selectGoesrHotspot, null, null, zoomToGoesrHotspot),
             ui.RowContainer()(
                 ui.Radio("high", setGoesrPixelLevel, "goesr.level.high"),
-                ui.Radio(
-                    "probable",
-                    setGoesrPixelLevel,
-                    "goesr.level.probable",
-                ),
+                ui.Radio("probable", setGoesrPixelLevel, "goesr.level.probable"),
                 ui.Radio("all", setGoesrPixelLevel, "goesr.level.all"),
             ),
-        ),
-        ui.Panel("hotspot history", true)(
             ui.List("goesr.history", 8, selectGoesrHistory),
             ui.VarText(null, "goesr.mask", 0, 0, { isFixed: true }),
         ),
-        ui.Panel("layer parameters", false)(
-            ui.Slider(
-                "max missing [min]",
-                "goesr.maxMissing",
-                setGoesrMaxMissing,
-            ),
-            ui.Slider("size [pix]", "goesr.pointSize", setGoesrPointSize),
+        ui.Panel("display parameters", false)(
+            ui.Slider("geocolor opacity", "goesr.geoclr.opacity", geoClrOpacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: geoclrOpacity }),
+            ui.Slider("hotspot max missing [min]", "goesr.maxMissing", setGoesrMaxMissing),
+            ui.Slider("hotspot size [pix]", "goesr.pointSize", setGoesrPointSize),
         ),
     );
 }
@@ -627,6 +627,12 @@ function handleWsMessages(msgType, msg) {
         case "hotspots":
             handleGoesrDataSet(msg);
             break;
+        case "geoclrSnapshot":
+            handleGeoClrSnapshot(msg);
+            break;
+        case "geoclrUpdate":
+            handleGeoClrUpdate(msg);
+            break;
     }
 }
 
@@ -711,11 +717,13 @@ function toggleShowGoesrSatellite(event) {
     }
 }
 
-function showGoesr(cond) {
+function showGoesr(cond) { // layer panel visibility
+    isGoesrVisible = cond;
     // we don't want to change the hotspotEntry show, just make the assets disappear
     satellites.forEach((sat) => {
         sat.dataSource.show = cond;
     });
+    if (geoclrLayer) geoclrLayer.show = cond; // the shown GeoColor time step stays selected
     odinCesium.requestRender();
 }
 
@@ -788,3 +796,181 @@ function toggleGoesrLockStep(event) {
     lockStep = ui.isCheckBoxSelected(event.target);
     updateHotspots();
 }
+
+/* #region GeoColor ************************************************************************************************/
+
+// at most one time step is displayed. It is set with the "show" checkbox of an entry, by selecting an entry (incl.
+// list controls) or by "follow latest" (which displays the newest one and follows new time steps). Showing or
+// selecting anything but the newest time step resets "follow latest"
+
+function initGeoClrView() {
+    ui.setListItemDisplayColumns( geoclrView, ["fit", "header"], [
+        { name: "show", tip: "show time step (resets 'follow latest' for older ones)", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e === geoclrShown, toggleShowGeoClrEntry) },
+        { name: "product", tip: "satellite or mosaic", width: "5rem", attrs: [], map: e => e.product },
+        { name: "scan time", width: "9rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMSString( e.date) },
+        ui.listItemSpacerColumn(0.5),
+        { name: "age", tip: "age [min]", width: "3rem", attrs: ["fixed", "alignRight"], map: e => geoClrAge( e) },
+    ]);
+}
+
+function geoClrAge (e) {
+    let now = ui.getClockEpochMillis("time.utc");
+    return now ? Math.round( (now - e.date) / 60000).toString() : "-";
+}
+
+// { entries: [{product,date,layer},..] } (newest first), sent for each (re-)connect
+function handleGeoClrSnapshot (msg) {
+    let shownLayer = geoclrShown ? geoclrShown.layer : undefined;
+    geoclrEntries = msg.entries;
+    setGeoClrItems();
+
+    if (geoclrFollowLatest) showLatestGeoClr();
+    else showGeoClrEntry( geoclrEntries.find( e => e.layer === shownLayer));
+}
+
+// { added: {product,date,layer}, removed: [layer,..] }
+function handleGeoClrUpdate (msg) {
+    geoclrEntries = geoclrEntries.filter( e => !msg.removed.includes( e.layer) && e.layer !== msg.added.layer);
+    geoclrEntries.push( msg.added);
+    geoclrEntries.sort( (a,b) => (b.date - a.date) || a.product.localeCompare( b.product));
+    setGeoClrItems();
+
+    if (geoclrFollowLatest) {
+        showLatestGeoClr();
+    } else if (geoclrShown) { // keep the displayed time step unless it was dropped (entry objects might be replaced)
+        showGeoClrEntry( geoclrEntries.find( e => e.layer === geoclrShown.layer));
+    }
+}
+
+// replace list items, preserving the selection (without triggering a display change)
+function setGeoClrItems() {
+    let sel = ui.getSelectedListItem( geoclrView);
+    isUpdatingGeoClr = true;
+    ui.setListItems( geoclrView, geoclrEntries);
+    let e = sel ? geoclrEntries.find( e => e.layer === sel.layer) : undefined;
+    if (e) ui.setSelectedListItem( geoclrView, e);
+    isUpdatingGeoClr = false;
+}
+
+function showLatestGeoClr() {
+    let e = geoclrEntries[0];
+    isUpdatingGeoClr = true;
+    if (e) ui.setSelectedListItem( geoclrView, e); else ui.clearSelectedListItem( geoclrView);
+    isUpdatingGeoClr = false;
+    showGeoClrEntry( e);
+}
+
+function setFollowLatestGeoClr (cond) {
+    geoclrFollowLatest = cond;
+    ui.setCheckBox( "goesr.geoclr.followLatest", cond);
+}
+
+// row selection and list controls: display the selected time step
+function selectGeoClrEntry (event) {
+    if (isUpdatingGeoClr) return;
+    // ui.js also reports unchanged selections (e.g. when clicking the show checkbox of the selected row) - those must
+    // not override the checkbox action
+    if (event.detail && event.detail.curSelection === event.detail.prevSelection) return;
+    let e = ui.getSelectedListItem( geoclrView);
+    if (e) {
+        if (e !== geoclrEntries[0]) setFollowLatestGeoClr( false);
+        showGeoClrEntry( e);
+    }
+}
+
+// list controls clear button: hide the displayed time step
+function clearGeoClrEntry() {
+    ui.clearSelectedListItem( geoclrView);
+    setFollowLatestGeoClr( false);
+    showGeoClrEntry( undefined);
+}
+
+function toggleShowGeoClrEntry (event) {
+    let cb = ui.getCheckBox( event.target);
+    let e = cb ? ui.getListItemOfElement( cb) : undefined;
+    if (!e) return;
+    if (ui.isCheckBoxSelected( cb)) {
+        if (e !== geoclrEntries[0]) setFollowLatestGeoClr( false);
+        showGeoClrEntry( e);
+    } else {
+        setFollowLatestGeoClr( false); // otherwise the next update would show it again
+        showGeoClrEntry( undefined);
+    }
+}
+
+// replace the displayed GeoColor layer. The old layer is only removed once the globe has loaded the tiles of the new
+// one (no flicker)
+function showGeoClrEntry (e) {
+    if (e !== geoclrShown) {
+        let prev = geoclrLayer;
+        geoclrShown = e;
+        geoclrLayer = undefined;
+
+        if (e) {
+            // a WMS GetMap URL template for EPSG:4326 tiles of 256 declared pixels (which determines the tile level
+            // Cesium selects) but images with `oversample` times the resolution (which Cesium uses as textures)
+            let px = 256 * (config.geoclr.oversample || 1);
+            let provider = new Cesium.UrlTemplateImageryProvider({
+                url: `${config.geoclr.wmsUrl}?service=WMS&version=1.1.1&request=GetMap&layers=${e.layer}&styles=&srs=EPSG:4326` +
+                     `&format=image/png&transparent=true&width=${px}&height=${px}` +
+                     `&bbox={westDegrees},{southDegrees},{eastDegrees},{northDegrees}`,
+                tilingScheme: new Cesium.GeographicTilingScheme(),
+                tileWidth: 256,
+                tileHeight: 256,
+                maximumLevel: config.geoclr.maximumLevel,
+            });
+            let layer = new Cesium.ImageryLayer( provider);
+            layer.alpha = geoclrOpacity;
+            layer.show = isGoesrVisible;
+            geoclrLayer = layer;
+
+            // the registered imagery layers have to be set first (they replace all existing layers and determine
+            // the base map position). The layer might have been replaced in the meantime
+            odinCesium.imageryReadyPromise.then( () => {
+                if (geoclrLayer === layer) {
+                    odinCesium.addImageryLayerAboveBase( layer); // replaces the base map but doesn't cover overlays and data layers
+                    odinCesium.requestRender();
+                }
+            });
+        }
+        if (prev) {
+            // keep showing the previous time step until the tiles of the new one are loaded (no flicker)
+            if (geoclrLayer && isGoesrVisible) removeWhenLoaded( prev); else removeImageryLayer( prev);
+        }
+        odinCesium.requestRender();
+    }
+
+    ui.setVarText( geoclrText, e ? util.toLocalMDHMSString( e.date) + (geoclrFollowLatest ? " (latest)" : "") : "-");
+    ui.updateListItems( geoclrView); // show checkboxes
+}
+
+function removeImageryLayer (layer) {
+    if (odinCesium.viewer.imageryLayers.contains( layer)) odinCesium.viewer.imageryLayers.remove( layer, true);
+    odinCesium.requestRender();
+}
+
+// remove an imagery layer once there are no more pending globe tile loads (or after a timeout)
+function removeWhenLoaded (layer) {
+    let globe = odinCesium.viewer.scene.globe;
+    let remove = () => {
+        globe.tileLoadProgressEvent.removeEventListener( onProgress);
+        clearTimeout( timeout);
+        removeImageryLayer( layer);
+    };
+    let onProgress = (n) => { if (n === 0) remove(); };
+    let timeout = setTimeout( remove, 10000);
+    globe.tileLoadProgressEvent.addEventListener( onProgress);
+}
+
+function toggleFollowLatestGeoClr (event) {
+    geoclrFollowLatest = ui.isCheckBoxSelected( event.target);
+    if (geoclrFollowLatest) showLatestGeoClr(); else showGeoClrEntry( geoclrShown);
+}
+
+function geoClrOpacityChanged (event) {
+    geoclrOpacity = ui.getSliderValue( event.target);
+    if (geoclrLayer) geoclrLayer.alpha = geoclrOpacity;
+    odinCesium.requestRender();
+}
+
+/* #endregion GeoColor */

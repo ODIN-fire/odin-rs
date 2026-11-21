@@ -33,6 +33,9 @@ last scan start + last interval + median publication delay (+ check_delay)
 Station positions are taken from the site registry of the `nexrad` crate, with an optional CSV file
 (`$ODIN_ROOT/data/odin_nexrad/Weather_Radar_Stations.csv`) as fallback for stations that are not in the registry.
 
+We provide the `list_nexrad --stations` tool to query available stations (see below).
+Stations can also be looked up interactively on [NEXRADView](https://www.weather.gov/nl2/NEXRADview).
+
 ## products
 
 | product | name | description |

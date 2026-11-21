@@ -1,0 +1,8 @@
+// GdalConfig - process wide GDAL settings, applied when the odin_gdal crate is loaded (see odin_gdal::GdalConfig)
+GdalConfig(
+    // max size of the GDAL raster block cache (GDAL_CACHEMAX): Some(Mb(<megabytes>)), Some(Percent(<% of RAM>)) or
+    // None for the GDAL default (5% of RAM). An explicit GDAL_CACHEMAX environment variable takes precedence.
+    // The cache holds blocks of all open datasets (e.g. tiles of WMS layers and of written GeoTIFFs until they are
+    // closed), i.e. a large cache causes memory spikes when writing large rasters
+    cache_max: Some(Mb(256)),
+)

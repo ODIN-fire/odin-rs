@@ -26,6 +26,8 @@ export const config = {
         show: true,
     },
 
+    // sources are base maps (property 'base: true', default for sources that are exclusive in the 'globe' group) or
+    // overlays. Base maps are always below overlays (see odinCesium.registerImagerySource)
     sources: [
         {
             pathName:'globe/natgeo',

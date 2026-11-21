@@ -217,6 +217,13 @@ impl MinMaxAvg {
     }
 }
 
+/// report a configuration error (e.g. a missing data file referenced by a config) on the console. Configuration
+/// errors always have to be visible since logging is optional (and might not be enabled), i.e. call this in addition
+/// to logging macros
+pub fn report_config_error (msg: impl std::fmt::Display) {
+    eprintln!("ODIN CONFIGURATION ERROR: {msg}");
+}
+
 #[inline]
 pub fn is_same_ref<T> (r1: &T, r2: &T) -> bool {
     (r1 as *const _) == (r2 as *const _)

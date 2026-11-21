@@ -5,6 +5,7 @@ NexradConfig (
     region: "us-east-1",
 
     // ICAO ids of imported stations (see `list_nexrad --stations` and `nexrad_timing --all`)
+    // (or look up interactively on https://www.weather.gov/nl2/NEXRADview)
     stations: [ "KMUX", "KDAX", "KBBX", "KHNX", "KBHX", "KRGX", "KMAX", "KVBX" ],
 
     products: [ BaseReflectivity, CompositeReflectivity ],

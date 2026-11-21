@@ -21,6 +21,7 @@ odin_actor = { workspace = true }
 odin_common = { workspace = true, features = ["s3"] }
 odin_macro = { workspace = true }
 odin_gdal = { workspace = true }
+gdal-sys = { workspace = true }
 odin_server = { workspace = true }
 odin_cesium = { workspace = true }
 odin_dem = { workspace = true }

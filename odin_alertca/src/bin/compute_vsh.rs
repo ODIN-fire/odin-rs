@@ -40,7 +40,7 @@ define_cli! { ARGS [about="compute_vsh - compute viewshed GeoJSON polygons for A
     resample: String [help="DEM resampling algorithm (GDAL name: near, bilinear, cubic, average..)", long, default_value="bilinear"],
     min_patch: usize [help="min number of grid cells for visible and invisible patches (smaller ones are merged)", long, default_value="50"],
     simplify: f64 [help="polygon simplification tolerance [m]", long, default_value="30"],
-    dem: Option<String> [help="odin_dem server URL or DEM VRT file (default: $ODIN_ROOT/data/odin_dem/3dep13-conus-i16/3dep13-conus-i16.vrt)", long],
+    dem: Option<String> [help="odin_dem server URL or DEM VRT file (default: $ODIN_ROOT/data/odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt)", long],
     output_dir: Option<String> [help="output directory (default: $ODIN_ROOT/data/odin_alertca)", long, short]
 }
 
@@ -88,7 +88,7 @@ fn get_dem_source ()->DemSource {
     match &ARGS.dem {
         Some(s) if s.starts_with("http://") || s.starts_with("https://") => DemSource::Server( s.clone()),
         Some(s) => DemSource::File( EnvPathBuf( PathBuf::from(s))),
-        None => DemSource::File( EnvPathBuf( data_dir().join("odin_dem/3dep13-conus-i16/3dep13-conus-i16.vrt")))
+        None => DemSource::File( EnvPathBuf( data_dir().join("odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt")))
     }
 }
 
