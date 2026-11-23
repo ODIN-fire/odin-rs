@@ -1,0 +1,24 @@
+// OrbitalMosaicConfig - true color mosaics of Sentinel-2 overpasses (see odin_orbital::mosaic_actor)
+// a full CONUS overpass is ~150 tiles, ~15GB download and ~2GB of stored mosaic tiles
+OrbitalMosaicConfig(
+    bbox: None,                 // optional area of interest, e.g. Some((-125.0, 32.0, -114.0, 42.5)) - None imports whole overpasses
+
+    initial_delay: "2h",        // tiles are usually available 3-7h after acquisition
+    poll_interval: "30m",
+    max_poll_duration: "12h",   // after overpass end
+    max_age: "24h",             // mosaics are removed this long after their overpass ended
+
+    min_tile_fraction: 0.5,     // publish once we have half of the expected tiles
+    complete_tile_fraction: 0.9,
+    quiet_polls: 2,             // polls without new tiles (and complete) after which a mosaic is final
+
+    quality: 85,                // lossy WEBP quality of stored tiles
+    max_jobs: 4,                // concurrent tile imports
+
+    wms: (
+        title: "ODIN orbital true color mosaics",
+        max_cache: 536870912,   // 512MB of cached GetMap images
+        max_renders: 4,
+        max_downsample: 1024.0, // mosaics have overviews up to 128x
+    ),
+)

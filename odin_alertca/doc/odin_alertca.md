@@ -210,6 +210,39 @@ The computation is implemented in `odin_gdal::viewshed`:
 With the defaults the SF Bay Area cameras have 90-2150 polygons per viewshed (up to 0.3MB per gzipped file). Note the
 viewshed only considers terrain - vegetation and buildings are not part of the DEM.
 
+## Normalizing Recorded Images
+
+The overlay also contains the camera name and the local (Pacific Time) image date, which makes it the authoritative
+source to identify recorded images (screenshots, downloads). The `normalize_files` tool uses it to store images under
+canonical, unambiguous names that serve as the standard source for image labeling tools:
+
+```
+<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext>     e.g. oregonmt__2026-10-21_114657__3__37.jpg
+```
+
+The camera name is stored without the common `axis-` prefix, the date is in Pacific Time and zoom and azimuth (degrees)
+are rounded to integers.
+
+```shell
+normalize_files                                   # *.jpg|png|webp in current dir -> jpg in current dir
+normalize_files --format webp --quality 80 --delete in_dir out_dir
+normalize_files --recursive --format webp ~/datasets/unprocessed ~/datasets/normalized  # all immediate subdirs
+```
+
+With `--recursive` the input and output directories are root directories: images in each immediate subdirectory
+`<input_dir>/<subdir>` are stored in `<output_dir>/<subdir>` (subdirectories without images are ignored, the output
+directory is excluded if it is inside of the input directory). Output directories are created if they do not exist.
+
+`--format` is `jpg` (default), `png` or `webp`. `--quality` [1-100] applies to `jpg` (default 90) and `webp` (default
+85, quality 100 is lossless). Lossy WEBP is encoded through GDAL since the `image` crate only writes lossless WEBP. For
+1454x815 screenshots WEBP 85 is about half the size of JPG 90 (lossless WEBP is about 3.5x the JPG size). Note that
+converting JPG input to WEBP adds a second lossy compression. Input files that already have the output format are copied
+without re-encoding. `--delete` removes processed input files (inputs that
+are already normalized files in the output directory are never deleted). If an output file already exists and is newer
+than the input it is skipped. This also eliminates duplicates, e.g. several screenshots of the same frame. Stored paths
+are printed to stdout, skipped and failed files to stderr. The tool needs the OCR models in
+`$ODIN_ROOT/data/odin_image/ocr`.
+
 ## Example
 
 ```rust

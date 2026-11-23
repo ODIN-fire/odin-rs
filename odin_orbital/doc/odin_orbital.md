@@ -166,98 +166,195 @@ distance to the closest groung track point < swath-width/2).
 
 ## How to use `odin_orbital` actors
 
-While the `OrbitalHotspotActor` is a pure import actor that is agnostic to how its `Hotspot` and `Overpass` data is used by other actors
-the main application pattern is to instantiate such (per-satellite/instrument) actors so that their 
+### `OverpassActor`
+
+Overpass computation is independent of data products (it only depends on TLEs, the macro region and the instrument scan angle),
+which is why it is factored out into a per-satellite `OverpassActor` that is the upstream of data product actors such as the
+`OrbitalHotspotActor` or the (upcoming) `OrbitalMosaicActor`. This separates the data sources (space-track.org for TLEs,
+FIRMS/STAC for data products) and lets product actors serve several satellites (e.g. sharing a download queue).
+
+The `OverpassActor` keeps an `OverpassStore` with completed (oldest first, at most `max_completed`) and upcoming overpasses. It
+wakes up shortly after the next upcoming overpass has ended, moves all ended overpasses into the completed list, computes new
+upcoming overpasses and then executes its update action with an `OverpassUpdate` (newly completed and newly computed upcoming
+overpasses). Its init action is executed once the initial overpasses are computed. Subscribers that start later can obtain the
+current store with an `ExecOverpassSnapshotAction` message. Overpasses are shared as `Arc<Overpass>` (they include the full
+ground track) and are identified by `(sat_id, start)`. If the initial TLE retrieval fails, the actor reports this on the console
+and retries every 10 minutes.
+
+```shell
+$> cargo run --example monitor_overpasses -- sentinel-2a_msi.ron sentinel-2b_msi.ron noaa-20_viirs.ron
+```
+
+### `OrbitalHotspotActor`
+
+The `OrbitalHotspotActor` imports hotspots (through a `HotspotImporter` such as the FIRMS based `ViirsHotspotImporter`)
+for the completed overpasses of a single satellite. It does not compute overpasses itself - it gets them from the
+`OverpassActor` of the same satellite (initial `SetOverpasses` and subsequent `AddOverpasses` messages). Once an overpass
+is completed the actor schedules a retrieval at the importer specific download time, retrying every 10 min for up to one
+hour (unless the next overpass is imminent, in which case its retrieval also covers the previous one).
+
+The main application pattern is to instantiate `OverpassActor`s and data product actors so that their
 
 - init actions inform a `SpaServer` actor about initial data availability, and
-- overpass- and hotspot actions broadcast such updates as JSON messages to connected clients (processing them with the `odin_orbital.js`
+- update actions broadcast changes as JSON messages to connected clients (processing them with the `odin_orbital.js`
   JS module)
 
-Since the `odin_orbital.js` JS module supports user specified sub-regions (e.g. for incident areas) this pattern normally also involves
-a single [`odin_share::SharedStoreActor`](../odin_share/odin_share.md) so that such areas can be shared with other users.
+The micro services are split along the same lines: the `OrbitalOverpassService` is the base service (satellites,
+overpasses, `odin_orbital.js` module and the `orbital-data/` route for cached files), the `OrbitalHotspotService` only
+sends hotspots. Since the `odin_orbital.js` JS module supports user specified sub-regions (e.g. for incident areas) this
+pattern normally also involves a single [`odin_share::SharedStoreActor`](../odin_share/odin_share.md) so that such areas
+can be shared with other users.
 
 ```
-   OrbitalSatelliteInfo config        shared_items.json data   
-             │                             │                   
-             ▼                             ▼                   
-    ┌───────────────────────┐        ┌─────────────────┐       
-    │ OrbitalHotspotActor 1 ├─┐      │SharedStoreActor │       
-    └─┬─────────────┬───────┘ │      └▲────────────────┘       
-      └─────────────┼─────────┘       │                        
-                    │                 │                        
-                    │  updates(JSON)  │                        
-                    │                 │                        
-                ┌───▼─────────────────▼──────┐                 
-                │ SpaServerActor             │                 
-Server config ─►│                            │                 
-                │   ┌──────────────────────┐ │                 
-                │   │OrbitalHotspotService │ │                 
-                │   └──────────────────────┘ │                 
-                │   ┌──────────────────────┐ │                 
-                │   │ShareService          │ │                 
-                │   └──────────────────────┘ │                 
-                │   ┌──────────────────────┐ │                 
-                │   │...                   │ │                 
-                │   └──────────────────────┘ │                 
-                └─────────────┬──────────────┘                 
-                              │                    server      
-  ────────────────────────────┼────────────────────────────────
-                              │                    clients     
-                      ┌───────▼───────┐                        
-                      │odin_orbital.js│                        
-                      └───────────────┘                        
+                OrbitalSatelliteInfo configs                shared_items.json data
+                             │                                       │
+                             ▼                                       ▼
+                    ┌─────────────────┐                     ┌─────────────────┐
+                    │ OverpassActor N ├─┐                   │SharedStoreActor │
+                    └─┬──────┬────────┘ │                   └────────▲────────┘
+          overpasses  │      └──────────┘                            │
+          ┌───────────▼───────────┐    │ overpasses                  │
+          │ OrbitalHotspotActor N ├─┐  │                             │
+          └─┬─────────────────────┘ │  │                             │
+            └───────────┬───────────┘  │                             │
+                        │ hotspots     │                             │
+                    ┌───▼──────────────▼─────────────────────────────▼──┐
+                    │ SpaServerActor                                    │
+   Server config ──►│   OrbitalOverpassService  OrbitalHotspotService   │
+                    │   ShareService            ...                     │
+                    └─────────────────────────┬─────────────────────────┘
+                                              │                    server
+  ────────────────────────────────────────────┼────────────────────────────
+                                              │                    clients
+                                      ┌───────▼───────┐
+                                      │odin_orbital.js│
+                                      └───────────────┘
 ```
 
-To simplify the setup of multiple `OrbitalHotspotActor` instances we provide the `spawn_orbital_hotspot_actors(..)`
-convenience function that takes the configured satellites and macro region and a (pre) actor handle for the `SpaServer` actor as input.
-
-An example can be found in `src/bin/show_orbital_hotspots.rs` (which also doubles as a test tool for new satellites):
+The `spawn_orbital_actors(..)` convenience function creates and connects the `OverpassActor`s and data product actors for the
+configured satellites (hotspot actors only for instruments with hotspot importers) and returns an `OrbitalActors` object,
+whose `add_services(..)` method adds the respective micro services. An example can be found in `src/bin/show_orbiters.rs`
+(which also doubles as a test tool for new satellites):
 
 ```rust
-use odin_actor::prelude::*;
-use odin_common::define_cli;
-use odin_server::prelude::*;
-use odin_share::prelude::*;
-use odin_orbital::{
-    init_orbital_data, load_config,
-    actor::spawn_orbital_hotspot_actors,
-    hotspot_service::{HotspotSat, OrbitalHotspotService}
-};
-
-define_cli! { ARGS [about="show overpasses and hotspots for given satellites"] =
-    region: String [help="filename of region", short, long, default_value="conus.ron"],
-    sat_infos: Vec<String> [help="filenames of OrbitalSatelliteInfo configs"]
-}
-
 run_actor_system!( actor_system => {
-    // make sure our orbit calculation uses up-to-date ephemeris
-    init_orbital_data()?;
-
     // we need to pre-instantiate a server handle since it is used as input for the other actors
     let pre_server = PreActorHandle::new( &actor_system, "server", 64);
 
     // spawn a shared store actor so that we can share areas of interest with other users
     let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
 
-    // the macro region to calculate overpasses for
-    let region = load_config( &ARGS.region)?;
+    // the macro region to calculate overpasses for and the hotspot data source config
+    let region = load_region_config( &ARGS.region)?;
+    let data = load_config( &ARGS.data)?;
 
-    // spawn N OrbitalHotspotActors feeding into a single SpaServer actor
+    // spawn the overpass and data product actors feeding into a single SpaServer actor
     let sats: Vec<&str> = ARGS.sat_infos.iter().map(|s| s.as_str()).collect();
-    let orbital_sats = spawn_orbital_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), region, &sats)?;
+    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, &sats)?;
 
-    // and finally spawn the SpaServer actor with a OrbitalHotspotService micro-service layer
+    // and finally spawn the SpaServer actor with the orbital micro services
     let hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(
         odin_server::load_config("spa_server.ron")?,
-        "orbital_hotspots",
-        SpaServiceList::new()
-            .add( build_service!( => OrbitalHotspotService::new( orbital_sats) ))
-            .add( build_service!( let hshare = hshare.clone() => ShareService::new( hshare)) )
+        "orbiters",
+        orbital_actors.add_services( SpaServiceList::new())
+            .add( build_service!( let hshare = hshare.clone() => ShareService::new( "odin_share_schema.js", hshare)) )
     ))?;
 
     Ok(())
 });
 ```
+
+## True Color Mosaics
+
+`odin_orbital` can build true color mosaics of high resolution (10-30m) satellite overpasses, starting with
+[Sentinel-2](https://sentiwiki.copernicus.eu/web/s2-mission) MSI. The functions are split into sensor independent modules
+(so that we can add Landsat 8/9 later) and sensor specific ones:
+
+- `stac` - a minimal [STAC](https://stacspec.org) API search client to find the data products (tiles) of an overpass
+- `mosaic` - import of (UTM projected, 8 bit RGB, nodata=0) tiles and mosaic construction
+- `sentinel2` - Sentinel-2 specific data sources and STAC search parameters
+
+### Data Source
+
+We use the Level-2A true color images (`TCI.tif`, 10980x10980 pixels, 10m resolution) of the public
+`s3://sentinel-cogs/sentinel-s2-l2a-cogs/` AWS bucket (no credentials required), which are already Cloud Optimized GeoTIFFs.
+They are cataloged by the [Earth Search](https://earth-search.aws.element84.com/v1) STAC API (collection `sentinel-2-l2a`,
+asset `visual`). A search for the overpass time window and the satellite platform (e.g. `sentinel-2b`) returns the actual
+tiles of an overpass, including partial tiles at the swath edges. This is more accurate than predicting tiles with the
+[Sentinel-2 tiling grid](https://hls.gsfc.nasa.gov/products-description/tiling-system/) kd-tree (`copernicus.rs`), which
+does not know about partial tiles and needs a ~225km search radius to cover all swath edge tiles. Tiles are usually
+available 3-7 hours after acquisition.
+
+### Mosaic Structure
+
+Each overpass is stored in its own directory (e.g. `<cache-dir>/sentinel2/S2B_2026-11-19_1808/`) that contains:
+
+- the imported tiles as lossy WEBP compressed RGBA COGs (`<stac-item-id>.tif`). The alpha band is computed from the nodata
+  value of the source. We cannot use a mask band (which would be the standard for lossy compression) since the GDAL GTI driver
+  ignores mask bands of tiles it has to reproject, i.e. the invalid area of a tile would hide overlapping neighbor tiles
+- `mosaic_<version>.gti.gpkg` - a [GDAL Raster Tile Index](https://gdal.org/en/stable/drivers/raster/gti.html) in EPSG:4326 that
+  combines all tiles regardless of their UTM zone (tiles are reprojected on the fly). Its overview levels 0-3 (factor 2-16)
+  are computed from the tile overviews
+- `overview_<version>.tif` - a low resolution (factor 32) mosaic plus its internal overviews, which are used for the coarser GTI
+  overview levels so that requests for large areas do not have to open all tiles
+
+The GTI can be used as the dataset of a WMS layer with `WmsStyleConfig::Rgba` style. Mosaics are rebuilt with increasing
+versions when new tiles arrive, i.e. ongoing WMS requests can still use the previous version until it is removed.
+
+### `OrbitalMosaicActor`
+
+The `OrbitalMosaicActor` builds and publishes mosaics for the completed overpasses of all satellites of a `MosaicSource`
+(the sensor specific part - `Sentinel2MosaicSource` for Sentinel-2A/B/C). It is a downstream actor of the respective
+`OverpassActor`s and ignores overpasses that can't have data (night time overpasses of passive optical instruments).
+
+Since tiles become available over several hours, possibly out of order, mosaics are published early and then updated:
+
+- polling for tiles starts `initial_delay` after the overpass end and is repeated every `poll_interval`
+- new tiles are imported and the mosaic is rebuilt (new version)
+- a mosaic is published once it has `min_tile_fraction` of the expected tiles (or at the end of polling), after that each
+  new version is re-published
+- polling stops once the mosaic has `complete_tile_fraction` of the expected tiles and `quiet_polls` consecutive polls
+  did not find new tiles, or `max_poll_duration` after the overpass end
+- mosaics (WMS layer and directory) are removed `max_age` after the overpass end
+
+The expected number of tiles is estimated by sampling the swath (or its intersection with the optional `bbox`) with the
+Sentinel-2 tiling kd-tree, which gives ~96% of the tiles found by the STAC search (it misses tiles that only overlap by a
+sliver). Imports run sequentially in a background task (one overpass at a time with concurrent tile imports) so that the
+actor stays responsive. Existing mosaics are re-used after a restart.
+
+The configuration (`sentinel2_mosaic.ron`) has an optional `bbox` area of interest - without it whole overpasses are
+imported (~15GB download / ~2GB storage per CONUS overpass, i.e. 20-40GB of storage with `max_age: "24h"`).
+
+The actor is created by `spawn_orbital_actors(..)` if a `OrbitalMosaicConfig` is provided. The `OrbitalMosaicService` serves
+the mosaics as layers of the `<app>/orbital/wms` WMS endpoint and sends `mosaics` (snapshot) and `mosaicUpdate`
+(`{updated,removed}`) websocket messages, which include the satellite and overpass start time of each mosaic. The
+"completed overpasses" list of the `odin_orbital.js` UI has an `img` column that shows a checkbox for overpasses with
+available mosaics ('-' otherwise). Checked mosaics are displayed above the base map and automatically reloaded when
+a new version is published.
+
+### Tool
+
+```shell
+$> get_overpass --date 2026-11-20T00:00:00Z -p 1 -f 0 sentinel-2b_msi.ron   # computes <cache-dir>/S2B_MSI_<date>.ron overpasses
+$> get_s2_mosaic [--bbox w,s,e,n] [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--kdtree] <overpass.ron>
+```
+
+`--bbox` restricts retrieval to an area of interest, `--list` only lists the tiles of the overpass and `--kdtree` compares
+them with the kd-tree prediction. Already imported tiles are skipped, i.e. interrupted imports can be resumed.
+
+### Data Volume
+
+Example: the S2B overpass of 2026-11-19 18:08 UTC (Mexico to Canada through AZ/UT/WY/MT, 155 tiles):
+
+| | |
+|---|---|
+| download (TCI COGs, DEFLATE) | 14.8 GB (up to ~370 MB per full desert tile, a few MB for cloud/snow or partial tiles) |
+| stored (WEBP q85 RGBA COGs) | 2.0 GB (~1/7.5 of the download) |
+| import time (4 jobs) | ~10 min (~25 MB/s, conversion takes ~5 s per full tile) |
+| mosaic build (GTI + overview) | 4.5 s, overview 2.3 MB |
+| WMS tile request (any zoom level) | ~0.1 s |
+
+CONUS sees 3-5 Sentinel-2 overpasses with ~400-750 tiles per day, i.e. about 40-70 GB of downloads and 5-10 GB of storage.
 
 ## Ephemeris Data
 

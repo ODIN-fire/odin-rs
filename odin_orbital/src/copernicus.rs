@@ -72,3 +72,72 @@ pub fn get_overpass_tiles (kdtree: &TileKdTree, overpass: &Overpass, radius: Len
 
     tiles
 }
+
+/// get the tiles within `radius` of the ground track points of `overpass` that are inside of the optional `bbox`
+/// [west,south,east,north] (degrees). Without bbox this is the same as [`get_overpass_tiles`]
+pub fn get_overpass_tiles_in_bbox (kdtree: &TileKdTree, overpass: &Overpass, radius: Length, bbox: Option<[f64;4]>)->Vec<String> {
+    let Some(bbox) = bbox else { return get_overpass_tiles( kdtree, overpass, radius) };
+
+    let mut set: HashSet<String> = HashSet::new();
+    let dist = radius.get::<meter>().powi(2);
+
+    for ecef in &overpass.track {
+        let c = odin_common::cartographic::Cartographic::from(ecef);
+        let (lon, lat) = (c.longitude.to_degrees(), c.latitude.to_degrees());
+        if lon < bbox[0] || lon > bbox[2] || lat < bbox[1] || lat > bbox[3] { continue }
+
+        let nearest = kdtree
+            .query( &[ecef.x, ecef.y, ecef.z])
+            .best_n_within::<SquaredEuclidean<f64>>( dist, NonZero::new(64 as usize).unwrap())
+            .execute();
+        for nn in nearest.iter() { set.insert( tile_dec(nn.item)); }
+    }
+
+    let mut tiles = Vec::from_iter(set);
+    tiles.sort();
+    tiles
+}
+
+/// get the tiles that cover the swath of `overpass` (inside of the optional `bbox` [west,south,east,north] degrees).
+/// This samples the swath area on a regular grid with about `step_km` spacing and returns the tiles with the nearest
+/// center for each sample point, i.e. it is more accurate than [`get_overpass_tiles`] (which has to use a search radius
+/// that either misses swath edge tiles or includes tiles outside of the swath). The bbox and the swath are extended by
+/// one step to include tiles that are only partially covered. This is still a slight underestimate since STAC searches
+/// also return tiles that only overlap by a sliver (MGRS tiles overlap by ~10km)
+pub fn get_swath_tiles (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<[f64;4]>, step_km: f64)->Vec<String> {
+    use odin_common::{cartographic::Cartographic, cartesian3::Cartesian3};
+
+    let mut set: HashSet<String> = HashSet::new();
+    if overpass.track.len() < 2 { return Vec::new() }
+    let Some(swath_bbox) = overpass.swath_bbox() else { return Vec::new() };
+    let d_lat = step_km / 111.32;
+    let b = match bbox {
+        Some(b) => { // extend by one step since tiles touching the bbox count as intersecting
+            let d_lon = d_lat / b[1].abs().max( b[3].abs()).min(89.0).to_radians().cos();
+            [(b[0]-d_lon).max(swath_bbox[0]), (b[1]-d_lat).max(swath_bbox[1]), (b[2]+d_lon).min(swath_bbox[2]), (b[3]+d_lat).min(swath_bbox[3])]
+        }
+        None => swath_bbox
+    };
+    if b[0] >= b[2] || b[1] >= b[3] { return Vec::new() }
+
+    let max_dist = overpass.mean_swath_width.get::<meter>() + step_km * 1000.0; // swath edge tiles count if partially covered
+    let mut lat = b[1];
+    while lat <= b[3] {
+        let d_lon = d_lat / lat.to_radians().cos().max(0.01);
+        let mut lon = b[0];
+        while lon <= b[2] {
+            let p: Cartesian3 = Cartographic::from_degrees( lon, lat, 0.0).into();
+            let tp = overpass.closest_track_point( &p);
+            if (&p - &tp).length() <= max_dist {
+                let nearest = kdtree.query( &[p.x, p.y, p.z]).nearest_one::<SquaredEuclidean<f64>>().execute();
+                set.insert( tile_dec( nearest.item));
+            }
+            lon += d_lon;
+        }
+        lat += d_lat;
+    }
+
+    let mut tiles = Vec::from_iter(set);
+    tiles.sort();
+    tiles
+}

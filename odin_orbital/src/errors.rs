@@ -32,6 +32,12 @@ pub enum OdinOrbitalError {
     #[error("http error {0}")]
     HttpError( #[from] odin_common::net::OdinNetError),
 
+    #[error("gdal error {0}")]
+    GdalError( #[from] odin_gdal::errors::OdinGdalError),
+
+    #[error("gdal error {0}")]
+    GdalLibError( #[from] odin_gdal::GdalError),
+
     #[error("Propagation error {0}")]
     Sgp4Error( #[from] satkit::sgp4::Error ),
 

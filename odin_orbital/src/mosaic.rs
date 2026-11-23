@@ -1,0 +1,267 @@
+/*
+ * Copyright 2026 Peter Mehlitz
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://apache.org
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under
+ * the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+ * either express or implied. See the License for the specific language governing permissions
+ * and limitations under the License.
+ */
+
+//! sensor independent functions to build true color mosaics of satellite overpasses from (UTM projected) RGB tiles
+//! such as Sentinel-2 TCI images or Landsat 8/9 band composites.
+//!
+//! A mosaic is a directory that contains
+//!  - the imported tiles as lossy WEBP compressed RGBA COGs (`<tile-id>.tif`). The alpha band is computed from the
+//!    nodata value (0) of the source tiles. We need an alpha band (instead of a GDAL mask band, which would be the
+//!    standard for JPEG compression) since the GTI driver ignores mask bands of tiles it has to reproject, i.e.
+//!    tile areas outside of the valid data would hide overlapping neighbor tiles
+//!  - a GDAL Raster Tile Index (`mosaic_<version>.gti.gpkg`) in EPSG:4326 that combines all tiles regardless of their
+//!    UTM zone (tiles are reprojected on the fly). The GTI exposes the tile overviews (factor 2,4,8,16) as its own overviews
+//!  - a low resolution overview mosaic (`overview_<version>.tif`, factor 32 and its internal overviews) that is used for
+//!    coarser overview levels so that requests for large areas don't have to open all tiles
+//!
+//! Mosaics are rebuilt with increasing versions when new tiles become available, i.e. the files of a previous version
+//! can still be used by ongoing requests until they are removed with [`remove_old_versions`].
+//!
+//! The GTI can be used as the dataset of a WMS layer with [`odin_gdal::wms_srv::WmsStyleConfig::Rgba`] style
+
+use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
+use reqwest::Client;
+use tokio::{sync::Semaphore, task::JoinSet};
+use odin_common::net::download_url;
+use odin_gdal::{Dataset, apps::{tile_index, translate, warp}};
+use crate::errors::{Result, OdinOrbitalError, op_failed};
+
+/// file name of the GDAL Raster Tile Index of a mosaic version
+pub fn gti_name (version: u32)->String { format!("mosaic_{version}.gti.gpkg") }
+
+/// file name of the low resolution overview mosaic of a mosaic version
+pub fn overview_name (version: u32)->String { format!("overview_{version}.tif") }
+
+fn parse_version (fname: &str)->Option<u32> {
+    fname.strip_prefix("mosaic_").and_then( |s| s.strip_suffix(".gti.gpkg"))
+        .or_else( || fname.strip_prefix("overview_").and_then( |s| s.strip_suffix(".tif")))
+        .and_then( |s| s.parse::<u32>().ok())
+}
+
+fn is_mosaic_file (fname: &str)->bool { parse_version( fname).is_some() }
+
+/// the latest mosaic version (and its GTI path) in `dir`, if any
+pub fn find_latest_mosaic (dir: &Path)->Option<(u32,PathBuf)> {
+    let rd = fs::read_dir( dir).ok()?;
+    rd.filter_map( |e| e.ok())
+        .filter_map( |e| e.file_name().to_str().and_then( |n| if n.ends_with(".gti.gpkg") { parse_version( n) } else { None }))
+        .max()
+        .map( |v| (v, dir.join( gti_name( v))))
+}
+
+/// remove all mosaic files (GTI and overview) in `dir` that have a version < `version`
+pub fn remove_old_versions (dir: &Path, version: u32) {
+    if let Ok(rd) = fs::read_dir( dir) {
+        for e in rd.filter_map( |e| e.ok()) {
+            if let Some(v) = e.file_name().to_str().and_then( parse_version) {
+                if v < version { let _ = fs::remove_file( e.path()); }
+            }
+        }
+    }
+}
+
+/// number of overview levels of the GTI that are computed from tile overviews (factor 2^(i+1))
+const N_TILE_OVERVIEWS: usize = 4;
+
+/// downsampling factor of the overview mosaic
+const OVERVIEW_FACTOR: usize = 32;
+
+const M_PER_DEG_LAT: f64 = 111_320.0;
+
+/// RGB source tile of a mosaic
+#[derive(Debug, Clone)]
+pub struct MosaicTileSource {
+    pub id: String, // unique tile id - used as the file name of the imported tile
+    pub url: String, // URL of the (RGB, 8 bit, nodata=0) source GeoTIFF
+}
+
+#[derive(Debug, Clone)]
+pub struct MosaicOptions {
+    pub quality: u8, // lossy WEBP quality [1-100]
+    pub max_jobs: usize, // max number of concurrent tile imports
+    pub gdal_threads: usize, // number of threads per tile conversion
+}
+
+impl Default for MosaicOptions {
+    fn default()->Self { MosaicOptions { quality: 85, max_jobs: 4, gdal_threads: 2 } }
+}
+
+/// result of a single tile import
+#[derive(Debug, Clone)]
+pub struct TileImport {
+    pub id: String,
+    pub path: PathBuf,
+    pub downloaded: u64, // bytes (0 if the tile already existed)
+    pub stored: u64, // bytes of the imported tile
+    pub secs: f64,
+}
+
+/// the EPSG:4326 cell size in degrees (x,y) that corresponds to `res_m` meters at latitude `lat_deg`
+pub fn res_deg (res_m: f64, lat_deg: f64)->(f64,f64) {
+    let dy = res_m / M_PER_DEG_LAT;
+    (dy / lat_deg.to_radians().cos(), dy)
+}
+
+/// import all `sources` into `dir` (concurrently), skipping tiles that already exist. Each result is either a
+/// successful [`TileImport`] or the error for the respective source (failing tiles do not abort the import).
+/// `on_done` is called whenever a tile import has completed (e.g. to report progress)
+pub async fn import_tiles<F> (client: &Client, sources: &[MosaicTileSource], dir: &Path, opts: &MosaicOptions, on_done: F)
+    ->Vec<(MosaicTileSource,Result<TileImport>)>
+    where F: Fn(&MosaicTileSource,&Result<TileImport>)
+{
+    let semaphore = Arc::new( Semaphore::new( opts.max_jobs.max(1)));
+    let mut join_set = JoinSet::new();
+
+    for (i,src) in sources.iter().enumerate() {
+        let semaphore = semaphore.clone();
+        let client = client.clone();
+        let src = src.clone();
+        let dir = dir.to_path_buf();
+        let opts = opts.clone();
+
+        join_set.spawn( async move {
+            let _permit = semaphore.acquire_owned().await;
+            let res = import_tile( &client, &src, &dir, &opts).await;
+            (i, src, res)
+        });
+    }
+
+    let mut results: Vec<(usize,MosaicTileSource,Result<TileImport>)> = Vec::with_capacity( sources.len());
+    while let Some(jr) = join_set.join_next().await {
+        match jr {
+            Ok(r) => { on_done( &r.1, &r.2); results.push( r) }
+            Err(e) => eprintln!("tile import task failed: {e}") // only on panic - we don't know the source
+        }
+    }
+    results.sort_by_key( |r| r.0);
+    results.into_iter().map( |(_,src,res)| (src,res)).collect()
+}
+
+/// download the source tile and convert it into a RGBA WEBP COG. The source is downloaded completely before
+/// conversion (instead of GDAL /vsicurl/ range requests) so that we can retry and report separately
+pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, opts: &MosaicOptions)->Result<TileImport> {
+    let t0 = Instant::now();
+    let path = dir.join( format!("{}.tif", src.id));
+    if path.is_file() {
+        return Ok( TileImport { id: src.id.clone(), stored: fs::metadata( &path)?.len(), path, downloaded: 0, secs: 0.0 })
+    }
+
+    let src_path = dir.join( format!("{}.src.tif", src.id));
+    let downloaded = download_url( client, &src.url, None::<&Vec<(String,String)>>, &src_path).await?;
+
+    let tmp_path = dir.join( format!("{}.tif.tmp", src.id));
+    let (quality, threads) = (opts.quality, opts.gdal_threads);
+    let res = {
+        let (src_path, tmp_path) = (src_path.clone(), tmp_path.clone());
+        tokio::task::spawn_blocking( move || convert_rgb_tile( &src_path, &tmp_path, quality, threads)).await
+    };
+    let _ = fs::remove_file( &src_path);
+
+    match res {
+        Ok(Ok(())) => {
+            fs::rename( &tmp_path, &path)?;
+            Ok( TileImport { id: src.id.clone(), stored: fs::metadata( &path)?.len(), path, downloaded, secs: t0.elapsed().as_secs_f64() })
+        }
+        Ok(Err(e)) => { let _ = fs::remove_file( &tmp_path); Err(e) }
+        Err(e) => { let _ = fs::remove_file( &tmp_path); Err( op_failed!("tile conversion task failed: {e}")) }
+    }
+}
+
+/// convert a RGB (8 bit, nodata=0) GeoTIFF into a lossy WEBP compressed RGBA COG with internal overviews. The alpha
+/// band is derived from the nodata value, which is then removed. This is a blocking function
+pub fn convert_rgb_tile (src: &Path, dst: &Path, quality: u8, threads: usize)->Result<()> {
+    let src_ds = Dataset::open( src)?;
+    let quality = format!("QUALITY={}", quality.clamp(1,100));
+    let threads = format!("NUM_THREADS={}", threads.max(1));
+
+    translate( &src_ds, dst, &[
+        "-of", "COG", "-co", "COMPRESS=WEBP", "-co", &quality, "-co", &threads, "-co", "OVERVIEW_RESAMPLING=AVERAGE",
+        "-b", "1", "-b", "2", "-b", "3", "-b", "mask", "-colorinterp", "red,green,blue,alpha", "-a_nodata", "none"
+    ])?;
+    Ok(())
+}
+
+/// build version `version` of the GTI (and the overview mosaic it uses) for the given imported `tiles` in `dir`. The
+/// resolution of the mosaic is given in degrees (see [`res_deg`]). Returns the path of the GTI. Files of previous
+/// versions are not touched. This is a blocking function
+pub fn build_mosaic (dir: &Path, tiles: &[PathBuf], res: (f64,f64), quality: u8, version: u32)->Result<PathBuf> {
+    if tiles.is_empty() { return Err( op_failed!("no tiles for mosaic in {}", dir.display())) }
+
+    let gti_path = dir.join( gti_name( version));
+    let ovr_path = dir.join( overview_name( version));
+
+    let mut tile_names: Vec<String> = Vec::with_capacity( tiles.len());
+    for p in tiles {
+        let p = fs::canonicalize( p)?; // GTI locations should not depend on the current dir
+        tile_names.push( p.to_str().ok_or_else( || op_failed!("invalid tile path {}", p.display()))?.to_string());
+    }
+    let tile_names: Vec<&str> = tile_names.iter().map( |s| s.as_str()).collect();
+
+    // (1) GTI with tile overview levels
+    let mut meta: Vec<String> = (0..N_TILE_OVERVIEWS).map( |i| format!("OVERVIEW_{i}_FACTOR={}", 1 << (i+1))).collect();
+    create_gti( &gti_path, &tile_names, res, &meta)?;
+
+    // (2) overview mosaic computed from GTI tile overviews
+    let _ = fs::remove_file( &ovr_path);
+    let n_ovr = {
+        let gti_ds = Dataset::open( &gti_path)?;
+        let (w, h) = gti_ds.raster_size();
+        let (w, h) = (w.div_ceil( OVERVIEW_FACTOR).to_string(), h.div_ceil( OVERVIEW_FACTOR).to_string());
+        let quality = format!("QUALITY={}", quality.clamp(1,100));
+        let ovr_ds = warp( &[&gti_ds], &ovr_path, &[
+            "-of", "COG", "-ts", &w, &h, "-r", "average", "-ovr", "AUTO", "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
+            "-co", "COMPRESS=WEBP", "-co", &quality, "-co", "NUM_THREADS=ALL_CPUS", "-co", "OVERVIEW_RESAMPLING=AVERAGE"
+        ])?;
+        ovr_ds.rasterband(1)?.overview_count()?.max(0) as usize
+    };
+
+    // (3) GTI with tile overviews and overview mosaic levels
+    let ovr_name = fs::canonicalize( &ovr_path)?.to_str().ok_or_else( || op_failed!("invalid overview path"))?.to_string();
+    let mut idx = N_TILE_OVERVIEWS;
+    meta.push( format!("OVERVIEW_{idx}_DATASET={ovr_name}"));
+    for level in 0..n_ovr {
+        idx += 1;
+        meta.push( format!("OVERVIEW_{idx}_DATASET={ovr_name}"));
+        meta.push( format!("OVERVIEW_{idx}_OPEN_OPTIONS=OVERVIEW_LEVEL={level}"));
+    }
+    create_gti( &gti_path, &tile_names, res, &meta)?;
+
+    Ok( gti_path)
+}
+
+fn create_gti (gti_path: &Path, tile_names: &[&str], res: (f64,f64), meta: &[String])->Result<()> {
+    let _ = fs::remove_file( gti_path);
+    let (rx, ry) = (res.0.to_string(), res.1.to_string());
+
+    let mut args: Vec<&str> = vec![
+        "-f", "GPKG", "-t_srs", "EPSG:4326", "-lyr_name", "tiles", "-tr", &rx, &ry,
+        "-ot", "Byte", "-bandcount", "4", "-colorinterp", "red,green,blue,alpha"
+    ];
+    for m in meta { args.push( "-mo"); args.push( m.as_str()); }
+
+    tile_index( gti_path, tile_names, &args)?;
+    Ok(())
+}
+
+/// the sorted paths of all imported tiles in `dir`
+pub fn get_tile_paths (dir: &Path)->Result<Vec<PathBuf>> {
+    let mut tiles: Vec<PathBuf> = fs::read_dir( dir)?
+        .filter_map( |e| e.ok().map( |e| e.path()))
+        .filter( |p| p.is_file() && p.file_name().and_then( |n| n.to_str())
+                     .map( |n| n.ends_with(".tif") && !n.ends_with(".src.tif") && !is_mosaic_file( n)).unwrap_or(false))
+        .collect();
+    tiles.sort();
+    Ok(tiles)
+}

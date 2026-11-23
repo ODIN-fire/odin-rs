@@ -4,6 +4,15 @@ export const config = {
         description: "active fire detection using polar orbiting satellites",
         show: true,
     },
+    // true color mosaics of overpasses (if the server has an OrbitalMosaicActor)
+    mosaic: {
+        opacity: 1.0,
+        // we declare 256 pixel tiles (so that mosaics use the same levels as other imagery) but request images with
+        // `oversample` times the resolution (see odin_goesr_config.js)
+        oversample: 2,
+        maximumLevel: 14,    // most detailed (geographic tiling scheme) level we request (~5m with oversample 2, tiles have 10m cells)
+        wmsUrl: "orbital/wms",
+    },
     checkInterval: 60000, // check for completed overpasses once per minute
     maxAgeInDays: 10, // maximum age (in days) after which we drop completed overpasses
     timeSteps: [

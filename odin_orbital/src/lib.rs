@@ -52,19 +52,30 @@ pub use orbitinfo::OrbitInfo;
 pub mod overpass;
 pub use overpass::Overpass;
 
+pub mod overpass_actor;
+pub use overpass_actor::{OverpassActor, OverpassActorMsg, OverpassStore, OverpassUpdate};
+
 pub mod tle_store;
 pub use tle_store::TleStore;
 
 pub mod firms;
 use firms::ViirsHotspotImporter;
 
-pub mod actor;
-pub use actor::OrbitalHotspotActor;
+pub mod hotspot_actor;
+pub use hotspot_actor::{OrbitalHotspotActor, OrbitalActors, spawn_orbital_actors};
 
 pub mod hotspot_service;
 pub use hotspot_service::OrbitalHotspotService;
 
+pub mod overpass_service;
+pub use overpass_service::OrbitalOverpassService;
+
 pub mod copernicus;
+pub mod stac;
+pub mod mosaic;
+pub mod sentinel2;
+pub mod mosaic_actor;
+pub mod mosaic_service;
 
 define_load_config!{}
 define_load_asset!{}
@@ -367,12 +378,12 @@ impl HotspotImporter for NoHotspotImporter {
 /// aggregation of orbit segment and resulting instrument data (to be filled in once such data becomes available)
 #[public_struct]
 pub struct CompletedOverpass<T> {
-    overpass: Overpass, // the time & trajectory
+    overpass: Arc<Overpass>, // the time & trajectory (shared with the OverpassActor and other data product actors)
     data: Option<T>     // e.g. hotspots received for this overpass - optional since we might not have received data yet
 }
 
 impl<T> CompletedOverpass<T> {
-    pub fn new (overpass: Overpass)->Self { CompletedOverpass { overpass, data: None } }
+    pub fn new (overpass: Arc<Overpass>)->Self { CompletedOverpass { overpass, data: None } }
 }
 
 //--- general utility functions and types

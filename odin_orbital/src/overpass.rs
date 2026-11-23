@@ -163,6 +163,34 @@ impl Overpass {
         }
     }
 
+    /// is the satellite moving southwards during this overpass (descending node). For sun-synchronous satellites with
+    /// passive optical instruments (Sentinel-2, Landsat) this means a daytime overpass
+    pub fn is_descending (&self)->bool {
+        match (self.track.first(), self.track.last()) {
+            (Some(p0), Some(p1)) => Cartographic::from(p0).latitude > Cartographic::from(p1).latitude,
+            _ => false
+        }
+    }
+
+    /// approximate geographic bounding box [west,south,east,north] (degrees) of the area covered by the swath, i.e.
+    /// the ground track extended by the (single side) mean swath width. Note this does not handle tracks that cross
+    /// the antimeridian. Returns None if there is no track
+    pub fn swath_bbox (&self)->Option<[f64;4]> {
+        if self.track.is_empty() { return None }
+
+        let (mut west, mut south, mut east, mut north) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in &self.track {
+            let c = Cartographic::from(p);
+            let (lon, lat) = (c.longitude.to_degrees(), c.latitude.to_degrees());
+            west = west.min(lon); east = east.max(lon); south = south.min(lat); north = north.max(lat);
+        }
+
+        let d_lat = self.mean_swath_width.get::<meter>() / 111_320.0;
+        let max_abs_lat = (north.abs().max( south.abs()) + d_lat).min( 89.0);
+        let d_lon = d_lat / max_abs_lat.to_radians().cos();
+        Some( [west - d_lon, (south - d_lat).max(-90.0), east + d_lon, (north + d_lat).min(90.0)])
+    }
+
     pub fn bearing_to_closest_track_point (&self, cp: Cartographic) -> Angle360 {
         let p = Cartesian3::from(cp);
         let gp = self.closest_track_point(&p);

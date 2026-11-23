@@ -14,6 +14,7 @@
 #![allow(unused)]
 
 pub mod errors;
+pub mod apps;
 pub mod warp;
 pub mod contour;
 pub mod grid;

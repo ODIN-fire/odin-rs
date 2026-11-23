@@ -24,7 +24,7 @@ use odin_himawari::{ self,
     HimawariConfig, HimawariHotspotStore, HimawariHotspotSet,
     service::HimawariHotspotService, actor::HimawariHotspotActor, live_importer::LiveHimawariHotspotImporter
 };
-use odin_orbital::{actor::spawn_orbital_hotspot_actors,hotspot_service::OrbitalHotspotService,firms::FirmsConfig};
+use odin_orbital::{hotspot_actor::spawn_orbital_actors,firms::FirmsConfig};
 use odin_share::prelude::*;
 use odin_geolayer::GeoLayerService;
 use odin_openmeteo::{self,OpenMeteoActor,wx_service::OpenMeteoService};
@@ -118,8 +118,8 @@ run_actor_system!( actor_system => {
         "noaa-21_viirs.ron", "noaa-20_viirs.ron", "snpp_viirs.ron",
         "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron", // those don't have hotspot data yet
     ];
-    let orbital_sats = spawn_orbital_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, &orbital_sat_configs)?;
-    let svc_list = svc_list.add( build_service!( => OrbitalHotspotService::new( orbital_sats)));
+    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, None, &orbital_sat_configs)?; // no mosaics yet
+    let svc_list = orbital_actors.add_services( svc_list);
 
     //--- finally spawn the server actor
     let _hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(

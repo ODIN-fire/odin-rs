@@ -21,8 +21,8 @@ use odin_common::{arc,json_writer::JsonWriter, vec_boxed};
 use odin_scrub;
 use odin_actor::prelude::*;
 use odin_server::prelude::*;
-use odin_goesr::{GoesrService, actor::spawn_goesr_hotspot_actors};
-use odin_orbital::{actor::spawn_orbital_hotspot_actors,hotspot_service::OrbitalHotspotService,firms::FirmsConfig};
+use odin_goesr::{GoesrService, actor::spawn_goesr_hotspot_actors, goesr_service::spawn_goesr_geoclr_actor};
+use odin_orbital::{hotspot_actor::spawn_orbital_actors,firms::FirmsConfig};
 use odin_share::prelude::*;
 use odin_geolayer::GeoLayerService;
 use odin_sentinel::{PollConnector, SentinelActor, sentinel_service::SentinelService};
@@ -134,7 +134,8 @@ run_actor_system!( actor_system => {
     //--- spawn the GOES-R actors
     let goesr_sat_configs = vec![ "goes_18.ron", "goes_19.ron" ];
     let goesr_sats = spawn_goesr_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), &goesr_sat_configs, "fdcc")?;
-    let svc_list = svc_list.add( build_service!( => GoesrService::new( goesr_sats)));
+    let goesr_geoclr = spawn_goesr_geoclr_actor( &mut actor_system, pre_server.to_actor_handle(), "geoclr", odin_goesr::load_config( "goesr_geoclr.ron")?)?;
+    let svc_list = svc_list.add( build_service!( => GoesrService::new( goesr_sats).with_geoclr( goesr_geoclr)));
 
     //--- spawn the orbital satellite actors
     let region = odin_orbital::load_region_config( "conus.ron")?;
@@ -145,8 +146,9 @@ run_actor_system!( actor_system => {
         "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron", // those don't have hotspot data yet
         //"otc-1.ron", "otc-2.ron", "otc-3.ron", "otc-4.ron", "otc-5.ron", "otc-6.ron", "otc-7.ron", "otc-8.ron",
     ];
-    let orbital_sats = spawn_orbital_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, &orbital_sat_configs)?;
-    let svc_list = svc_list.add( build_service!( => OrbitalHotspotService::new( orbital_sats)));
+    let mosaic_config = odin_orbital::load_config( "sentinel2_mosaic.ron")?; // true color mosaics for Sentinel-2 overpasses
+    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, Some(mosaic_config), &orbital_sat_configs)?;
+    let svc_list = orbital_actors.add_services( svc_list);
 
     //--- spawn AlertCaActor
     let sender_id = "alertca";

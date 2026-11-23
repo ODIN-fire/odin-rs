@@ -21,9 +21,15 @@ import * as dialogs from "../odin_server/ui_dialogs.js";
 import * as ws from "../odin_server/ws.js";
 import * as odinCesium from "../odin_cesium/odin_cesium.js";
 
-const MODULE_PATH ="odin_orbital::hotspot_service::OrbitalHotspotService";
+// orbital data is provided by several services (with their own websocket message sources): the overpass service is the
+// base (satellites, overpasses), data product services (hotspots, ..) refer to its overpasses
+const OVERPASS_MODULE_PATH = "odin_orbital::overpass_service::OrbitalOverpassService";
+const HOTSPOT_MODULE_PATH = "odin_orbital::hotspot_service::OrbitalHotspotService";
+const MOSAIC_MODULE_PATH = "odin_orbital::mosaic_service::OrbitalMosaicService";
 
-ws.addWsHandler( MODULE_PATH, handleWsMessages);
+ws.addWsHandler( OVERPASS_MODULE_PATH, handleWsMessages);
+ws.addWsHandler( HOTSPOT_MODULE_PATH, handleWsMessages);
+ws.addWsHandler( MOSAIC_MODULE_PATH, handleWsMessages);
 main.addShareHandler( handleShareMessage);
 
 var lastInit = undefined; // epoch when we last got initialized through the websocket
@@ -62,10 +68,23 @@ var hsOutlinePrimitive = undefined; // the surface footprint polyline of a (smal
 var areaInfoText = undefined;
 
 function resetData () {
+    completedEntries.forEach( oe => hideMosaic( oe));
     satelliteEntries = [];
     upcomingEntries = [];
     completedEntries = [];
+    pendingHsLists = [];
+    mosaicInfos.clear();
 }
+
+// published true color mosaics (WMS layers), keyed by "<satId>:<overpass start>". Kept separately since mosaic and
+// overpass messages come from different actors
+var mosaicInfos = new Map();
+var isOrbitalVisible = config.layer.show;
+
+function mosaicKey (satId, start) { return `${satId}:${start}`; }
+
+// hotspot lists we received before their overpasses (data product and overpass messages come from different actors)
+var pendingHsLists = [];
 
 class SatelliteEntry {
     constructor(sat) {
@@ -98,6 +117,11 @@ class OverpassEntry {
 
         // the data for this overpass - set when we get a hotspots message
         this.hsList = undefined;
+
+        // the true color mosaic for this overpass - set when we get a mosaics/mosaicUpdate message
+        this.mosaic = mosaicInfos.get( mosaicKey( o.satId, o.start));
+        this.showMosaic = false;
+        this.mosaicLayer = undefined; // Cesium.ImageryLayer if shown
     }
 
     stats () {
@@ -158,7 +182,7 @@ function createIcon() {
 }
 
 function createWindow() {
-    return ui.Window("Orbiting Satellite Hotspots", "orbital", "./asset/odin_orbital/polar-sat-icon.svg")(
+    return ui.Window("Orbiting Satellites", "orbital", "./asset/odin_orbital/polar-sat-icon.svg")(
         ui.LayerPanel("orbital"),
         ui.Panel("area", false)(
             (sharedAreasView = ui.TreeList("orbital.areas", 10, "30rem", setAreaFromSelection)),
@@ -177,7 +201,7 @@ function createWindow() {
                 ui.RowContainer(null,null,"upcoming overpasses")(
                     ui.List("orbital.upcoming", 5)
                 ),
-                ui.HorizontalSpacer(0.5),
+                ui.HorizontalSpacer(0.3),
                 ui.RowContainer(null,null,"completed overpasses")(
                     ui.List("orbital.past", 5, selectCompleted)
                 )
@@ -194,7 +218,7 @@ function createWindow() {
         ui.Panel("hotspots", false)(
             ui.List("orbital.hotspots", 10, null, null, null, zoomToHotspot)
         ),
-        ui.Panel("layer parameters", false)(
+        ui.Panel("display parameters", false)(
             ui.RowContainer()(
                 ui.ColumnContainer("align_right")(
                     ui.Slider("max age [d]", "orbital.history", setOrbitalHistory),
@@ -243,7 +267,8 @@ function initPastView() {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
             { name: "swt", tip: "show swath/ground track", width: "2rem", attrs: [], map: e => ui.createCheckBox(e.showSwath, toggleShowSwath) },
             { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => satName(e.satId) },
-            { name: "hot", tip: "number of high-confidence / total hotspots", width: "6rem", attrs: ["fixed", "alignRight"], map: e => e.stats() },
+            { name: "img", tip: "show true color mosaic ('-' if not available (yet))", width: "1.4rem", attrs: [], map: e => e.mosaic ? ui.createCheckBox(e.showMosaic, toggleShowMosaic) : "  -" },
+            { name: "hot", tip: "number of high-confidence / total hotspots", width: "5rem", attrs: ["fixed", "alignRight"], map: e => e.stats() },
             { name: "date", tip: "overpass end date", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.end) }
         ]);
     }
@@ -499,6 +524,10 @@ function handleWsMessages(msgType, msg) {
             handleOverpassMessage(msg); break;
         case "hotspots":
             handleHotspotMessage(msg); break;
+        case "mosaics":
+            handleMosaicsMessage(msg); break;
+        case "mosaicUpdate":
+            handleMosaicUpdateMessage(msg); break;
         default:
             console.log("unknown websock message ", msgType, " ignored");
             break;
@@ -527,7 +556,11 @@ function handleOverpassMessage(overpasses) {
             loadPromises.push( loadTrack(oe));
         }
 
-        util.withAllPromises( loadPromises, ()=>updateAll());
+        util.withAllPromises( loadPromises, ()=> {
+            updateAll();
+            attachPendingHotspots();
+            attachPendingMosaics();
+        });
     });
 }
 
@@ -610,6 +643,7 @@ function dropOldCompletedOverpasses (now) {
     let maxAgeInMillis = maxAgeInDays * 86400000;
     for (let i = completedEntries.length - 1; i>= 0; i--) {
         if ((now - completedEntries[i].end) > maxAgeInMillis) {
+            hideMosaic( completedEntries[i]);
             completedEntries.pop();
         }
     }
@@ -626,16 +660,31 @@ function handleHotspotMessage(hotspots) {
         updateCompletedOverpasses(now); // first make sure we have up-to-date completedEntries
 
         for (let hsList of hotspots) {
-            let oe = completedEntries.find( (oe) => { return (oe.satId == hsList.satId) && (oe.end == hsList.end); });
-            if (oe) {
-                oe.hsList = hsList;
-                ui.updateListItem( completedView, oe); // might not show if filtered
-                loadHotspots(oe); // trampoline action - load full hsList (with hotspots) from file
-            } else {
-                console.log("warning: un-associated hotspots for ", hsList,satId, " at ", util.toLocalMDHMString(hsList.end));
+            if (!attachHotspots( hsList)) { // we don't have the overpass yet - keep it until we get it
+                pendingHsLists = pendingHsLists.filter( (h) => !((h.satId == hsList.satId) && (h.end == hsList.end)));
+                pendingHsLists.push( hsList);
             }
         }
     });
+}
+
+function attachHotspots (hsList) {
+    let oe = completedEntries.find( (oe) => { return (oe.satId == hsList.satId) && (oe.end == hsList.end); });
+    if (oe) {
+        oe.hsList = hsList;
+        ui.updateListItem( completedView, oe); // might not show if filtered
+        loadHotspots(oe); // trampoline action - load full hsList (with hotspots) from file
+        return true;
+    } else {
+        return false;
+    }
+}
+
+function attachPendingHotspots () {
+    if (pendingHsLists.length > 0) {
+        pendingHsLists = pendingHsLists.filter( (hsList) => !attachHotspots( hsList));
+        if (pendingHsLists.length > 0) console.log("orbital hotspot lists without overpasses: ", pendingHsLists.length);
+    }
 }
 
 function loadHotspots (oe) {
@@ -662,6 +711,8 @@ function computeHotspotFootprints (hotspots) {
 }
 
 function showOrbital(cond) {
+    isOrbitalVisible = cond;
+    completedEntries.forEach( oe => { if (oe.mosaicLayer) oe.mosaicLayer.show = cond; });
     showHotspotAssets(cond);
     if (areaAsset) areaAsset.show = cond;
     odinCesium.requestRender();
@@ -897,6 +948,7 @@ function clearOrbits () {
 
     ui.clearSelectedListItem(completedView);
     ui.clearListItemCheckBoxes(completedView);
+    completedEntries.forEach( oe => hideMosaic( oe)); // the mosaic checkboxes were just cleared
 
     clearHotspotAssets();
     odinCesium.requestRender();
@@ -1161,6 +1213,110 @@ function distSquared (p, q) {
 }
 
 //--- shared items
+
+//--- true color mosaics
+
+// snapshot of all published mosaics (sent on connection or when the mosaic actor gets initialized)
+function handleMosaicsMessage (mosaics) {
+    let layers = new Set( mosaics.map( m => m.layer));
+    for (let [key,info] of mosaicInfos) { // remove mosaics that are no longer published
+        if (!layers.has( info.layer)) setOverpassMosaic( key, undefined);
+    }
+    for (let m of mosaics) setOverpassMosaic( mosaicKey( m.satId, m.start), m);
+}
+
+function handleMosaicUpdateMessage (update) {
+    for (let layer of update.removed) {
+        for (let [key,info] of mosaicInfos) { if (info.layer === layer) setOverpassMosaic( key, undefined); }
+    }
+    for (let m of update.updated) setOverpassMosaic( mosaicKey( m.satId, m.start), m);
+}
+
+// set (or remove if info is undefined) the mosaic of an overpass. If it is shown and has a new version we reload it
+function setOverpassMosaic (key, info) {
+    if (info) mosaicInfos.set( key, info); else mosaicInfos.delete( key);
+
+    let oe = completedEntries.find( oe => mosaicKey( oe.satId, oe.start) === key);
+    if (oe) {
+        let prev = oe.mosaic;
+        oe.mosaic = info;
+        if (!info) {
+            hideMosaic( oe);
+        } else if (oe.showMosaic && (!prev || prev.version !== info.version)) {
+            showMosaic( oe); // replace with new version
+        }
+        ui.updateListItem( completedView, oe); // might not show if filtered
+    }
+}
+
+// mosaics might have been published before we got the overpass (e.g. on connection)
+function attachPendingMosaics () {
+    for (let oe of completedEntries) {
+        if (!oe.mosaic) {
+            let info = mosaicInfos.get( mosaicKey( oe.satId, oe.start));
+            if (info) {
+                oe.mosaic = info;
+                ui.updateListItem( completedView, oe);
+            }
+        }
+    }
+}
+
+function toggleShowMosaic (event) {
+    let cb = ui.getCheckBox( event.target);
+    let oe = cb ? ui.getListItemOfElement( cb) : undefined;
+    if (!oe) return;
+    if (ui.isCheckBoxSelected( cb)) showMosaic( oe); else hideMosaic( oe);
+}
+
+// show (or replace) the WMS layer of the overpass mosaic
+function showMosaic (oe) {
+    let info = oe.mosaic;
+    if (!info) return;
+
+    let prev = oe.mosaicLayer;
+    let mc = config.mosaic;
+    // a WMS GetMap URL template for EPSG:4326 tiles of 256 declared pixels (which determines the tile level Cesium
+    // selects) but images with `oversample` times the resolution. The version parameter avoids stale cached images
+    let px = 256 * (mc.oversample || 1);
+    let provider = new Cesium.UrlTemplateImageryProvider({
+        url: `${mc.wmsUrl}?service=WMS&version=1.1.1&request=GetMap&layers=${info.layer}&styles=&srs=EPSG:4326` +
+             `&format=image/png&transparent=true&width=${px}&height=${px}&v=${info.version}` +
+             `&bbox={westDegrees},{southDegrees},{eastDegrees},{northDegrees}`,
+        tilingScheme: new Cesium.GeographicTilingScheme(),
+        rectangle: Cesium.Rectangle.fromDegrees( info.bounds[0], info.bounds[1], info.bounds[2], info.bounds[3]),
+        tileWidth: 256,
+        tileHeight: 256,
+        maximumLevel: mc.maximumLevel,
+    });
+    let layer = new Cesium.ImageryLayer( provider);
+    layer.alpha = mc.opacity;
+    layer.show = isOrbitalVisible;
+    oe.mosaicLayer = layer;
+    oe.showMosaic = true;
+
+    // the registered imagery layers have to be set first (they replace all existing layers)
+    odinCesium.imageryReadyPromise.then( () => {
+        if (oe.mosaicLayer === layer) {
+            odinCesium.addImageryLayerAboveBase( layer); // replaces the base map but doesn't cover overlays and data layers
+            if (prev) removeImageryLayer( prev);
+            odinCesium.requestRender();
+        }
+    });
+}
+
+function hideMosaic (oe) {
+    if (oe.mosaicLayer) {
+        removeImageryLayer( oe.mosaicLayer);
+        oe.mosaicLayer = undefined;
+    }
+    oe.showMosaic = false;
+}
+
+function removeImageryLayer (layer) {
+    if (odinCesium.viewer.imageryLayers.contains( layer)) odinCesium.viewer.imageryLayers.remove( layer, true);
+    odinCesium.requestRender();
+}
 
 function handleShareMessage (msg) {
     if (msg.SHARE_INITIALIZED) { // we get that no matter what the share implementation is

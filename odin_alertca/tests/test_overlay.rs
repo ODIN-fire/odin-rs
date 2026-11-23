@@ -16,26 +16,42 @@
 
 //! tests for reading camera values from AlertCalifornia image overlays
 
-use odin_alertca::overlay::{ImageOverlay, parse_image_overlay, read_image_overlay};
+use chrono::{TimeZone, Utc};
+use odin_alertca::overlay::{parse_image_overlay, parse_overlay_date, read_image_overlay};
 use odin_image::ocr::{create_default_ocr_engine, default_ocr_model_dir};
 
 #[test]
 fn test_parse_overlay () {
-    let expected = ImageOverlay { elev_ft: 2812.0, azimut: 305.12, tilt: -1.78, zoom: 1.0 };
+    // PST (UTC-8)
+    let date = Utc.with_ymd_and_hms( 2026, 11, 3, 21, 38, 53).unwrap() + chrono::Duration::milliseconds(520);
 
     let ov = parse_image_overlay( "axis-blackmtscc elev:2812' X:-54.88 Y:-1.78 Z:1.0 .ALERT OPS.slyon.10-30T14:11 © ALERTCalifornia 2026/11/03 13:38:53.52").unwrap();
-    assert!( (ov.azimut - expected.azimut).abs() < 1e-9);
-    assert_eq!( (ov.elev_ft, ov.tilt, ov.zoom), (expected.elev_ft, expected.tilt, expected.zoom));
+    assert_eq!( ov.camera, "blackmtscc");
+    assert_eq!( ov.date, date);
+    assert!( (ov.azimut - 305.12).abs() < 1e-9);
+    assert_eq!( (ov.elev_ft, ov.tilt, ov.zoom), (2812.0, -1.78, 1.0));
 
     // OCR occasionally misses spaces
-    let ov = parse_image_overlay( "axis-blackmtscc elev:2812'X:-54.88Y:-1.78Z:1.0.ALERT").unwrap();
-    assert!( (ov.azimut - expected.azimut).abs() < 1e-9);
+    let ov = parse_image_overlay( "axis-blackmtsccelev:2812'X:-54.88Y:-1.78Z:1.0.ALERT OPS.slyon.10-30T14:11©ALERTCalifornia2026/11/0313:38:53.52").unwrap();
+    assert_eq!( ov.camera, "blackmtscc");
+    assert_eq!( ov.date, date);
+    assert!( (ov.azimut - 305.12).abs() < 1e-9);
 
-    // positive pan, explicit plus sign
-    let ov = parse_image_overlay( "x elev:2316' X:179.40 Y:+2.5 Z:12.0 .ALERT").unwrap();
+    // OCR occasionally reads decimal points as commas
+    let ov = parse_image_overlay( "axis-antelopeyreka2 elev:5853'X:+108,68 Y:-8.55 Z:1.0.ALERT OPS.ipalmer,03-24T11:40 ©ALERTCalifornia2026/03/26 08:23:59.64").unwrap();
+    assert_eq!( (ov.camera.as_str(), ov.azimut, ov.tilt), ("antelopeyreka2", 108.68, -8.55));
+
+    // positive pan, explicit plus sign, no "axis-" prefix, PDT (UTC-7)
+    let ov = parse_image_overlay( "sodaridge1 elev:2316' X:179.40 Y:+2.5 Z:12.0 .ALERT 2026/07/10 12:25:06").unwrap();
+    assert_eq!( ov.camera, "sodaridge1");
+    assert_eq!( ov.date, Utc.with_ymd_and_hms( 2026, 7, 10, 19, 25, 6).unwrap());
     assert_eq!( (ov.azimut, ov.tilt, ov.zoom), (179.4, 2.5, 12.0));
 
     assert!( parse_image_overlay( "ALERTCalifornia 2026/11/03 13:38:53.52").is_none());
+    assert!( parse_image_overlay( "axis-blackmtscc elev:2812' X:-54.88 Y:-1.78 Z:1.0 .ALERT").is_none()); // no date
+
+    // ambiguous local time at end of daylight saving time maps to the earlier (PDT) instant
+    assert_eq!( parse_overlay_date( "2026/11/01 01:30:00.00"), Some( Utc.with_ymd_and_hms( 2026, 11, 1, 8, 30, 0).unwrap()));
 }
 
 #[test]
@@ -51,6 +67,7 @@ fn test_ocr_overlay () {
     let ov = read_image_overlay( &engine, "resources/blackmtscc-overlay.png").unwrap(); // bottom line of a 1920x1080 image
     println!("{ov:?} in {:?}", t0.elapsed());
 
+    assert_eq!( ov.camera, "blackmtscc");
     assert_eq!( ov.elev_ft, 2812.0);
     assert!( (ov.azimut - 305.12).abs() < 1e-9);
     assert_eq!( ov.tilt, -1.78);
