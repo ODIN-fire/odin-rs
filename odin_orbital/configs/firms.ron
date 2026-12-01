@@ -3,14 +3,16 @@ FirmsConfig(
     base_url: "https://firms.modaps.eosdis.nasa.gov",
     map_key: "your-super-secret-map-key", // GET YOUR OWN FROM from https://firms.modaps.eosdis.nasa.gov/api/area/
 
-    bounds: GeoRect(
+    // optional download area - if not set we download global data (much larger, counts more against map_key limits)
+    bbox: Some( GeoRect(
         west: -126.1647,
         south: 21.9189,
         east: -66.0315,
         north: 50.1831  
-    ),
+    )),
 
-    dem: Server("http://your_dem_server"), // alternatively use File("your-dem-vrt-path")
+    // optional terrain heights for hotspot positions - without it hotspot points are on the ellipsoid and show parallax with terrain
+    dem: Some( Server("http://your_dem_server")), // alternatively Some( File("your-dem-vrt-path")), or None
 
     satellites: [
         FirmsSatelliteData(

@@ -34,7 +34,7 @@ impl_actor! { match msg for Actor<Greeter,GreeterMsg> as
 
 #[tokio::main]
 async fn main() ->Result<()> {
-    let mut actor_system = ActorSystem::with_env_tracing("main");
+    let mut actor_system = { init_tracing(); ActorSystem::new("main") };
 
     let actor_handle = spawn_actor!( actor_system, "greeter", Greeter{})?;
 

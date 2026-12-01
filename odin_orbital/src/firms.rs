@@ -43,8 +43,14 @@ use crate::{Hotspot, HotspotConfidence, HotspotImporter, overpass::Overpass, Com
 struct FirmsConfig {
     base_url: String,
     map_key: String,  // keep this private - it is rate limited
-    bounds: GeoRect,
-    dem: DemSource, // either Server or File - to retrieve heights of hotspot locations
+    /// optional area for which hotspots are downloaded. If not set we download global data, which is significantly
+    /// larger and therefore counts more against the (rate limited) `map_key` transactions
+    #[serde(default)]
+    bbox: Option<GeoRect>,
+    /// optional DEM (Server or File) to set terrain heights of hotspot positions. Without it positions are on the
+    /// ellipsoid surface, which shows as parallax between hotspot points and their footprints if terrain is displayed
+    #[serde(default)]
+    dem: Option<DemSource>,
     satellites: Vec<FirmsSatelliteData>,
 }
 
@@ -91,13 +97,15 @@ trait FirmsHotspotImporter: HotspotImporter {
     /// according to https://firms.modaps.eosdis.nasa.gov/usfs/api/area/
     ///   [BASE_URL]/api/area/csv/[MAP_KEY]/[SOURCE]/[AREA_COORDINATES]/[DAY_RANGE]/[DAY]
     ///    e.g. /api/area/csv/534b391abcdf3cf5969cb7ec8ce07de5/VIIRS_NOAA21_NRT/-126,21,-66,50/1/2025-04-04
+    /// AREA_COORDINATES is either 'west,south,east,north' or 'world'
     /// Note that only full day ranges are allowed (1-10), which also means consecutive downloads over a day do overlap
     fn current_hotspots_request_url (&self, source: &str, n_days: usize)->String {
         let conf = self.get_config();
-        let bbox = &conf.bounds;
-        format!( "{}/usfs/api/area/csv/{}/{}/{:.0},{:.0},{:.0},{:.0}/{}", 
-                conf.base_url, conf.map_key, source,  
-                bbox.west().degrees(), bbox.south().degrees(), bbox.east().degrees(), bbox.north().degrees(), n_days)
+        let area = match &conf.bbox { // round outwards so that we don't clip hotspots at the borders
+            Some(r) => format!("{:.0},{:.0},{:.0},{:.0}", r.west().degrees().floor(), r.south().degrees().floor(), r.east().degrees().ceil(), r.north().degrees().ceil()),
+            None => "world".to_string()
+        };
+        format!( "{}/usfs/api/area/csv/{}/{}/{}/{}", conf.base_url, conf.map_key, source, area, n_days)
     }
 
     fn file_path (&self, source: &str, date: DateTime<Utc>)->PathBuf {
@@ -203,6 +211,7 @@ impl ViirsHotspotImporter {
         let last_date = datetime::from_epoch_millis(0);
         let download_delay = config.get_download_delay( sat_info.sat_id).unwrap(); // Ok to panic in toplevel ctor
         let source = config.get_source( sat_info.sat_id).unwrap().clone(); // Ok to panic since this is a toplevel ctor
+        check_dem( &config);
 
         ViirsHotspotImporter { config, sat_info, source, download_delay, cache_dir, last_date }
     }
@@ -332,6 +341,7 @@ impl OliHotspotImporter {
         let last_date = datetime::from_epoch_millis(0);
         let download_delay = config.get_download_delay( sat_info.sat_id).unwrap(); // Ok to panic in toplevel ctor
         let source = config.get_source( sat_info.sat_id).unwrap().clone(); // Ok to panic since this is a toplevel ctor
+        check_dem( &config);
 
         OliHotspotImporter { config, sat_info, source, download_delay, cache_dir, last_date }
     }
@@ -387,8 +397,8 @@ async fn import_firms_hotspots<I,R> (importer: &mut I, n_days: usize, cops: &mut
         let file = File::open( file_path)?;
         let (retrieved,last_date) = read_hotspots::<R>( file, cops)?;
 
-        // FIRMS hotspots do not have terrain height - fill those in from our configured DEM
-        add_hotspot_heights( &retrieved, &config.dem, cops).await?;
+        // FIRMS hotspots do not have terrain height - fill those in from our configured DEM (if any)
+        if let Some(dem) = &config.dem { add_hotspot_heights( &retrieved, dem, cops).await?; }
 
         importer.update_last_reported( last_date);
         Ok(retrieved)
@@ -398,20 +408,16 @@ async fn import_firms_hotspots<I,R> (importer: &mut I, n_days: usize, cops: &mut
     }
 }
 
+/// report config errors of the optional DEM early (hotspots are still imported without heights)
+fn check_dem (config: &FirmsConfig) {
+    if let Some(dem) = &config.dem { let _ = dem.check(); } // check() reports errors via report_config_error
+}
+
 async fn add_hotspot_heights (retrieved: &BitSet, dem_src: &DemSource, cops: &mut VecDeque<CompletedOverpass<HotspotList>>) -> Result<()> {
     for i in retrieved {
         if let Some(hsl) = cops[i].data.as_mut() {
-            let mut hotspots = &mut hsl.hotspots;
-            let locations: Vec<(f64,f64)> = hotspots.iter().map( |h| (h.lon.degrees(), h.lat.degrees())).collect();
-            if let Ok(heights) = dem_src.get_heights(Some(0.0), locations.as_ref()).await {
-                for j in 0..heights.len() {
-                    let mut hs = &mut hotspots[j];
-                    let r = earth_radius_at_geodetic_latitude( hs.lat.radians());
-                    let a = r + heights[j];
-
-                    hs.pos.scale_to_length(a);
-                    hs.pos.round_to_decimals(0); // we don't need more precision than 1m
-                }
+            if let Err(e) = crate::set_hotspot_heights( &mut hsl.hotspots, dem_src).await {
+                eprintln!("failed to set FIRMS hotspot heights: {e}");
             }
         }
     }

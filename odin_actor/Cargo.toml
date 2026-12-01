@@ -26,7 +26,7 @@ lazy_static = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-console-subscriber = "0.4.1"
+console-subscriber = { version = "0.5", optional = true } # only with tokio_console feature
 
 odin_build = { workspace = true }
 odin_macro = { workspace = true }
@@ -50,5 +50,5 @@ default = ["tokio_kanal"]
 tokio_kanal = ["dep:kanal"]
 tokio_flume = ["dep:flume"]
 tui = ["dep:ratatui", "dep:crossterm"]
-tokio_console = []
+tokio_console = ["dep:console-subscriber"] # also requires --cfg tokio_unstable
 embedded_resources = []

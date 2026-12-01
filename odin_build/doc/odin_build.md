@@ -343,7 +343,7 @@ At runtime, ODIN applications use the following optional environment variables:
    `ODIN_BIN_NAME`/`CARGO_BIN_NAME` processes)
 - `ODIN_RELOAD_ASSETS` - if set asset lookup is not cached (useful for debugging javascript modules)
 - `ODIN_KEEP_AWAKE` - prevent machine from going to sleep while application is running (value is comma separated list of "display","idle","sleep")
-- `ODIN_TRACE`- enable tracing of application at runtime
+- `ODIN_TRACE`- enable tracing sinks at runtime (comma separated list of `log` and `console`, see the odin_actor "Tracing" section)
 - `ODIN_IDENTITY` - path of the user identity file for [encrypted resources](#encrypted-resources) (default `~/.odin/identity.age`)
 
 Note that if you use `ODIN_ROOT` to run applications outside of a workspace-dir (i.e. outside of a clones repository directory) you 

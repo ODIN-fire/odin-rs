@@ -40,7 +40,6 @@ use http_body::Body as _;
 use http_body_util::{Full, BodyExt, combinators::UnsyncBoxBody};
 use odin_build::OdinBuildError;
 use tower_http::{services::ServeDir,trace::TraceLayer};
-use tracing_subscriber::EnvFilter;
 use reqwest::{header::{self, SET_COOKIE}, Client, RequestBuilder};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder as MwRequestBuilder};
 use http_cache_reqwest::{Cache, CacheMode, CACacheManager, HttpCache, HttpCacheOptions};
@@ -330,14 +329,6 @@ impl SpaServer {
 
                 println!("user authentication enabled ({:?})", auth.config().methods);
                 self.auth = Some( Arc::new( auth));
-            }
-
-            if cfg!(feature="trace_server") {
-                // note this only succeeds if there is no global subscriber set yet
-                tracing_subscriber::fmt()
-                    .with_env_filter(EnvFilter::from_default_env())  // use RUST_LOG to set max level
-                    //.with_max_level(tracing::Level::DEBUG)
-                    .try_init();
             }
 
             let router = self.build_router( &hself)?;

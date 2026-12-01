@@ -255,6 +255,22 @@ pub const MAX_CLUSTER_PIXEL_SIZE: f64 = 100.0; // meters
 /// 1.5 includes diagonal neighbors (1.41) but not pixels with a gap between them
 pub const CLUSTER_DIST_FACTOR: f64 = 1.5;
 
+/// set the terrain height of hotspot positions from the given DEM. Instruments report hotspots as geodetic lon/lat
+/// without height, so `pos` is initially on the ellipsoid surface. Clients that show hotspots as points (which can't
+/// be clamped to ground) need terrain heights to avoid parallax with ground clamped footprints.
+/// Note this has to be called after [`compute_hotspot_clusters`] (neighbor distances are computed on the ellipsoid)
+pub async fn set_hotspot_heights (hotspots: &mut [Hotspot], dem: &odin_dem::DemSource)->Result<()> {
+    if hotspots.is_empty() { return Ok(()) }
+    let locations: Vec<(f64,f64)> = hotspots.iter().map( |h| (h.lon.degrees(), h.lat.degrees())).collect();
+    let heights = dem.get_heights( Some(0.0), &locations).await.map_err( |e| op_failed!("DEM height query failed: {e}"))?;
+    if heights.len() != hotspots.len() { return Err( op_failed!("DEM returned {} heights for {} hotspots", heights.len(), hotspots.len())) }
+    for (h, z) in hotspots.iter_mut().zip( heights) {
+        h.pos = Cartesian3::from( &Cartographic::from_degrees( h.lon.degrees(), h.lat.degrees(), z));
+        h.pos.round_to_decimals(0); // we don't need more than 1m
+    }
+    Ok(())
+}
+
 /// set the `cluster` size of all hotspots with footprints <= [`MAX_CLUSTER_PIXEL_SIZE`]. Clusters are connected
 /// components of hotspots whose centers are within [`CLUSTER_DIST_FACTOR`] times their (larger) pixel size
 pub fn compute_hotspot_clusters (hotspots: &mut [Hotspot]) {

@@ -48,7 +48,7 @@ impl_actor! { match msg for Actor<SentinelMonitor,SentinelMonitorMsg> as
 
 run_async_main!({
     odin_build::set_bin_context!();
-    let mut actor_system = ActorSystem::with_env_tracing("main");
+    let mut actor_system = { init_tracing(); ActorSystem::new("main") };
 
     let hmonitor = spawn_actor!( actor_system, "monitor", SentinelMonitor{})?;
 

@@ -38,7 +38,7 @@ odin_cesium = { workspace = true }
 odin_share = { workspace = true }
 odin_gdal = { workspace = true }
 
-tracing-subscriber = { workspace = true }
+tower-http = { workspace = true }
 
 [build-dependencies]
 odin_build = { workspace = true }

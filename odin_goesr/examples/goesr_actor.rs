@@ -40,7 +40,7 @@ impl_actor! { match msg for Actor<GoesrMonitor,GoesrMonitorMsg> as
 async fn main() -> Result<()>{
     odin_build::set_bin_context!();
 
-    let mut actor_system = ActorSystem::with_env_tracing("main");
+    let mut actor_system = { init_tracing(); ActorSystem::new("main") };
     actor_system.request_termination_on_ctrlc(); // don't just kill the process - we might be in the middle of retrieving AWS data
 
     let hmonitor = spawn_actor!( actor_system, "monitor", GoesrMonitor{})?;

@@ -1,9 +1,9 @@
 /*
- * Copyright © 2024, United States Government, as represented by the Administrator of 
+ * Copyright © 2024, United States Government, as represented by the Administrator of
  * the National Aeronautics and Space Administration. All rights reserved.
  *
- * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License"); 
- * you may not use this file except in compliance with the License. You may obtain a copy 
+ * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License. You may obtain a copy
  * of the License at http://www.apache.org/licenses/LICENSE-2.0.
  *
  * Unless required by applicable law or agreed to in writing, software distributed under
@@ -35,7 +35,7 @@ struct Actor1State {
     n_b: usize
 }
 
-impl_actor! { match msg for Actor<Actor1State,Actor1Msg> as 
+impl_actor! { match msg for Actor<Actor1State,Actor1Msg> as
     MsgA => cont!{ self.n_a += 1 }
     MsgB => cont!{ self.n_b += 1 }
 }
@@ -50,9 +50,9 @@ struct Actor2State {
     a1: ActorHandle<Actor1Msg>
 }
 
-impl_actor! { match msg for Actor<Actor2State,Actor2Msg> as 
-    _Start_ => cont!{ 
-        self.start_repeat_timer(1, millis(100), false) 
+impl_actor! { match msg for Actor<Actor2State,Actor2Msg> as
+    _Start_ => cont!{
+        self.start_repeat_timer(1, millis(100), false)
     }
     _Timer_ => cont!{
         self.n += 1;
@@ -72,7 +72,7 @@ struct Actor3State {
     a2: ActorHandle<Actor2Msg>,
 }
 
-impl_actor! { match msg for Actor<Actor3State,Actor3Msg> as 
+impl_actor! { match msg for Actor<Actor3State,Actor3Msg> as
     _Start_ => cont! {
         if let Ok(mut scheduler) = self.get_scheduler() {
             scheduler.schedule_repeated(Duration::ZERO, millis(60), fn_mut!{
@@ -80,11 +80,11 @@ impl_actor! { match msg for Actor<Actor3State,Actor3Msg> as
                     a1.try_send_msg(MsgA(n));
                     a2.try_send_msg(MsgC(n));
                     n += 1;
-                    if n % 100 == 0 { 
+                    if n % 100 == 0 {
                         // println!("{n}");
-                        //print!("\r\x1b[32;1m  \x1b[37m {}\x1b[0m", n) 
+                        //print!("\r\x1b[32;1m  \x1b[37m {}\x1b[0m", n)
                     }
-                }  
+                }
             });
         }
     }
@@ -97,8 +97,7 @@ impl_actor! { match msg for Actor<Actor3State,Actor3Msg> as
 //#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 #[tokio::main]
 async fn main() ->Result<()> {
-    //console_subscriber::init();
-    //tracing_subscriber::fmt::init();
+    init_tracing(); // e.g. ODIN_TRACE=console (requires --features tokio_console)
 
     // for some reason the tokio main task can be very slow so we run the whole app in a spawned one
     let jh: JoinHandle<Result<()>> = tokio::spawn( async {

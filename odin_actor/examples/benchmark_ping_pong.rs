@@ -72,7 +72,7 @@ impl_actor! { match msg for Actor<Ponger<P>,PongerMsg> where P: MsgReceiver<Pong
 
 #[tokio::main]
 async fn main ()->Result<()> {
-    //console_subscriber::init();
+    init_tracing(); // no effect unless ODIN_TRACE is set
 
     // for some reason the tokio main task can be very slow so we run the whole app in a spawned one
     let jh: JoinHandle<Result<()>> = tokio::spawn( async {

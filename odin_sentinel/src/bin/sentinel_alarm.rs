@@ -43,7 +43,7 @@ async fn main ()->Result<()> {
 
     #[cfg(feature="dhat")] heap::init_dhat!();
 
-    let mut actor_system = ActorSystem::with_env_tracing("main");
+    let mut actor_system = { init_tracing(); ActorSystem::new("main") };
     actor_system.request_termination_on_ctrlc(); // don't just exit without notification
 
     let hsentinel = PreActorHandle::new( &actor_system, "sentinel");

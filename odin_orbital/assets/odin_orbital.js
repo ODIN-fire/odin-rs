@@ -806,7 +806,7 @@ function setHotspotAssets() {
                             }));
 
                             if (i == selIdx) { // points and (small footprint) outlines are only shown for the selected overpass
-                                let position = h.pos;
+                                let position = Cesium.Cartesian3.clone( h.pos); // don't modify h.pos (terrain might change)
 
                                 // points are not Geometries - PointPrimitives do not support clamp-to-ground so we have project to ellipsoid surface
                                 if (!odinCesium.isUsingTopoTerrain()) {

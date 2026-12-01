@@ -26,8 +26,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, StreamExt, stream};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use odin_common::datetime::{self, deserialize_duration};
-use crate::{
+use odin_common::{datetime::{self, deserialize_duration}, geo::GeoRect};
+use crate::{set_hotspot_heights,
     CompletedOverpass, HotspotImporter, HotspotList, OrbitalSatelliteInfo,
     biome::BiomeMap,
     copernicus::{load_kdtree, TileKdTree},
@@ -40,8 +40,9 @@ use crate::{
 /// configuration of Sentinel-2 hotspot detection (`sentinel2_hotspots.ron`)
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Sentinel2HotspotConfig {
-    /// optional area of interest [west,south,east,north] in degrees - if not set we process the whole overpass swath
-    pub bbox: Option<[f64;4]>,
+    /// optional area of interest - if not set we process the whole overpass swath
+    #[serde(default)]
+    pub bbox: Option<GeoRect>,
 
     /// delay after overpass end until we first look for tiles (L1C tiles are on AWS ~2.8h after sensing)
     #[serde(deserialize_with="deserialize_duration")]
@@ -71,6 +72,11 @@ pub struct Sentinel2HotspotConfig {
     /// them locally. The timing parameters above are then used for edge queries. Ignored by edge servers
     #[serde(default)]
     pub edge: Option<crate::edge_hotspots::EdgeHotspotConfig>,
+
+    /// optional DEM to set terrain heights of hotspot positions (without it positions are on the ellipsoid surface,
+    /// which shows as parallax between hotspot points and their ground clamped footprints if terrain is displayed)
+    #[serde(default)]
+    pub dem: Option<odin_dem::DemSource>,
 }
 
 /// processing state of an overpass
@@ -99,6 +105,7 @@ impl Sentinel2HotspotImporter {
         let source: Arc<dyn L1cSource> = Arc::new( AwsL1cSource::new()?);
         let kdtree = load_kdtree().map_err( |e| op_failed!("failed to load Sentinel-2 tile kd-tree: {e}"))?;
         let biomes = BiomeMap::new()?;
+        if let Some(dem) = &config.dem { dem.check().map_err( |e| op_failed!("invalid S2 hotspot DEM: {e}"))? } // reports config errors
         let history = if config.persistence { Some( FireHistory::new( FireHistory::default_dir())?) } else { None };
         Ok( Sentinel2HotspotImporter { config, sat_info, client: Client::new(), source, kdtree, biomes, history, states: HashMap::new() })
     }
@@ -110,7 +117,7 @@ impl Sentinel2HotspotImporter {
     /// process the new tiles of an overpass. Returns true if the hotspot list has changed
     async fn process_overpass (&mut self, cop: &mut CompletedOverpass<HotspotList>)->Result<bool> {
         let overpass = cop.overpass.clone();
-        let bbox = self.config.bbox;
+        let bbox = self.config.bbox.as_ref().map( |r| r.to_wsen_degrees());
         let state = self.states.entry( overpass.start).or_default();
 
         let tile_ids = match get_cdse_overpass_tiles( &self.client, &overpass, bbox).await {
@@ -163,7 +170,11 @@ impl Sentinel2HotspotImporter {
             let fires = dedup_fires( state.fires.clone());
             let hotspots = fires.iter().map( |(t,f)| fire_to_hotspot( f, t, &overpass)).collect();
             let progress = Some( (state.tiles.len(), state.n_expected));
-            cop.data = Some( HotspotList::new( &overpass, hotspots).with_status( state.complete, progress));
+            let mut hsl = HotspotList::new( &overpass, hotspots).with_status( state.complete, progress);
+            if let Some(dem) = &self.config.dem { // after HotspotList::new since clusters are computed on the ellipsoid
+                if let Err(e) = set_hotspot_heights( &mut hsl.hotspots, dem).await { eprintln!("failed to set S2 hotspot heights: {e}") }
+            }
+            cop.data = Some( hsl);
             return Ok(true)
         }
         Ok(false)

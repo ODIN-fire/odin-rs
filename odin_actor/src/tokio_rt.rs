@@ -29,7 +29,7 @@ use tokio::{
     runtime::Handle
 };
 use std::{
-    any::type_name, boxed::Box, cell::Cell, fmt::Debug, future::Future, marker::{PhantomData, Sync},
+    any::type_name, boxed::Box, cell::Cell, fmt::Debug, future::Future, marker::{PhantomData, Sync}, env,
     ops::{Deref,DerefMut}, pin::Pin,
     collections::VecDeque,
     sync::{atomic::{AtomicU64, Ordering}, Arc, LockResult, Mutex, MutexGuard}, time::{Duration, Instant}
@@ -96,6 +96,78 @@ pub async fn timeout<F,R,E> (to: Duration, fut: F)->Result<R> where F: Future<Ou
 #[inline]
 pub async fn yield_now () {
     task::yield_now().await;
+}
+
+/// runtime environment variable that selects the active tracing sinks (comma separated list of `log` and `console`)
+pub const TRACE_ENV: &str = "ODIN_TRACE";
+
+/// default filter of the `log` sink if `RUST_LOG` is not set
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// install the (single) global tracing subscriber according to the [`TRACE_ENV`] (`ODIN_TRACE`) environment variable:
+///  - not set: no subscriber at all (minimal runtime cost of tracing macros)
+///  - `log` (or any value without `console`, e.g. `1`): formatted output to stdout, filtered by `RUST_LOG` (default "info")
+///  - `console`: tokio-console instrumentation (requires an application build with the `odin_actor/tokio_console` feature)
+///  - `log,console`: both
+///
+/// This is the only place where ODIN applications should install a subscriber. It is called by the `run_actor_system!{..}` macro
+/// and has to be called explicitly (before anything is traced) by applications that create their actor system manually.
+/// Calling it more than once has no effect
+pub fn init_tracing () {
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    INIT.call_once( || {
+        let Ok(spec) = env::var( TRACE_ENV) else { return }; // default: no subscriber
+        let (want_log, mut want_console) = parse_trace_spec( &spec);
+
+        if want_console && !cfg!(feature = "tokio_console") {
+            eprintln!("{TRACE_ENV}=console ignored: application was built without the odin_actor/tokio_console feature");
+            want_console = false;
+        }
+        if want_log || want_console { // don't install a subscriber without output - it would only add overhead
+            install_subscriber( want_log, want_console);
+        }
+    });
+}
+
+/// parse a [`TRACE_ENV`] value into `(want_log, want_console)`. Values without `console` (e.g. "1") select `log`
+pub fn parse_trace_spec (spec: &str)->(bool,bool) {
+    let (mut want_log, mut want_console) = (false, false);
+    for s in spec.split(',').map( |s| s.trim()) {
+        match s {
+            "log" => want_log = true,
+            "console" => want_console = true,
+            _ => {}
+        }
+    }
+    (want_log || !want_console, want_console)
+}
+
+fn install_subscriber (want_log: bool, want_console: bool) {
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+
+    // per-layer filter so that RUST_LOG does not also filter the (tokio internal) events the console layer needs
+    let log_layer = want_log.then( || {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else( |_| EnvFilter::new( DEFAULT_LOG_FILTER));
+        tracing_subscriber::fmt::layer().with_filter( filter)
+    });
+    let registry = tracing_subscriber::registry().with( log_layer);
+
+    // the console layer is what opens the console port and starts recording task data - only add it if requested
+    #[cfg(feature = "tokio_console")]
+    let res = registry.with( want_console.then( || console_subscriber::spawn())).try_init();
+
+    #[cfg(not(feature = "tokio_console"))]
+    let res = registry.try_init();
+
+    match res {
+        Ok(_) => match (want_log, want_console) {
+            (true, true) => println!("tracing enabled: log and tokio-console"),
+            (true, false) => println!("tracing enabled: log"),
+            _ => println!("tracing enabled: tokio-console"),
+        }
+        Err(e) => eprintln!("tracing subscriber not installed ({e}) - {TRACE_ENV} ignored"),
+    }
 }
 
 // we provide our own spawn() and spawn_blocking() so that we can use the tokio::task::Builder to associate task names
@@ -693,19 +765,6 @@ impl ActorSystem {
             heartbeat_job: None,
             hsys,
             ui: None
-        }
-    }
-
-    pub fn with_env_tracing (id: impl ToString)->Self {
-        tracing_subscriber::fmt::init();
-        Self::new(id)
-    }
-
-    pub fn check_env_tracing (id: impl ToString)->Self {
-        if let Some(_) = std::env::var_os("ODIN_TRACE") {
-            Self::with_env_tracing(id)
-        } else {
-            Self::new(id)
         }
     }
 
@@ -1323,11 +1382,12 @@ macro_rules! run_actor_system {
         // remaining blocking tasks (which cannot be aborted) once the actor system has terminated
         fn main ()->anyhow::Result<()> {
             $context;
+            $crate::init_tracing(); // single global subscriber - no effect unless ODIN_TRACE is set (idempotent)
             let _keep_awake = odin_common::process::keep_awake(); // reverted when dropped
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
             let res: anyhow::Result<()> = rt.block_on( async {
-                let mut $asys = ActorSystem::check_env_tracing("main");
+                let mut $asys = ActorSystem::new("main");
                 $asys.request_termination_on_ctrlc();
 
                 let _res: anyhow::Result<()> = $set_up;
@@ -1343,7 +1403,9 @@ macro_rules! run_actor_system {
         }
     };
     ($asys:ident => $set_up:expr) => {
-        run_actor_system!{$asys context { odin_build::set_bin_context!(); } => $set_up }
+        run_actor_system!{$asys context {
+            odin_build::set_bin_context!();
+        } => $set_up }
     }
 }
 

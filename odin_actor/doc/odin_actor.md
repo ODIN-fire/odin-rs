@@ -122,38 +122,135 @@ It also sets the `odin_build` bin context (see `odin_build::set_bin_context!()`)
 `shutdown_timeout` (see below), i.e. the process does not hang on blocking tasks (e.g. GDAL or file operations started
 with `spawn_blocking`) that cannot be aborted.
 
-To execute such an application with tracing support, launch it by setting both the `ODIN_TRACE` and the `RUST_LOG` environment
-variables, e.g. like
+See the [Tracing](#tracing) section below for how to enable log output or tokio-console monitoring of such applications.
+
+
+## Tracing
+
+ODIN uses the [tracing](https://docs.rs/tracing) crate for diagnostic output. Libraries emit events through the
+`odin_actor` logging macros (`trace!`, `debug!`, `info!`, `warn!`, `error!`) or the `tracing` macros directly, and tokio
+(built with the `tracing` feature) emits task and resource instrumentation. Events only reach any output if a global
+*subscriber* is installed. There can be only one global subscriber per process, which consists of *layers* that
+represent different output sinks. We support two sinks:
+
+| sink      | output                                                                                   | build time                         | runtime                          |
+|-----------|------------------------------------------------------------------------------------------|------------------------------------|----------------------------------|
+| `log`     | formatted events on stdout, filtered by `RUST_LOG`                                        | always available                   | `ODIN_TRACE=log`                 |
+| `console` | task/actor monitoring with the external [tokio-console](https://github.com/tokio-rs/console) | `odin_actor/tokio_console` feature | `ODIN_TRACE=console`             |
+
+Both can be combined with `ODIN_TRACE=log,console`. Any other `ODIN_TRACE` value (e.g. the formerly used `ODIN_TRACE=1`)
+selects `log`. If `ODIN_TRACE` is not set no subscriber is installed at all.
+
+### Runtime activation
+
+The subscriber is installed by `odin_actor::init_tracing()`, which is called automatically by the `run_actor_system!{..}`
+macro. Applications that create their `ActorSystem` manually have to call it themselves before anything is traced:
+
+```rust,ignore
+use odin_actor::prelude::*;
+
+#[tokio::main]
+async fn main ()->anyhow::Result<()> {
+    init_tracing(); // no effect unless ODIN_TRACE is set
+    let mut actor_system = ActorSystem::new("main");
+    ...
+}
+```
+
+`init_tracing()` is the only place in which ODIN applications should install a subscriber (it is idempotent). Server
+crates with a `trace_server` feature (`odin_server`, `odin_wind`) therefore only add an HTTP `TraceLayer` to their
+routers, the output of which has to be enabled with `ODIN_TRACE=log`.
+
+Examples:
 
 ```sh
-> ODIN_TRACE=1 RUST_LOG=info   cargo run ...
+> ODIN_TRACE=log cargo run --bin odin_live                         # log output with default filter "info"
+> ODIN_TRACE=log RUST_LOG=warn,odin_actor=debug cargo run ...      # log output with explicit filter
+> ODIN_TRACE=console cargo run --features odin_actor/tokio_console ...  # tokio-console only
+> ODIN_TRACE=log,console cargo run --features odin_actor/tokio_console ...
 ```
 
-We require these explicit environment variables to make sure the associated runtime overhead is only added on-demand.
+If `ODIN_TRACE` contains `console` but the application was built without the `tokio_console` feature a warning is
+printed and the `console` sink is ignored.
 
-ODIN actor systems can also be monitored with the external [tokio-console](https://github.com/tokio-rs/console). Please note
-that we do provide our own `odin_actor::spawn(name, fut)` and `odin_actor::spawn_blocking(name,fn_once)` functions so that we can associate names with tokio tasks (e.g. actor names). This requires the [`tokio::task::Builder`](https://docs.rs/tokio/latest/tokio/task/struct.Builder.html)
-which in turn requires a `tokio_unstable` configuration that has to be set by clients either through `RUSTFLAGS="--cfg tokio_unstable"`
-or - preferrably - in a `<project>/.cargo/config.toml` file like so:
+### The `RUST_LOG` filter
 
-```toml
-...
-[build]
-rustflags = ["--cfg", "tokio_unstable"]
-...
+The `log` sink uses the [`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)
+of `tracing_subscriber`, which reads `RUST_LOG` (defaulting to `info` if it is not set). Its value is a comma separated
+list of *directives* of the form `[target][[span]][{field=value}][=level]`:
+
+- `level` - one of `off`, `error`, `warn`, `info`, `debug`, `trace` (a level enables all levels above it)
+- `target` - the module path prefix of the event source, e.g. a crate name like `odin_actor` or a module like
+  `odin_server::spa`. A directive without target sets the default level
+- `[span]`, `{field=value}` - restrict a directive to events within a given span or with given field values (rarely needed)
+
+The most specific matching directive wins, e.g.
+
+```sh
+RUST_LOG=info                                  # info and above for everything
+RUST_LOG=warn,odin_orbital=debug               # warnings, but debug for odin_orbital
+RUST_LOG=error,odin_actor::tokio_rt=trace,tower_http=debug
 ```
 
-While this is set for the `odin-rs` project itself it might be missing in external projects that depend on `odin-rs` and hence we put
-respective `tokio::task::Builder` calls behind a `tokio_console` feature of crate `odin_actor`, which means such clients have to specify the dependency as
+Note that `RUST_LOG` only filters the `log` sink - the `console` sink always receives the tokio instrumentation it needs.
+
+### Build time activation of `tokio_console`
+
+The `console` sink requires the [console-subscriber](https://docs.rs/console-subscriber) crate, which is an optional
+dependency of `odin_actor` that is only included with its `tokio_console` feature. This feature can be set when building
+any application without having to define it in the application crate (Cargo allows features of direct dependencies on
+the command line):
+
+```sh
+> cargo build --release --bin odin_live --features odin_actor/tokio_console
+```
+
+Some application crates (e.g. `odin_live`) also define a `tokio_console` feature that forwards to `odin_actor/tokio_console`.
+External crates can also enable it permanently in their `Cargo.toml`:
 
 ```toml
 [dependencies]
-...
-odin_actor = { version = <version>, features = ["tokio_console" ,...] }
-...
+odin_actor = { version = <version>, features = ["tokio_console", ...] }
 ```
 
-There is no programmatic access to task names and hence this is only required when using `tokio_console`. We therefore default to not setting the feature.
+The feature also makes our own `odin_actor::spawn(name, fut)` and `odin_actor::spawn_blocking(name, fn_once)` functions
+use a [`tokio::task::Builder`](https://docs.rs/tokio/latest/tokio/task/struct.Builder.html) to associate names
+(e.g. actor names) with tokio tasks, which are then shown in tokio-console. There is no programmatic access to task names
+so they are not needed otherwise.
+
+Both the `tokio::task::Builder` and the console instrumentation require the `tokio_unstable` configuration, which has
+to be set either through `RUSTFLAGS="--cfg tokio_unstable"` or - preferably - in a `<project>/.cargo/config.toml` file:
+
+```toml
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+```
+
+This is set for the `odin-rs` workspace, and is required for all ODIN applications since `odin_job` also uses a
+`tokio::task::Builder`.
+
+### Rationale
+
+- **build time features decide what is available, runtime settings decide what is active** - including the console
+  sink in a build does not mean it is used, i.e. a build artifact never silently opens a port. Conversely a feature is
+  only required for the sink that has significant dependency impact (`console`)
+- **one variable for all sinks** - `ODIN_TRACE` selects the sinks, `RUST_LOG` only filters the `log` sink. We do not use
+  `RUST_LOG` alone to enable tracing since it is often set globally in user environments for other tools
+- **one subscriber** - all sinks are layers of a single subscriber that is installed in a single place
+  (`init_tracing()`). Previously the console subscriber, the `ODIN_TRACE` log subscriber and `trace_server` features
+  each tried to install their own global subscriber, of which only the first one succeeded. Layers also mean `log` and
+  `console` are not mutually exclusive anymore
+- **encapsulated conditional compilation** - `run_actor_system!{..}` is expanded in application crates. All feature
+  dependent code is inside `odin_actor` functions, i.e. application crates do not need their own `cfg` attributes
+
+### Runtime cost
+
+| configuration | cost |
+|---------------|------|
+| `ODIN_TRACE` not set | no subscriber is installed and the global max level stays `OFF`. Each tracing macro call is reduced to a comparison of its static level with this max level (a relaxed atomic load and a branch) - arguments are not evaluated or formatted. This is the default for production use |
+| `tokio_console` feature built but not active | compiles the gRPC stack of `console-subscriber` (`tonic`, `prost`, `hyper`), which increases build time and binary size. Task names add a negligible cost to task spawning. No runtime cost otherwise (no port, no recording) |
+| `log` | the `RUST_LOG` filter result is cached per macro call site, i.e. disabled events stay cheap. Enabled events are formatted and written synchronously to stdout on the calling thread, i.e. the cost is proportional to the number of enabled events. Note that `debug` and `trace` levels of `odin_actor` report every actor message and can significantly slow down busy actor systems |
+| `console` | records all tokio task, resource and async-op events (spawns, polls, wakes), aggregates them in a background thread and serves them through a gRPC server on `127.0.0.1:6669` (can be changed with the `TOKIO_CONSOLE_BIND` env var). Data of completed tasks is retained for a configurable period (`TOKIO_CONSOLE_RETENTION`, default 1h), i.e. memory grows with the number of tasks.<br>**This adds noticeable overhead to each task poll and should only be used for debugging** |
 
 
 ## Actor Configuration

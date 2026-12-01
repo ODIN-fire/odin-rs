@@ -1,7 +1,8 @@
 // Sentinel2HotspotConfig - active fire detection from Sentinel-2 L1C tiles (see odin_orbital::sentinel2_hotspots)
 // a full CONUS overpass is ~130 tiles, ~10GB download (nothing is stored except hotspots and the fire history)
 Sentinel2HotspotConfig(
-    bbox: None,                 // optional area of interest, e.g. Some((-125.0, 32.0, -114.0, 42.5))
+    // optional area of interest - if not set we process the whole overpass swath
+    bbox: None,                 // e.g. Some( GeoRect( west: -125.0, south: 32.0, east: -114.0, north: 42.5))
 
     initial_delay: "2h30m",     // L1C tiles are on AWS ~2.8h (median) after sensing
     poll_interval: "30m",
@@ -11,6 +12,9 @@ Sentinel2HotspotConfig(
     use_cloud_mask: false,      // true reduces downloads by ~30% but can miss fires below clouds/smoke
     full_read_fraction: 0.25,   // download whole band files if more than this fraction of blocks is needed
     persistence: true,          // flag persistent sources (needs <data-dir>/s2_fire_history)
+
+    // terrain heights for hotspot positions - without it hotspot points are on the ellipsoid and show parallax with terrain
+    //dem: Some( Server("http://your_dem_server")), // or Some( File("your-dem-vrt-path"))
 
     // import hotspots from a delta edge server (serve_s2_hotspots) instead of computing them locally (ignored by edge servers)
     //edge: Some( EdgeHotspotConfig( url: "http://127.0.0.1:9010/s2_hotspots", descending_only: true )),

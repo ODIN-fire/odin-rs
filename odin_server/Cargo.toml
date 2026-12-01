@@ -24,7 +24,6 @@ http-body = "1.1"
 http-body-util = "0.1"
 tower = { workspace = true}
 tower-http = { workspace = true }
-tracing-subscriber = "0.3.19"
 reqwest = {workspace = true }
 reqwest-middleware = { workspace = true }
 http-cache-reqwest = { workspace = true }

@@ -66,7 +66,7 @@ impl_actor! { match msg for Actor<Parent,ParentMsg> as
 
 #[tokio::main]
 async fn main() ->Result<()> {
-    tracing_subscriber::fmt::init();
+    init_tracing();
 
     let mut actor_system = ActorSystem::new("main");
 

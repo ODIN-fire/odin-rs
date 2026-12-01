@@ -28,7 +28,6 @@ use serde::{Serialize,Deserialize};
 use serde_json;
 use futures_util::{sink::SinkExt, stream::{StreamExt, SplitSink, SplitStream}};
 use tokio::{net::TcpListener, task::AbortHandle};
-use tracing_subscriber::EnvFilter;
 use odin_build::set_bin_context;
 use odin_common::{
     collections::process_async, datetime::secs, 
@@ -74,16 +73,6 @@ impl WindServer {
     }
 
     async fn start_server (&mut self, hself: ActorHandle<WindServerMsg>)->Result<()> {
-        if self.server_task.is_none() {
-            if cfg!(feature="trace_server") {
-                // note this only succeeds if there is no global subscriber set yet
-                tracing_subscriber::fmt()
-                    .with_env_filter(EnvFilter::from_default_env())  // use RUST_LOG to set max level
-                    //.with_max_level(tracing::Level::DEBUG)
-                    .try_init();
-            }
-        }
-
         let router = self.build_router( &hself);
         self.server_task = Some( spawn_server_task( &self.config, router).await.map_err( |e| op_failed( e.to_string()))?);
         println!("serving wind data on {}/{}", self.config.url(), self.name);
@@ -92,12 +81,15 @@ impl WindServer {
     }
 
     fn build_router (&self, hself: &ActorHandle<WindServerMsg>)->Router {
-        Router::new()
+        let router = Router::new()
             .route( &format!("/{}/ws", self.name.as_str()), get( {
                 let hself = hself.clone();
                 move |ws: WebSocketUpgrade, ci: ConnectInfo<SocketAddr>| { Self::ws_handler(ws, ci, hself) }
             }))
-            .route( &format!("/{}/wind-data/{{*unmatched}}", self.name.as_str()), get( Self::data_handler)) // serve the WindNinja output
+            .route( &format!("/{}/wind-data/{{*unmatched}}", self.name.as_str()), get( Self::data_handler)); // serve the WindNinja output
+
+        // HTTP request tracing - output requires an active subscriber (ODIN_TRACE=log, see odin_actor::init_tracing)
+        if cfg!(feature="trace_server") { router.layer( tower_http::trace::TraceLayer::new_for_http()) } else { router }
     }
 
     async fn ws_handler (ws: WebSocketUpgrade, ConnectInfo(addr): ConnectInfo<SocketAddr>, hself: ActorHandle<WindServerMsg>)->Response {

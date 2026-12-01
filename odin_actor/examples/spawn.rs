@@ -91,7 +91,7 @@ impl_actor! { match msg for Actor<Spawner,SpawnerMsg> as
 #[tokio::main]
 async fn main ()->Result<()> {
     //let mut actor_system = ActorSystem::new("main");
-    let mut actor_system = ActorSystem::with_env_tracing("main");
+    let mut actor_system = { init_tracing(); ActorSystem::new("main") };
 
     let spawner = spawn_actor!( actor_system, "spawner", Spawner::new())?;
 

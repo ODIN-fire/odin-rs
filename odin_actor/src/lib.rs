@@ -1,9 +1,9 @@
 /*
- * Copyright © 2024, United States Government, as represented by the Administrator of 
+ * Copyright © 2024, United States Government, as represented by the Administrator of
  * the National Aeronautics and Space Administration. All rights reserved.
  *
- * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License"); 
- * you may not use this file except in compliance with the License. You may obtain a copy 
+ * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License. You may obtain a copy
  * of the License at http://www.apache.org/licenses/LICENSE-2.0.
  *
  * Unless required by applicable law or agreed to in writing, software distributed under
@@ -15,10 +15,10 @@
 #![doc = include_str!("../doc/odin_actor.md")]
 
 use std::{
-    pin::{Pin,pin}, 
-    future::Future, 
-    time::{Duration,Instant}, 
-    fmt::Debug, 
+    pin::{Pin,pin},
+    future::Future,
+    time::{Duration,Instant},
+    fmt::Debug,
     sync::{Arc, atomic::{AtomicU64,Ordering}},
     cmp::min, marker::PhantomData
 };
@@ -40,6 +40,7 @@ pub use tokio_rt::{
     query, query_ref, timeout_query, timeout_query_ref,
     MpscSender, MpscReceiver, MpscSendError, create_mpsc_sender_receiver, send, recv,
     ActorSystemUITrait, DynActorSystemUI,
+    init_tracing, parse_trace_spec, TRACE_ENV,
 };
 
 pub mod console_ui;
@@ -56,7 +57,7 @@ pub use msg_patterns::*;
 extern crate odin_macro;
 #[doc(hidden)]
 pub use odin_macro::{
-    define_actor_msg_set, match_actor_msg, cont, stop, term, impl_actor, 
+    define_actor_msg_set, match_actor_msg, cont, stop, term, impl_actor,
     spawn_actor, spawn_dyn_actor, spawn_pre_actor
 };
 
@@ -86,7 +87,7 @@ pub fn create_sfc <F,R> (func: F) -> SendableFutureCreator
 {
     Box::new(move || {
         Box::pin(async move {
-            let fut = { func() }; 
+            let fut = { func() };
             fut.await;
         })
     })
@@ -112,7 +113,7 @@ impl Debug for ActorSystemRequest {
             ActorSystemRequest::RequestHeartbeat => write!(f, "RequestHeartbeat"),
             ActorSystemRequest::RequestActorOf {id, type_name, sys_msg_receiver:_, sfc:_} => write!(f, "RequestActorOf {}: {}", id, type_name)
         }
-        
+
     }
 }
 
@@ -140,11 +141,11 @@ trait_set! {
 /// single message type receiver trait to abstract concrete `ActorHandle<MsgSet>` instances that would
 /// force the client to know all messages the receiver understands, which reduces re-usability of the
 /// receiver user. Note this trait is not object-safe (use [`DynMsgReceiver`] for dynamic subscription).
-/// 
+///
 /// If we could turn the `impl Future...` returns into a concrete type (say MsgSendFuture) we could
 /// avoid having a separate (and less efficient) `DynMsgReceiver`. Two of the channel crates (flume
 /// and kanal) actually use SendFuture<'_,T> structs but we can't use them since hiding their message
-/// type parameter is the whole point of MsgReceiver (which is only parametric in the actor message variant type) 
+/// type parameter is the whole point of MsgReceiver (which is only parametric in the actor message variant type)
 pub trait MsgReceiver<T>: TryMsgReceiver<T> + MsgReceiverConstraints + Clone {
     fn send_msg (&self, msg: T) -> impl Future<Output = Result<()>> + Send;
     fn timeout_send_msg (&self, msg: T, to: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -191,11 +192,11 @@ pub trait TryMsgReceiver<T>: MsgReceiverConstraints {
  * by our define_actor_msg_set!( ..) macro
  */
 
-#[derive(Debug,Clone)] 
+#[derive(Debug,Clone)]
 pub struct _Start_;
 
 // does not make sense to derive Clone since the timer id is actor specific
-#[derive(Debug)] 
+#[derive(Debug)]
 pub struct _Timer_ { pub id: i64 }
 
 pub struct _Exec_(pub Box<dyn Fn() + Send + 'static>); // side effect executed from within actor task
@@ -206,10 +207,10 @@ impl Debug for _Exec_ {
     }
 }
 
-#[derive(Debug,Clone)] 
+#[derive(Debug,Clone)]
 pub struct _Pause_;
 
-#[derive(Debug,Clone)] 
+#[derive(Debug,Clone)]
 pub struct _Resume_;
 
 #[derive(Debug,Clone)]
@@ -220,7 +221,7 @@ pub struct _Resume_;
 /// the (atomic, i.e. lock-free) response and the sender does not wait for a reply.
 /// This means it is up to the sender/monitor to decide wheter an actor is deemed to be un-responsive
 /// and to take appropriate action.
-/// 
+///
 /// TODO - ping processing requires two Instant::now() calls, which is expensive (those are sys calls on some platforms).
 /// In addition we measure across task boundaries (sent is captured in the main task) hence the measurement
 /// is affected by the task load (depending on scheduler and number of active tasks).
@@ -230,21 +231,21 @@ pub struct _Resume_;
 /// It is still debatable though if the response time should be used since it measures both the scheduler and
 /// the actor and shows significant variance. It might be enough for our purposes to check that the actor
 /// did respond within one cycle
-#[derive(Debug)] 
-pub struct _Ping_ { 
+#[derive(Debug)]
+pub struct _Ping_ {
     /// the ping cycle of the sender
-    cycle: u32, 
+    cycle: u32,
 
     /// the time when the message was sent
-    sent: Instant, 
+    sent: Instant,
 
     /// this is where the receiver stores ping results as 26 bit cycle and 38 bit ns response time.
     /// If the response time exceeds 38 bit it is set to the maximum (which corresponds to ~4.6min)
     /// 24-bit give us 16777215 cycles, which with a 30sec ping interval would amount to an uptime of 5825 days
     /// we cram this into a single atomic u64 so that we only have one atomic operation per actor update
     /// (heartbeat implementation should have minimal runtime impact)
-    response: Arc<AtomicU64>  
-} 
+    response: Arc<AtomicU64>
+}
 
 pub const MAX_PING_CYCLE: usize = 0xffffff;
 pub const MAX_PING_RESPONSE: u64 = 0x3FFFFFFFFF; // 38bit means our max time after which we assume the actor is un-responsive is 4.6 min
@@ -254,7 +255,7 @@ impl _Ping_ {
         _Ping_ { cycle, sent: Instant::now(), response }
     }
 
-    pub fn store_response (&self) { 
+    pub fn store_response (&self) {
         let now = Instant::now();
         let dt = min( (now - self.sent).as_nanos() as u64, MAX_PING_RESPONSE);
         let result: u64 = ((self.cycle as u64) << 38) | (dt as u64);
@@ -264,10 +265,10 @@ impl _Ping_ {
 
 pub fn unpack_ping_response (res: u64)-> (u32,u64) {
     ( (res >> 38) as u32, (res & 0x3FFFFFFFFF) as u64)
-} 
+}
 
 /// alias trait for something that can ge generated from system messages
-pub trait FromSysMsg: From<_Start_> + From<_Ping_> + From<_Timer_> + From<_Exec_> + From<_Pause_> + From<_Resume_> + From<_Terminate_> {}  
+pub trait FromSysMsg: From<_Start_> + From<_Ping_> + From<_Timer_> + From<_Exec_> + From<_Pause_> + From<_Resume_> + From<_Terminate_> {}
 
 /// object-safe trait for each actor handle to send system messages
 // TODO - should sent_timer() be async too?
@@ -296,7 +297,7 @@ define_actor_msg_set! {
 }
 
 /*
- * we intercept logging/tracing macros here to have a central place where we can remove/replace them 
+ * we intercept logging/tracing macros here to have a central place where we can remove/replace them
  */
 
  // the re-exports we need for our logging macros (we have to rename the target macros to avoid collision)
@@ -334,7 +335,7 @@ macro_rules! error {
 
 #[inline]
 pub fn check_err<T,E: std::fmt::Display> ( result: std::result::Result<T,E>, msg: impl std::fmt::Display ) {
-    if let Err(e) = result { 
-        error!("{} {}", msg, e) 
+    if let Err(e) = result {
+        error!("{} {}", msg, e)
     }
 }

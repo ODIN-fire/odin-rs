@@ -29,7 +29,7 @@ sophisticated 3rd party components such as *WindNinja*.
 
 The computational heavy lifting in `odin_wind` is done by [*WindNinja*](https://ninjastorm.firelab.org/windninja/) 
 which is used by ODIN as an external process. WindNinja sources are **not** part of the `odin-rs` distribution and
-have to be downloaded separately. Prerequisites are:
+have to be downloaded and compiled separately. Prerequisites are:
 
 (1) a working C++ compiler (e.g. [gcc](https://gcc.gnu.org/) or [clang](https://clang.llvm.org/)). These are
 available for all platforms and can be installed through native package managers if they are not already distributed
@@ -40,29 +40,41 @@ with the OS.
 (3) the same [GDAL](https://gdal.org/en/stable/) library that is also used by [`odin_gdal`](../odin_gdal/odin_gdal.md) and
 hence probably already installed as a prerequisite of `odin-rs` itself.
 
+(4) optionally OpenMP
+
+Please note that building with [OpenMP](https://www.openmp.org/) support (`-DOPENMP_SUPPORT=ON` CMake option) requires that 
+CMake can find `libomp` and a C/CC compiler that supports it. These have to be installed through platform specific package
+managers, e.g. on macOS: 
+
+```sh
+brew install libomp llvm
+export CC=/opt/homebrew/opt/llvm/bin/clang
+export CXX=/opt/homebrew/opt/llvm/bin/clang++
+```
+
 With this building of WindNinja breaks down into the following steps:
 
-(4) obtain sources from this [Github repository](https://github.com/pcmehlitz/windninja). Please note we still
-require this fork as not all changes have been merged back into the official WindNinja repository yet:
+(5) obtain sources from the [upstream WindNinja Github repository](https://github.com/firelab/windninja.git). Please note 
+as of 11/2026 ODIN can now use the official upstream WindNinja repository maintained by Firelab, i.e. there is no more need for a ODIN specific fork
 
 ```sh
 mkdir odin-windninja
 cd odin-windninja
-git clone https://github.com/pcmehlitz/windninja
+git clone https://github.com/firelab/windninja.git
 ```
 
-(5) create build directory and use cmake within this directory to configure and build WindNinja
+(6) create build directory and use cmake within this directory to configure and build WindNinja
 
 ```sh
 mkdir build
 cd build
-cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DNINJA_CLI=ON -DNINJA_QTGUI=OFF ../windninja
+cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DNINJA_CLI=ON -DNINJA_GUI=OFF ../windninja
 ...
 cmake --build .
 ...
 ```
 
-(6) test - the above steps should have created a `src/cli/WindNinja_cli` binary that can be executed from the command line:
+(7) test - the above steps should have created a `src/cli/WindNinja_cli` binary that can be executed from the command line:
 
 ```sh
 src/cli/WindNinja_cli --help
@@ -80,7 +92,7 @@ WindConfig(
 )
 ```
 
-Please note that step(5) has to be repeated every time you update the native [GDAL](https://gdal.org/en/stable/) library.
+Please note that step(6) has to be repeated every time you update the native [GDAL](https://gdal.org/en/stable/) library.
 
 
 ## Main Constructs and Dataflow
