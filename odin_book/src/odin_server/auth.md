@@ -17,6 +17,9 @@ The main design goals are:
 - **server type independence** - the core functions are in `odin_common::auth` so that they can be used by other
   server types than `odin_server::SpaServer`
 
+User authentication is for interactive (browser) users of user servers. Edge servers that are only accessed by other
+servers use static access keys instead (see [Edge Server Access Protection](#edge-server-access-protection)).
+
 ## Concept
 
 ### What is protected
@@ -441,6 +444,164 @@ roles are updated (and the client is notified so that `ui.js` can update its use
 The browser side was tested end-to-end with headless Chrome and a CDP virtual authenticator (passkey enrollment and
 login, logout, revocation, password login, role change notification, TOTP enrollment and login).
 
+## Edge Server Access Protection
+
+Edge servers (e.g. `serve_s2_hotspots` in `odin_orbital`, `serve_wind` in `odin_wind`, `serve_dem` in `odin_dem` and
+potentially `serve_geods` in `odin_gdal`) are not accessed by interactive users but by other (user) servers. None of
+them currently serves sensitive content - the main purpose of protecting them is to **avoid server overload** by
+limiting the set of user servers that can send queries. Protection is therefore based on static, revocable **access
+keys** (app keys) instead of user sessions, and it is **optional** - the default remains an unprotected server.
+
+### Decisions
+
+| topic | decision |
+|-------|----------|
+| wire format | `Authorization: Bearer <key>` header (`reqwest::RequestBuilder::bearer_auth`) |
+| key format | `odin_<id>_<secret>` with a 256 bit random secret (base64url) |
+| server side key store | config file with SHA-256 hashes of secrets (no clear text keys) |
+| server side config | optional `access` field of `ServerConfig`, applied by `odin_server::spawn_server_task()` |
+| client side config | optional `api_key` field in the respective client configs (clear text) |
+| protection domains | one key set per edge server |
+| key specific rate limits | later (key entries can get additional attributes) |
+| encrypted configs | `age` based encrypted resources in `odin_build` (see [odin_build](../odin_build/odin_build.md#encrypted-resources)) |
+
+### Wire format
+
+Keys are sent as standard bearer tokens (`Authorization: Bearer <key>`) instead of custom headers such as `x-api-key`
+(as used by `odin_n5::get_response()`):
+
+- `Authorization` is the standard header for this purpose. Clients use `reqwest::RequestBuilder::bearer_auth(..)`
+  (as `odin_sentinel` does), servers can parse it with existing `axum`/`headers` types
+- proxies and log tools treat `Authorization` as sensitive by default, whereas custom headers are more likely to show
+  up in access logs
+- it also works for websocket upgrade requests (e.g. `serve_wind` subscriptions), since `tokio-tungstenite` client
+  requests can carry headers
+
+The only limitation is that browsers cannot add headers to `<img>`, WMS tile or `EventSource` (SSE) requests. This is
+not relevant for edge servers since their clients are user servers. Edge servers that are directly accessed by browsers
+(e.g. `serve_geods` as a WMS source for Cesium) either have to be accessed through a `SpaServer` proxy (which adds the
+key) or remain unprotected. Keys are never accepted as URL query parameters since those end up in logs.
+
+### Keys and server side key store
+
+Keys have the format `odin_<id>_<secret>`:
+
+- `<id>` is a short (non-secret) key id that is used for direct lookup, revocation and logging
+- `<secret>` is a 256 bit random value (base64url encoded)
+
+Since secrets are random high-entropy values (not user chosen passwords) a fast hash is sufficient - slow password
+hashes like argon2 are only required for low-entropy secrets. This is the same rationale that is used for session
+tokens (see [Security measures](#security-measures)). The server side key store therefore only contains SHA-256 hashes
+of secrets and does not have to be encrypted:
+
+```rust,ignore
+// $ODIN_ROOT/configs/<crate>/edge_keys.ron (maintained by the `edge_keys` tool)
+[
+    EdgeKey(
+        id: "k7f3a9c2",
+        name: "odin-live-calfire",             // user server this key was issued for
+        hash: "u8Jd…",                         // SHA-256 of the secret (base64url)
+        created: "2026-11-30T18:00:00Z",
+        expires: None,
+        enabled: true,
+        // additional key specific attributes (e.g. max request rate or concurrency limits) can be added in the future
+    ),
+]
+```
+
+- requests are verified with a `HashMap<id,EdgeKey>` lookup and a constant time comparison of the secret hash
+- the store is reloaded if its file modification time changes (checked in a configurable interval), i.e. keys can be
+  added, revoked or disabled without server restart
+- rejected requests are logged with key id and client address, never with the secret
+
+Signed tokens (e.g. Ed25519/JWT) that only require a public key on the server side were considered but rejected for
+now - revocation would still need a server side list, and the token format is more complex without benefits at the
+expected number of user servers.
+
+### Server configuration
+
+Access protection is enabled by an optional `access` field in the `ServerConfig` of the edge server:
+
+```rust,ignore
+ServerConfig(
+    sock_addr: "0.0.0.0:9010",
+    tls: Some( TlsConfig( cert_path: "...", key_path: "..." )),
+    access: Some( AccessConfig(
+        keys: "edge_keys.ron",       // key store - relative paths are in $ODIN_ROOT/configs/odin_server/, {VAR} is expanded
+        reload_check: "1m",          // interval for checking key store modification (default 1m)
+    )),
+)
+```
+
+The access check is a middleware layer that is added by `odin_server::spawn_server_task()` if `access` is set, i.e. all
+edge servers using `ServerConfig` and `spawn_server_task()` get it without code changes. Edge servers are dedicated
+servers, which means they do not have to support several protection domains (different key sets for different routes).
+Requests without valid key are rejected with `401 Unauthorized` and a `WWW-Authenticate: Bearer` header.
+
+`SpaServer` instances use [user authentication](#configuration) (`auth`) - a `SpaServer` with an `access` field in its
+config does not start.
+
+The server refuses to start if the key store is missing or invalid (reported on the console). If `access` is set
+without TLS on a non-loopback address the server prints a warning since bearer keys are sent unencrypted in this case.
+
+### Client configuration
+
+User servers only need their own key, which is stored in clear text in the respective client config:
+
+| server | client config | field |
+|--------|---------------|-------|
+| `serve_s2_hotspots` | `EdgeHotspotConfig` (`edge` field of `sentinel2_hotspots.ron`) | `api_key: Some("odin_…")` |
+| `serve_wind` | `WindServerClientConfig` (`wind_client.ron`) | `api_key: Some("odin_…")` (the former `access_token` is accepted as alias) |
+| `serve_dem` | `DemSource` | `ProtectedServer("<url>", "odin_…")` instead of `Server("<url>")` |
+| `serve_geods` | `GeoDs` | `Server( url: "<url>", app_key: Some("odin_…"))` |
+
+```rust,ignore
+edge: Some( EdgeHotspotConfig( url: "https://edge:9010/s2_hotspots", api_key: Some("odin_k7f3a9c2_Xq9…"), descending_only: true )),
+```
+
+- keys are kept in an `ApiKey` type (`odin_common::net`) whose `Debug`/`Display` implementations only show the key id,
+  i.e. config dumps and error messages never contain secrets
+- the `WithApiKey` trait adds the `Authorization` header to `reqwest` requests if a key is configured
+  (`api_key_headers(..)` for functions with explicit header lists, `post_json_query_with_key(..)` for JSON queries,
+  `odin_common::ws::connect(..)` for websockets). `DeltaEdgeClient::with_api_key(..)` sets the key for all manifest
+  and chunk requests
+- `api_key` values support `{VAR}` environment variable expansion (e.g. `api_key: Some("{S2_EDGE_KEY}")`)
+
+Storing client keys in clear text is acceptable as a starting point since configs are read from the (supposedly
+protected) local file system (`$ODIN_ROOT/configs/**`), keys are revocable, and the protected content is not sensitive.
+If the file system of a server cannot be trusted, or if keys are embedded into stand-alone executables, the respective
+configs can be stored as [encrypted resources](../odin_build/odin_build.md#encrypted-resources) (e.g. as
+`sentinel2_hotspots.ron.age`).
+
+`serve_geods` builds its `ServerConfig` from its own config, which therefore has an optional `access` field as well
+(replacing the previously unused `app_key_file` field).
+
+### Tools
+
+The `edge_keys` tool (`odin_server`) maintains key stores. It either takes the key store from the `access` section of
+a server config (`--config`) or an explicit key store file (`--store`, default `edge_keys.ron`):
+
+```shell
+$> edge_keys [--store <file> | --config <server-config>] --add <name> [--expires-days <n>]  # prints the new key once
+$> edge_keys ... --list
+$> edge_keys ... --revoke <id>      # disable key
+$> edge_keys ... --enable <id>      # re-enable key
+$> edge_keys ... --rotate <id>      # new secret for an existing key entry (prints the new key once)
+$> edge_keys ... --remove <id>
+```
+
+Running servers pick up key store changes within their `reload_check` interval. Key stores are written atomically with
+owner-only permissions.
+
+### Implementation
+
+- `odin_common::net` - `ApiKey`, `WithApiKey`, `api_key_headers(..)`, `post_json_query_with_key(..)`
+- `odin_server::access` - `AccessConfig`, `EdgeKey`, key generation/hashing, `KeyStore` (reloading) and the
+  `protect(..)` middleware that is added by `spawn_server_task()`
+- `odin_server/src/bin/edge_keys.rs` - key store administration
+- tests: `odin_server/tests/test_access.rs` (keys, key store reload, protected server), `test_delta_edge.rs`
+  (`test_protected_client_server`)
+
 ## Limitations and Possible Extensions
 
 - passkey login requires the user name (no discoverable credential / conditional UI login yet)
@@ -449,3 +610,4 @@ login, logout, revocation, password login, role change notification, TOTP enroll
 - authorization is per service or message type, not per data item (e.g. no per-sensor data filtering)
 - free-form (non-`WsMsg`) websocket messages are not filtered by roles
 - HTTP data routes of protected services are not protected automatically (use `add_protected_route(..)` if needed)
+- edge server access keys have no key specific rate or concurrency limits yet

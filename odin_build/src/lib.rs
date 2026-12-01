@@ -30,8 +30,10 @@ pub use configs::*;
 mod manifest;
 use manifest::*;
 
-//mod encrypt;
-//pub use encrypt::*;
+mod encrypt;
+pub use encrypt::*;
+
+pub extern crate age; // re-export so that applications/tools can use age types (e.g. x25519::Identity)
 
 mod utils;
 pub use utils::*;
@@ -48,6 +50,10 @@ pub fn init_build() {
     println!("cargo::rerun-if-env-changed=ODIN_RESOURCES");
     println!("cargo::rerun-if-env-changed=ODIN_BIN_NAME");
     println!("cargo::rerun-if-env-changed=ODIN_BIN_CRATE");
+    println!("cargo::rerun-if-env-changed={}", RECIPIENTS_ENV);
+    if let Ok(spec) = env::var( RECIPIENTS_ENV) { // recipients can be specified as a file
+        if Path::new( spec.trim()).is_file() { println!("cargo::rerun-if-changed={}", spec.trim()); }
+    }
 }
 
 /* #region logging and debugging *********************************************************/

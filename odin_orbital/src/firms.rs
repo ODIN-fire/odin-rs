@@ -182,7 +182,7 @@ impl RawFirmsHotspot for RawViirsHotspot {
         let temp = Some(ThermodynamicTemperature::new::<kelvin>(self.bright_ti4));
         let frp = Some(Power::new::<megawatt>(self.frp));
 
-        Ok( Hotspot { pos, lon, lat, area, scan, track, rot, dist, date, conf, temp, frp } )
+        Ok( Hotspot { pos, lon, lat, area, scan, track, rot, dist, date, conf, temp, frp, cluster: None } )
     }
 
 }
@@ -312,7 +312,7 @@ impl RawFirmsHotspot for RawOliHotspot {
         let temp = None;
         let frp = None;
 
-        Ok( Hotspot { pos, lon, lat, area, scan, track, rot, dist, date, conf, temp, frp } )
+        Ok( Hotspot { pos, lon, lat, area, scan, track, rot, dist, date, conf, temp, frp, cluster: None } )
     }
 }
 

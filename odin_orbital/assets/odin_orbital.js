@@ -54,6 +54,11 @@ var showHistory = false;  // shall we show footprints of past entries?
 var followLatest = false; // always show latest completed overpass
 var areaHotspotsOnly = false; // should we only show hotspots in area (if there is one set)
 
+// min cluster size of displayed high resolution hotspots (that have a 'cluster' attribute)
+var clusterSizes = (config.cluster && config.cluster.sizes) ? config.cluster.sizes : [1, 2, 3, 4, 5, 10];
+var minClusterSize = (config.cluster && config.cluster.minSize) ? config.cluster.minSize : 1;
+var clusterChoice = undefined;
+
 var areaAsset = undefined;
 var area = undefined;  // bounds (as Rectangle) of on-demand region of interest
 var areaVertices = [];
@@ -127,6 +132,11 @@ class OverpassEntry {
     stats () {
         if (this.hsList) {
             let hs = this.hsList;
+            if (hs.hotspots && hs.hotspots.length > 0 && minClusterSize > 1) { // count displayed hotspots only
+                let shown = hs.hotspots.filter( isClusterHotspot);
+                let high = shown.filter( h=> h.conf == 2).length;
+                return `${high}/${shown.length}`;
+            }
             let total = hs.high + hs.nominal + hs.low;
             return `${hs.high}/${total}`;
         } else {
@@ -171,6 +181,7 @@ initSliders();
 
 ui.setCheckBox("orbital.sel_sat", selSatOnly);
 ui.setCheckBox("orbital.show_history", showHistory);
+initClusterChoice();
 
 odinCesium.initLayerPanel("orbital", config, showOrbital);
 console.log("odin_orbital initialized");
@@ -211,7 +222,9 @@ function createWindow() {
                 ui.CheckBox("area", toggleAreaHotspotsOnly, "orbital.area_hs_only"),
                 ui.CheckBox("follow", toggleFollowLatest, "orbital.follow_latest"),
                 ui.CheckBox("history", toggleShowHistory, "orbital.show_history"),
-                ui.HorizontalSpacer(2),
+                ui.HorizontalSpacer(0.5),
+                (clusterChoice = ui.Choice("cluster", "orbital.cluster", selectMinClusterSize, "3.3rem")),
+                ui.HorizontalSpacer(0.5),
                 ui.ListControls("orbital.past",null,null,null,null,clearOrbits)
             )
         ),
@@ -405,6 +418,28 @@ function hotspotClassifier (he) {
     else return "";
 }
 
+function initClusterChoice() {
+    let items = clusterSizes.map( n=> ({ label: (n <= 1) ? "all" : `≥${n}`, value: n }));
+    let idx = items.findIndex( it=> it.value == minClusterSize);
+    if (idx < 0) { idx = 0; minClusterSize = items[0].value; }
+    ui.setChoiceItems( clusterChoice, items, idx);
+}
+
+function selectMinClusterSize(event) {
+    let item = ui.getSelectedChoiceValue( clusterChoice);
+    if (item && item.value != minClusterSize) {
+        minClusterSize = item.value;
+        updateCompleted(); // update hotspot counts
+        updateHotspots();
+        showHotspots();
+    }
+}
+
+// is this hotspot shown with respect to the min cluster size (only applies to hotspots with a 'cluster' attribute)
+function isClusterHotspot (hs) {
+    return !hs.cluster || hs.cluster >= minClusterSize;
+}
+
 function isHotspotInArea (hs) {
     if (area && areaHotspotsOnly) {
         let lat = hs.lat;
@@ -509,7 +544,7 @@ function isAreaOverpass(oe) {
 function updateHotspots() {
     // if hsList is still in flight this will be called again after it was loaded
     if (selCompleted && selCompleted.hsList && selCompleted.hsList.hotspots){
-        ui.setListItems(hotspotView, selCompleted.hsList.hotspots);
+        ui.setListItems(hotspotView, selCompleted.hsList.hotspots.filter( isClusterHotspot));
         setHotspotAssets();
     } else {
         ui.clearList(hotspotView);
@@ -694,6 +729,7 @@ function loadHotspots (oe) {
             response.json().then( (hsList) => {
                 oe.hsList = hsList;
                 computeHotspotFootprints( hsList.hotspots);
+                ui.updateListItem( completedView, oe); // counts might depend on cluster filter
                 updateHotspots();
             })
         }
@@ -758,7 +794,7 @@ function setHotspotAssets() {
                     let clrAttr = Cesium.ColorGeometryInstanceAttribute.fromColor(clr);
 
                     for (let h of oe.hsList.hotspots) {
-                        if (!area || isHotspotInArea( h)) {
+                        if (isClusterHotspot( h) && (!area || isHotspotInArea( h))) {
                             areaGeoms.push( new Cesium.GeometryInstance({ // we always show the footprint area
                                 geometry: new Cesium.PolygonGeometry({
                                     polygonHierarchy: new Cesium.PolygonHierarchy(h.area),

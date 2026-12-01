@@ -1,0 +1,18 @@
+// Sentinel2HotspotConfig - active fire detection from Sentinel-2 L1C tiles (see odin_orbital::sentinel2_hotspots)
+// a full CONUS overpass is ~130 tiles, ~10GB download (nothing is stored except hotspots and the fire history)
+Sentinel2HotspotConfig(
+    bbox: None,                 // optional area of interest, e.g. Some((-125.0, 32.0, -114.0, 42.5))
+
+    initial_delay: "2h30m",     // L1C tiles are on AWS ~2.8h (median) after sensing
+    poll_interval: "30m",
+    max_poll_duration: "10h",   // after overpass end - older overpasses are not processed
+
+    max_jobs: 4,                // concurrently processed tiles
+    use_cloud_mask: false,      // true reduces downloads by ~30% but can miss fires below clouds/smoke
+    full_read_fraction: 0.25,   // download whole band files if more than this fraction of blocks is needed
+    persistence: true,          // flag persistent sources (needs <data-dir>/s2_fire_history)
+
+    // import hotspots from a delta edge server (serve_s2_hotspots) instead of computing them locally (ignored by edge servers)
+    //edge: Some( EdgeHotspotConfig( url: "http://127.0.0.1:9010/s2_hotspots", descending_only: true )),
+    // protected edge servers (`access` in their ServerConfig) also need an `api_key: Some("odin_<id>_<secret>")`
+)

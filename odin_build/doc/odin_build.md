@@ -85,6 +85,8 @@ Note that using embedded resources requires the `embedded_resources` [feature](h
 
 ODIN stores all embedded resource data in compressed format. Depending on resource file type data might be minified before compression.
 
+Resources that are declared with `encrypt=true` are additionally encrypted (see [Encrypted Resources](#encrypted-resources)).
+
 ### (2) declaration of resource accessor functions in resource crates
 At application runtime we use two macros from `odin_build` that expand into crate-specific public `load_config(…)` and `load_asset(…)` functions mentioned above.
 
@@ -211,6 +213,126 @@ By setting a runtime environment variable `ODIN_EMBEDDED_ONLY=true` we can force
 
 This lookup is performed for each resource separately, i.e. it is not just possible but even usual to have resources to reside in different locations (root dir and workspace dir). Typically only configs with user settings or credentials are kept outside the repository whereas assets are kept within. The main exception would be development/test environments.
 
+## Encrypted Resources
+
+Stand-alone applications with embedded resources contain the resource data in their executable. For sensitive configs
+(e.g. credentials for 3rd party servers or [edge server access keys](../odin_server/auth.md#edge-server-access-protection))
+this is only acceptable if the executable is protected. **Encrypted resources** remove this requirement - they are
+stored in encrypted form and decrypted at runtime after the user who starts the application has entered a pass-phrase
+**once**. This acts as a master password for applications that depend on a number of sensitive configs.
+
+### Decisions
+
+| topic | decision |
+|-------|----------|
+| encryption library | [`age`](https://crates.io/crates/age) (X25519 public key recipients) |
+| key type | public/private key pairs - users only share their public keys |
+| recipients | each resource can be encrypted for several recipients (users) |
+| user interaction | one pass-phrase prompt per application run (unlocks the user's private key) |
+| scope | embedded configs and assets, and optionally encrypted resource files (`<file>.age`) |
+
+The previous `pgp` based mode was removed because of its large dependency impact. `age` is a small, Rust-native
+library that supports public key recipients, multiple recipients per file and pass-phrase protected identity (private
+key) files.
+
+Public key encryption avoids shared secrets for applications that are built for specific users: the builder only needs
+the public keys of the users, and each user unlocks the application with their own private key.
+
+### Data flow
+
+```diagram
+   [user]                                 [builder]                                 [user]
+   odin_keygen                            bob --embed ...                           my_app
+     │                                      │                                         │
+     ├─► ~/.odin/identity.age               │  ODIN_ENCRYPT_RECIPIENTS=age1...,age1...│
+     │   (private key, protected by         │                                         │
+     │    user pass-phrase)                 ▼                                         │
+     │                                    build.rs: create_config_data()              │
+     └─► age1... (public key) ──────────►   resource with encrypt=true:               │
+                                            compress ─► encrypt for recipients        │
+                                            ─► embedded resource data ───────────────►│ first encrypted resource access:
+                                                                                      │  prompt pass-phrase (once)
+                                                                                      │  decrypt identity (in memory)
+                                                                                      │  decrypt ─► decompress ─► resource
+```
+
+### Key generation and the `odin_keygen` tool
+
+Each user creates a key pair once with the `odin_keygen` tool (part of `odin_build`):
+
+- the private key is stored in an identity file (default `$ODIN_IDENTITY` or `~/.odin/identity.age`, owner-only
+  permissions) that is encrypted with a pass-phrase chosen by the user (min 8 characters)
+- the public key (`age1…`) is printed and given to whoever builds applications for this user
+
+```manpage
+odin_keygen [--identity <path>] [--no-passphrase] [--force]     create identity, print public key
+odin_keygen --show [--identity <path>]                          print public key of existing identity
+odin_keygen --encrypt <file> [--recipients <keys-or-file>]      create <file>.age (default recipients:
+                                                                $ODIN_ENCRYPT_RECIPIENTS or own identity)
+odin_keygen --decrypt <file>.age [--identity <path>]            decrypt into <file> (owner-only permissions)
+```
+
+`--no-passphrase` creates an unprotected identity file, which is only intended for servers that are started without a
+terminal. `--encrypt` and `--decrypt` are used to create and edit [encrypted resource files](#encrypted-resource-files).
+
+### Build time
+
+Resources are marked for encryption in the `Cargo.toml` metadata of the resource crate:
+
+```toml
+[package.metadata.odin_configs]
+spacetrack = { file="spacetrack.ron", encrypt=true }
+```
+
+If embedded resources are built (`ODIN_EMBED_RESOURCES`) `create_config_data()` and `create_asset_data()` compress
+(and process) such resources as usual and then encrypt them for all recipients given in `ODIN_ENCRYPT_RECIPIENTS`
+(comma or whitespace separated list of public keys, or the path of a file containing them - lines starting with '#'
+are ignored). The build fails if a resource has `encrypt=true` but no recipients are specified. The builder never needs
+any private key. Build scripts are re-run if `ODIN_ENCRYPT_RECIPIENTS` (or the recipients file) changes.
+
+### Runtime
+
+- the expanded `load_config(..)` and `load_asset(..)` functions decrypt `is_encrypted` entries before decompressing them
+  (decrypted assets are cached)
+- the user identity is kept in a process wide store of `odin_build`. On first use the identity file is located
+  (`ODIN_IDENTITY` environment variable or `~/.odin/identity.age`), the user is prompted for the pass-phrase (without
+  echo, max 3 attempts) and the decrypted private key is kept in memory only. All subsequent encrypted resources are
+  decrypted without further prompts. The identity store is locked during unlocking, i.e. there is only one prompt even
+  if several threads access encrypted resources concurrently
+- the prompt should not happen within (background) actors. Since configs are normally loaded during application startup
+  this is usually the case automatically. Applications that only have encrypted assets (which can be loaded lazily)
+  should call `odin_build::unlock_resources()` at startup. Note that the build script flag for automatic unlocking that
+  was considered in the design is not implemented since embedded resources are defined per resource crate, i.e. the
+  application has no global view of them
+- servers that are started without a terminal can use an identity file without pass-phrase (a warning is printed if
+  the file is accessible by other users). Pass-phrases are not read from environment variables
+- an embedded resource that is marked as encrypted can **not** be overridden by an unencrypted resource file (the file
+  is ignored with a warning) - otherwise everybody with write access to the file system could replace sensitive configs.
+  It can be overridden by an encrypted resource file
+- `odin_build::set_identity(..)` sets the identity explicitly (e.g. for tests or applications with their own key
+  management)
+
+### Encrypted resource files
+
+The same mechanism is used for resource files: if the [file lookup](#file-lookup-algorithm) finds a `<file>.age` for
+a requested `<file>` its contents are decrypted with the user identity. Encrypted resource files take precedence over
+unencrypted ones. This provides protected storage of sensitive configs (e.g. client access keys) on servers with
+untrusted file systems, without having to embed them:
+
+```shell
+$> odin_keygen --encrypt $ODIN_ROOT/configs/odin_orbital/spacetrack.ron && rm $ODIN_ROOT/configs/odin_orbital/spacetrack.ron
+```
+
+### Implementation
+
+- `odin_build/src/encrypt.rs` - recipients, encryption/decryption, identity files and the process wide identity
+- `create_config_data()`, `create_asset_data()` (build time) and the `define_load_config!` / `define_load_asset!`
+  macros (runtime)
+- `odin_build/src/bin/odin_keygen.rs`
+- tests: `odin_build/tests/test_encrypt.rs` (multiple recipients, identity files), `odin_server/tests/test_encrypted_config.rs`
+  (encrypted config files). Embedded encrypted configs were tested with an `auth_admin` build (`ODIN_EMBEDDED_ONLY`,
+  missing identity, ignored unencrypted override)
+
 ## ODIN Environment Variables
 
 At runtime, ODIN applications use the following optional environment variables:
@@ -222,6 +344,7 @@ At runtime, ODIN applications use the following optional environment variables:
 - `ODIN_RELOAD_ASSETS` - if set asset lookup is not cached (useful for debugging javascript modules)
 - `ODIN_KEEP_AWAKE` - prevent machine from going to sleep while application is running (value is comma separated list of "display","idle","sleep")
 - `ODIN_TRACE`- enable tracing of application at runtime
+- `ODIN_IDENTITY` - path of the user identity file for [encrypted resources](#encrypted-resources) (default `~/.odin/identity.age`)
 
 Note that if you use `ODIN_ROOT` to run applications outside of a workspace-dir (i.e. outside of a clones repository directory) you 
 have to make sure your application does not rely on a config or asset that is normally kept in the repository - all configs and assets
@@ -232,6 +355,7 @@ At build-time, ODIN uses the following environment variables to provide build sc
 - `ODIN_BIN_CRATE` - set manually or by ODIN build tool
 - `ODIN_BIN_NAME` - set manually or by ODIN build tool
 - `ODIN_EMBED_RESOURCES` - set manually or by ODIN build tool
+- `ODIN_ENCRYPT_RECIPIENTS` - public keys (or file with public keys) for [encrypted resources](#encrypted-resources)
 - `OUT_DIR` - automatically set by cargo
 - `CARGO_PKG_NAME` - automatically set by cargo
 - `CARGO_BIN_NAME` - automatically set by cargo for bin target

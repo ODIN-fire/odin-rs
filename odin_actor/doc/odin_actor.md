@@ -115,9 +115,12 @@ run_actor_system!( actor_system => {
 });
 ```
 
-This macro automatically creates an async `main` function and imports both the `tokio` and `anyhow` crates which therefore
-need to be dependencies of the application crate (listed in its Cargo.toml). It also sets the `odin_build` bin context
-(see `odin_build::set_bin_context!()`), i.e. it can only be used in binary targets (`src/bin/*.rs` or `src/main.rs`).
+This macro automatically creates a `main` function with an explicitly built (multi-threaded) tokio runtime and imports both
+the `tokio` and `anyhow` crates which therefore need to be dependencies of the application crate (listed in its Cargo.toml).
+It also sets the `odin_build` bin context (see `odin_build::set_bin_context!()`), i.e. it can only be used in binary targets
+(`src/bin/*.rs` or `src/main.rs`). Once the actor system has terminated the runtime is shut down with the configured
+`shutdown_timeout` (see below), i.e. the process does not hang on blocking tasks (e.g. GDAL or file operations started
+with `spawn_blocking`) that cannot be aborted.
 
 To execute such an application with tracing support, launch it by setting both the `ODIN_TRACE` and the `RUST_LOG` environment
 variables, e.g. like
@@ -153,6 +156,27 @@ odin_actor = { version = <version>, features = ["tokio_console" ,...] }
 There is no programmatic access to task names and hence this is only required when using `tokio_console`. We therefore default to not setting the feature.
 
 
+## Actor Configuration
+
+General actor system settings are kept in an `ActorConfig`, which is loaded automatically on first use from the fixed
+`actor.ron` config resource of `odin_actor` (since it does not contain credentials applications don't have to load it).
+Like other configs it can be overridden globally (`$ODIN_ROOT/configs/odin_actor/actor.ron`) or per application
+(`$ODIN_ROOT/configs/<bin-crate>/<bin-name>/odin_actor/actor.ron`). Missing fields or a missing file use the built-in
+defaults, an invalid file is reported on the console.
+
+```rust,ignore
+ActorConfig(
+    channel_bounds: 16,         // default bounds of actor channels
+    server_channel_bounds: 64,  // default bounds of server actor channels (SpaServer etc.)
+    terminate_timeout: "5s",    // max time for actors to process _Terminate_ before they are aborted
+    shutdown_timeout: "5s",     // max time to wait for remaining blocking tasks before the process exits
+)
+```
+
+Channel bounds are used by `spawn_actor!(..)` without explicit bounds and by `PreActorHandle::new(sys,id)`. Use
+`PreActorHandle::with_bounds(sys, id, server_channel_bounds())` for servers, `actor_config()`, `default_channel_bounds()`
+and `server_channel_bounds()` provide access to the configured values.
+
 ## Terminating an `ActorSystem`
 
 Actor systems terminate once there is no more active actor, i.e. all have terminated their associated message processing tasks. There
@@ -160,7 +184,12 @@ are three ways actors can be terminated:
 
 * programmatically by the actor handler return values (`ReceiveAction` enum with `Continue`, `Stop` and `RequestTermination` variants)
 * programmatically by sending `_Terminate_` messages to actors or calling and awaiting `request_termination(..)` on an `ActorSystemHandle`
-* manually by sending SIGINT to the actor system process (e.g. by ctrl-C keyboard input)
+* manually by sending SIGINT to the actor system process (e.g. by ctrl-C keyboard input). A second SIGINT exits the
+  process immediately
+
+Termination is bounded: actors that have not finished processing their `_Terminate_` message within the configured
+`terminate_timeout` are reported and aborted. Actors that cannot function (e.g. a server that cannot bind its address)
+should report the error on the console and call `request_termination(..)` to shut down the whole actor system.
 
 There are respective `cont!{..}`, `stop!{..}` and `term!{..}` macros to associate return values to messages from within the actor
 message handlers. Usually the only `Stop` response is from the automatically provided `_Terminate_` handler. `RequestTermination`

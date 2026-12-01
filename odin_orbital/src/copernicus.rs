@@ -105,22 +105,32 @@ pub fn get_overpass_tiles_in_bbox (kdtree: &TileKdTree, overpass: &Overpass, rad
 /// one step to include tiles that are only partially covered. This is still a slight underestimate since STAC searches
 /// also return tiles that only overlap by a sliver (MGRS tiles overlap by ~10km)
 pub fn get_swath_tiles (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<[f64;4]>, step_km: f64)->Vec<String> {
+    get_swath_tiles_with_margin( kdtree, overpass, bbox, step_km, step_km)
+}
+
+/// the same as [`get_swath_tiles`] but with an explicit `margin_km` by which the swath (and the optional bbox) are
+/// extended. Use a generous margin (e.g. 30km) if the result is only used to probe for existing tiles, i.e. if false
+/// positives are cheap but missing swath edge tiles is not acceptable
+pub fn get_swath_tiles_with_margin (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<[f64;4]>, step_km: f64, margin_km: f64)->Vec<String> {
     use odin_common::{cartographic::Cartographic, cartesian3::Cartesian3};
 
     let mut set: HashSet<String> = HashSet::new();
     if overpass.track.len() < 2 { return Vec::new() }
-    let Some(swath_bbox) = overpass.swath_bbox() else { return Vec::new() };
+    let Some(sb) = overpass.swath_bbox() else { return Vec::new() };
     let d_lat = step_km / 111.32;
+    let m_lat = margin_km / 111.32;
+    let m_lon = |lat0: f64, lat1: f64| m_lat / lat0.abs().max( lat1.abs()).min(89.0).to_radians().cos();
+    let sb = { let ml = m_lon( sb[1], sb[3]); [sb[0]-ml, sb[1]-m_lat, sb[2]+ml, sb[3]+m_lat] };
     let b = match bbox {
-        Some(b) => { // extend by one step since tiles touching the bbox count as intersecting
-            let d_lon = d_lat / b[1].abs().max( b[3].abs()).min(89.0).to_radians().cos();
-            [(b[0]-d_lon).max(swath_bbox[0]), (b[1]-d_lat).max(swath_bbox[1]), (b[2]+d_lon).min(swath_bbox[2]), (b[3]+d_lat).min(swath_bbox[3])]
+        Some(b) => { // extend since tiles touching the bbox count as intersecting
+            let ml = m_lon( b[1], b[3]);
+            [(b[0]-ml).max(sb[0]), (b[1]-m_lat).max(sb[1]), (b[2]+ml).min(sb[2]), (b[3]+m_lat).min(sb[3])]
         }
-        None => swath_bbox
+        None => sb
     };
     if b[0] >= b[2] || b[1] >= b[3] { return Vec::new() }
 
-    let max_dist = overpass.mean_swath_width.get::<meter>() + step_km * 1000.0; // swath edge tiles count if partially covered
+    let max_dist = overpass.mean_swath_width.get::<meter>() + margin_km * 1000.0; // swath edge tiles count if partially covered
     let mut lat = b[1];
     while lat <= b[3] {
         let d_lon = d_lat / lat.to_radians().cos().max(0.01);

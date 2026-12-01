@@ -19,7 +19,7 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 use std::fs;
 use odin_orbital::{
-    mosaic::{res_deg, gti_name, overview_name, find_latest_mosaic, remove_old_versions, get_tile_paths},
+    mosaic::{res_deg, gti_name, overview_name, find_latest_mosaic, remove_old_versions, get_tile_paths, ToneCorrection},
     mosaic_actor::OrbitalMosaicConfig,
     sentinel2::{mgrs_tile, nodata_percentage, platform_for_sat_id, tci_sources},
     stac::{StacItem, StacSearch}
@@ -134,4 +134,19 @@ fn test_mosaic_config() {
     let config: OrbitalMosaicConfig = ron::de::from_str( &fs::read_to_string( path).unwrap()
         .replace( "bbox: None", "bbox: Some((-125.0, 32.0, -114.0, 42.5))")).unwrap();
     assert_eq!( config.bbox, Some([-125.0, 32.0, -114.0, 42.5]));
+}
+
+#[test]
+fn test_tone_correction() {
+    let tc = ToneCorrection::new( [20, 30, 60]);
+    for c in 0..3 {
+        let lut = tc.lut(c);
+        assert_eq!( lut[0], 0);                          // nodata preserved
+        assert!( lut[1..].iter().all( |v| *v >= 1));     // valid pixels never become nodata
+        assert!( lut.windows(2).all( |w| w[0] <= w[1])); // monotonic
+        assert_eq!( lut[255], 255);
+    }
+    assert_eq!( tc.lut(2)[60], 1);                       // haze is removed
+    let l = tc.lut(0);
+    assert!( l[200] < 255 && l[230] < 255);              // highlights are compressed, not clipped
 }

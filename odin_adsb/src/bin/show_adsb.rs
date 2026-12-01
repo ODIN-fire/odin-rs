@@ -22,7 +22,7 @@ use odin_adsb::{load_config, Aircraft, AircraftStore, actor::AdsbActor, sbs::Sbs
 use anyhow::Result;
 
 run_actor_system!( actor_system => {
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     let hadsb = spawn_actor!( actor_system, "adsb",
         AdsbActor::<SbsConnector,_>::new(

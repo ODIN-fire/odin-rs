@@ -66,7 +66,11 @@ pub fn create_asset_data ()->Result<()> {
                     if !path.is_file() { error!("file does not exist: {:?}", path) }
 
                     let data = file_contents_as_bytes(&path)?;
-                    let processed_data = process_asset_resource( &resource, data)?;
+                    let mut processed_data = process_asset_resource( &resource, data)?;
+                    if resource.encrypt { // encrypt after processing (minification/compression)
+                        processed_data = encrypt_resource_data( &processed_data)?;
+                        info!("encrypted {}", resource.file);
+                    }
 
                     write!( buf, "static _D{}_: &[u8] = &{:?};\n", n_resources, processed_data);
                     write!( buf, "map.insert( \"{}\", odin_build::EmbeddedAssetEntry{{ src: Bytes::from(_D{}_), is_encrypted:{} }} );\n",
@@ -113,6 +117,9 @@ macro_rules! define_load_asset {
                 // cached fs assets are the ones we had previously loaded from the fs (if ODIN_RELOAD_ASSETS is not set)
                 // note this is already processed data
                 static ref CACHED_FS_ASSETS: Mutex<HashMap<String, Option<Bytes>>> = Mutex::new(HashMap::new());
+
+                // decrypted (but still processed) data of encrypted embedded assets
+                static ref DECRYPTED_ASSETS: Mutex<HashMap<String, Bytes>> = Mutex::new(HashMap::new());
             }
 
             pub fn load_asset (filename: &str) -> odin_build::Result<Bytes> {
@@ -138,7 +145,28 @@ macro_rules! define_load_asset {
                     }
 
                     if !fs_checked {
-                        if let Some(path) = odin_build::find_asset_file( &bin_ctx, resource_crate, filename) {
+                        let embedded_encrypted = EMBEDDED_ASSETS.get( filename).map( |e| e.is_encrypted).unwrap_or(false);
+                        let age_name = format!("{filename}.{}", odin_build::ENCRYPTED_EXT);
+                        let age_path = odin_build::find_asset_file( &bin_ctx, resource_crate, &age_name);
+                        let plain_path = if age_path.is_some() { None } else {
+                            match odin_build::find_asset_file( &bin_ctx, resource_crate, filename) {
+                                Some(path) if embedded_encrypted => { // encrypted embedded assets can't be overridden by unencrypted files
+                                    eprintln!("ignoring unencrypted asset file {path:?} (embedded {filename} is encrypted)");
+                                    None
+                                }
+                                other => other
+                            }
+                        };
+
+                        if let Some(path) = age_path { // encrypted asset files (<filename>.age) take precedence
+                            let data = odin_build::decrypt_resource_data( &odin_build::file_contents_as_bytes(&path)?)?;
+                            let bytes = Bytes::from( odin_build::process_asset( filename, data)?);
+                            if !reload {
+                                if let Ok(mut cache) = CACHED_FS_ASSETS.lock() { cache.insert( filename.to_string(), Some(bytes.clone())); }
+                            }
+                            return Ok( bytes )
+
+                        } else if let Some(path) = plain_path {
                             let data = odin_build::file_contents_as_bytes(&path)?;
                             let proc_data = odin_build::process_asset( filename, data)?;
                             let bytes = Bytes::from(proc_data);
@@ -162,8 +190,14 @@ macro_rules! define_load_asset {
                 }
 
                 if let Some(entry) = EMBEDDED_ASSETS.get( filename) {
-                    // ... this is where EmbeddedAssetEntry attributes would get processed
-                    Ok( entry.src.clone() ) // it is stored in processed form (e.g. compressed)
+                    if entry.is_encrypted {
+                        if let Some(bytes) = DECRYPTED_ASSETS.lock().unwrap().get( filename) { return Ok( bytes.clone()) }
+                        let bytes = Bytes::from( odin_build::decrypt_resource_data( &entry.src)?);
+                        DECRYPTED_ASSETS.lock().unwrap().insert( filename.to_string(), bytes.clone());
+                        Ok( bytes ) // decrypted data is still in processed form (e.g. compressed)
+                    } else {
+                        Ok( entry.src.clone() ) // it is stored in processed form (e.g. compressed)
+                    }
                 } else {
                     Err( odin_build::OdinBuildError::ResourceNotFoundError(filename.to_string()) )
                 }

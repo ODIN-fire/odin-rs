@@ -35,7 +35,7 @@ use reqwest::Client;
 use odin_build::pkg_cache_dir;
 use odin_common::{
     collections::process_async, datetime::{hours, secs, short_utc_datetime_string, ZERO},
-    geo::GeoRect, net::{get_file, NO_HEADERS, ZERO_ADDR},
+    geo::GeoRect, net::{get_file, api_key_headers, ApiKey, NO_HEADERS, ZERO_ADDR},
     ron::{from_typed_compact_ron, TypedCompactRon}, ws
 };
 use odin_actor::prelude::*;
@@ -54,7 +54,9 @@ pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct WindServerClientConfig {
     pub ws_uri: String,
     pub file_uri: String,
-    pub(crate) access_token: String,
+    /// optional access key for protected WindServers (sent as bearer token). `access_token` is accepted for compatibility
+    #[serde(default, alias="access_token", skip_serializing_if="Option::is_none")]
+    pub api_key: Option<ApiKey>,
     pub max_forecasts: usize,
     // ...probably more to follow
 }
@@ -108,7 +110,7 @@ impl <S,U> WindServerClient<S,U> where S: DataAction<SubscribeResponse> + 'stati
             }
         };
 
-        ws::ws_loop( config.ws_uri.clone(), config.access_token.clone(), ws_rx, Some(secs(90)), proc_incoming).await;
+        ws::ws_loop( config.ws_uri.clone(), config.api_key.clone(), ws_rx, Some(secs(90)), proc_incoming).await;
     }
 
     /// upstream (WindServer) responses/notifications (note this is using RON to communicate between WindServerClient and WindServer)
@@ -153,7 +155,7 @@ impl <S,U> WindServerClient<S,U> where S: DataAction<SubscribeResponse> + 'stati
         let cache_dir = &PKG_CACHE_DIR;
 
         if let Some(fcr) = self.forecast_store.get_mut( &forecast.region) {
-            download_forecast_data( client, &forecast, base_uri, cache_dir).await?;
+            download_forecast_data( client, &forecast, base_uri, self.config.api_key.as_ref(), cache_dir).await?;
 
             if let Some(fc) = fcr.add_forecast(forecast) {
                 self.update_action.execute( fc).await.map_err(|e| OdinWindError::ActionFailure(e.to_string()))?;
@@ -241,35 +243,35 @@ impl <S,U> WindServerClient<S,U> where S: DataAction<SubscribeResponse> + 'stati
     }
 }
 
-async fn download_forecast_data( client: &Client, forecast: &Forecast, base_uri: &str, cache_dir: &PathBuf)->Result<()> {
+async fn download_forecast_data( client: &Client, forecast: &Forecast, base_uri: &str, api_key: Option<&ApiKey>, cache_dir: &PathBuf)->Result<()> {
     //--- WindNinja output files
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, huvw_wgs84_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, huvw_wgs84_suffix(), cache_dir).await?;
 
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, huvw_grid_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, huvw_vector_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, huvw_contour_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, huvw_grid_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, huvw_vector_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, huvw_contour_suffix(), cache_dir).await?;
 
     //--- HRRR output files
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_wgs84_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_wgs84_suffix(), cache_dir).await?;
 
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_10_grid_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_10_vector_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_10_contour_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_10_grid_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_10_vector_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_10_contour_suffix(), cache_dir).await?;
 
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_80_grid_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_80_vector_suffix(), cache_dir).await?;
-    get_wind_file( client, base_uri, &forecast.wn_out_base_name, wx_80_contour_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_80_grid_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_80_vector_suffix(), cache_dir).await?;
+    get_wind_file( client, base_uri, api_key, &forecast.wn_out_base_name, wx_80_contour_suffix(), cache_dir).await?;
 
     Ok(())
 }
 
-async fn get_wind_file (client: &Client, base_uri: &str, base_name: &str, suffix: &str, cache_dir: &PathBuf)->Result<()> {
+async fn get_wind_file (client: &Client, base_uri: &str, api_key: Option<&ApiKey>, base_name: &str, suffix: &str, cache_dir: &PathBuf)->Result<()> {
     let fname = format!("{}{}", base_name, suffix);
 
     let path = cache_dir.join( &fname);
     if !path.is_file() { // we might already have this from a previous run, or the server might run in the same ODIN_ROOT
         let url = format!("{}/{}", base_uri, fname);
-        get_file( client, &url, NO_HEADERS, cache_dir).await?;
+        get_file( client, &url, Some( &api_key_headers( api_key)), cache_dir).await?;
     }
 
     Ok(())

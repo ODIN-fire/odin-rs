@@ -282,7 +282,13 @@ pub struct PreActorHandle <M> where M: MsgTypeConstraints {
 }
 
 impl <M> PreActorHandle <M>  where M: MsgTypeConstraints {
-    pub fn new (sys: &ActorSystem, id: impl ToString, bound: usize)->Self {
+    /// create a PreActorHandle with the configured default channel bounds (see [`crate::ActorConfig`])
+    pub fn new (sys: &ActorSystem, id: impl ToString)->Self {
+        Self::with_bounds( sys, id, crate::default_channel_bounds())
+    }
+
+    /// create a PreActorHandle with explicit channel bounds (e.g. [`crate::server_channel_bounds()`] for servers)
+    pub fn with_bounds (sys: &ActorSystem, id: impl ToString, bound: usize)->Self {
         let hsys = sys.clone_handle();
         let id = Arc::new(id.to_string());
         let (tx, rx) = create_mpsc_sender_receiver::<M>( bound);
@@ -788,16 +794,27 @@ impl ActorSystem {
     }
 
     // this should NOT be accessible from actors, hence we require a &mut self
+    /// wait for all actor tasks to finish, at most for the provided duration
     pub async fn wait_all (&mut self, to: Duration) -> Result<()> {
-        let mut join_set = &mut self.join_set;
+        let join_set = &mut self.join_set;
 
         let len = join_set.len();
         let mut closed = 0;
-        while let Some(_res) = join_set.join_next().await {
-            closed += 1;
+        let _ = time::timeout( to, async {
+            while let Some(_res) = join_set.join_next().await {
+                closed += 1;
+            }
+        }).await;
+
+        if closed < len {
+            let running: Vec<&str> = self.actor_entries.iter()
+                .filter( |e| !e.abortable.is_finished())
+                .map( |e| e.id.as_str())
+                .collect();
+            eprintln!("actors did not terminate within {:?}: {:?}", to, running);
         }
 
-        iter_op_result("start_all", len, len-closed)
+        iter_op_result("wait_all", len, len-closed)
     }
 
     pub async fn abort_all (&mut self) {
@@ -879,13 +896,10 @@ impl ActorSystem {
         iter_op_result("terminate_all", len, failed)
     }
 
-    /// terminate the system.
-    /// Note that we wait without a timeout so that we could attach a debugger or
-    /// tokio_console in case an actor (or spawned task) hangs the termination process.
+    /// terminate the system: send _Terminate_ messages and wait for at most `to` for the actor tasks to finish.
+    /// Actors that are still running after that are reported and aborted.
     /// The underlying assumption is that nothing should happen in the application after
     /// a `terminate_all()` was called (other than processing _Terminate_ messages)
-    /// TODO - should we log in which actor it hangs? How? This would require instrumentation of
-    /// each _Terminate_ match arm of all actors
     pub async fn terminate_and_wait (&mut self, to: Duration)->Result<()> {
         self.terminate_all( to).await; // acceptable to wait w/o timeout (see function comment)
 
@@ -919,7 +933,9 @@ impl ActorSystem {
                     debug!("actor system '{}' processing request: {:?}", self.id, msg);
                     match msg {
                         ActorSystemRequest::RequestTermination => {
-                            self.terminate_and_wait(secs(5)).await?;
+                            if let Err(e) = self.terminate_and_wait( crate::actor_config().terminate_timeout).await {
+                                warn!("actor system '{}' did not terminate cleanly: {e}", self.id);
+                            }
                             break;
                         }
                         ActorSystemRequest::RequestHeartbeat => {
@@ -974,10 +990,19 @@ impl ActorSystem {
 
     /// set a ctrlc signal handler that sends a RequestTermination instead of just bluntly exiting
     /// the process. To be used if we have actors that need to shut down gracefully (e.g. store state)
+    /// A second ctrlc exits the process immediately (e.g. if termination hangs)
     pub fn request_termination_on_ctrlc (&self) {
         let hsys = self.clone_handle();
+        let mut n_ctrlc = 0;
         odin_common::process::set_ctrlc_handler( move || {
-            hsys.try_send_msg( ActorSystemRequest::RequestTermination);
+            n_ctrlc += 1;
+            if n_ctrlc == 1 {
+                eprintln!("terminating (ctrl-c again to exit immediately)..");
+                hsys.try_send_msg( ActorSystemRequest::RequestTermination);
+            } else {
+                eprintln!("exit");
+                std::process::exit(130); // conventional exit code for SIGINT
+            }
         })
     }
 }
@@ -1294,20 +1319,27 @@ macro_rules! run_actor_system {
         use tokio;
         use anyhow;
 
-        #[tokio::main]
-        async fn main ()->anyhow::Result<()> {
+        // we build the runtime explicitly instead of using #[tokio::main] so that we can limit the time to wait for
+        // remaining blocking tasks (which cannot be aborted) once the actor system has terminated
+        fn main ()->anyhow::Result<()> {
             $context;
-            let mut $asys = ActorSystem::check_env_tracing("main");
             let _keep_awake = odin_common::process::keep_awake(); // reverted when dropped
-            $asys.request_termination_on_ctrlc();
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
-            let _res: anyhow::Result<()> = $set_up;
-            _res?;
+            let res: anyhow::Result<()> = rt.block_on( async {
+                let mut $asys = ActorSystem::check_env_tracing("main");
+                $asys.request_termination_on_ctrlc();
 
-            $asys.timeout_start_all(std::time::Duration::from_secs(2)).await?;
-            $asys.process_requests().await?;
+                let _res: anyhow::Result<()> = $set_up;
+                _res?;
 
-            Ok(())
+                $asys.timeout_start_all(std::time::Duration::from_secs(2)).await?;
+                $asys.process_requests().await?;
+                Ok::<(),anyhow::Error>(())
+            });
+
+            rt.shutdown_timeout( $crate::actor_config().shutdown_timeout);
+            res
         }
     };
     ($asys:ident => $set_up:expr) => {

@@ -67,7 +67,7 @@ impl_actor! { match msg for Actor<OpenMeteoMonitor,OpenMeteoMonitorMsg> as
 }
 
 run_actor_system!( actor_system => {
-    let pre_hmon = PreActorHandle::new( &actor_system, "monitor", 8);
+    let pre_hmon = PreActorHandle::new( &actor_system, "monitor");
 
     let himporter = spawn_actor!( actor_system, "importer", OpenMeteoActor::new(
         load_config( "openmeteo.ron")?,

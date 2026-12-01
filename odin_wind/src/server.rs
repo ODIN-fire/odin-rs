@@ -73,7 +73,7 @@ impl WindServer {
         WindServer { config, name, hwind, regions, connections, server_task: None }
     }
 
-    fn start_server (&mut self, hself: ActorHandle<WindServerMsg>)->Result<()> {
+    async fn start_server (&mut self, hself: ActorHandle<WindServerMsg>)->Result<()> {
         if self.server_task.is_none() {
             if cfg!(feature="trace_server") {
                 // note this only succeeds if there is no global subscriber set yet
@@ -84,9 +84,9 @@ impl WindServer {
             }
         }
 
-        println!("serving wind data on {}/{}", self.config.url(), self.name);
         let router = self.build_router( &hself);
-        self.server_task = Some(spawn_server_task( &self.config, router));
+        self.server_task = Some( spawn_server_task( &self.config, router).await.map_err( |e| op_failed( e.to_string()))?);
+        println!("serving wind data on {}/{}", self.config.url(), self.name);
 
         Ok(())
     }
@@ -264,8 +264,13 @@ pub struct ProcessIncomingWsMsg {
 impl_actor! { match actor_msg for Actor<WindServer,WindServerMsg> as
     _Start_ => cont! {
         let hself = self.hself.clone();
-        if let Err(e) = self.start_server( hself) {
+        if let Err(e) = self.start_server( hself).await {
+            // without its server the application is useless - report and shut down the whole actor system
             error!("failed to start server: {e:?}");
+            eprintln!("failed to start wind server '{}': {e}, terminating", self.name);
+            if let Err(e) = self.request_termination( secs(1)).await {
+                eprintln!("failed to request termination: {e}");
+            }
         }
     }
 

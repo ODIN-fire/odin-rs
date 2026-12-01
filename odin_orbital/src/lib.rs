@@ -14,7 +14,7 @@
 
 #![allow(unused)]
 
-use std::{collections::VecDeque, fmt, time::{Duration as StdDuration,SystemTime}, path::{Path,PathBuf}, fs, sync::Arc};
+use std::{collections::{HashMap,VecDeque}, fmt, time::{Duration as StdDuration,SystemTime}, path::{Path,PathBuf}, fs, sync::Arc};
 use nalgebra::{ViewStorage,base::{Matrix,ArrayStorage,dimension::{Const,Dyn}}};
 use chrono::{DateTime,Utc,TimeZone,Datelike,Timelike};
 use satkit::{self,Instant,Duration,frametransform::qteme2itrf};
@@ -74,6 +74,12 @@ pub mod copernicus;
 pub mod stac;
 pub mod mosaic;
 pub mod sentinel2;
+pub mod sentinel2_l1c;
+pub mod biome;
+pub mod sentinel2_fire;
+pub mod sentinel2_hotspots;
+pub mod edge_hotspots;
+pub mod sentinel2_edge;
 pub mod mosaic_actor;
 pub mod mosaic_service;
 
@@ -163,7 +169,7 @@ impl HotspotConfidence {
 /// - which would still impose an abstraction unless we resort to the use of Any and downcasting
 /// Preserving the raw input type should best be left to the specific importers
 /// Note that we keep some redundant information here in order to save re-computation on the client side
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 #[public_struct]
 struct Hotspot {
     pos: Cartesian3, // of hotspot, in ECEF
@@ -182,6 +188,11 @@ struct Hotspot {
     //--- optionals (depending on instrument)
     temp: Option<ThermodynamicTemperature>,
     frp: Option<Power>,
+
+    /// number of pixels in the cluster (connected neighbor pixels) this hotspot belongs to. Only set for high resolution
+    /// instruments (see [`MAX_CLUSTER_PIXEL_SIZE`]), computed by [`HotspotList::new`]
+    #[serde(default)]
+    cluster: Option<u32>,
 }
 
 impl JsonWritable for Hotspot {
@@ -208,6 +219,7 @@ impl JsonWritable for Hotspot {
 
             if let Some(temp) = self.temp { w.write_field("temp", temp.get::<kelvin>().round() as i64) }
             if let Some(frp) = self.frp { w.write_field("frp", frp.get::<megawatt>().round() as i64) }
+            if let Some(cluster) = self.cluster { w.write_field("cluster", cluster as u64) }
         });
     }
 }
@@ -233,6 +245,61 @@ impl fmt::Display for Hotspot {
 }
 
 
+/// max pixel footprint size (scan and track) of hotspots for which we compute clusters. This is meant for high resolution
+/// instruments (Landsat OLI 30m, Sentinel-2 MSI 20m) for which isolated pixels are mostly false alarms (reflections)
+/// and which are mainly used for fire perimeter snapshots. Single pixels of low resolution instruments (VIIRS 375m,
+/// MODIS 1km) can be real (early) detections and are therefore not clustered
+pub const MAX_CLUSTER_PIXEL_SIZE: f64 = 100.0; // meters
+
+/// max distance between pixel centers of neighbor hotspots in a cluster, in multiples of the (larger) pixel size.
+/// 1.5 includes diagonal neighbors (1.41) but not pixels with a gap between them
+pub const CLUSTER_DIST_FACTOR: f64 = 1.5;
+
+/// set the `cluster` size of all hotspots with footprints <= [`MAX_CLUSTER_PIXEL_SIZE`]. Clusters are connected
+/// components of hotspots whose centers are within [`CLUSTER_DIST_FACTOR`] times their (larger) pixel size
+pub fn compute_hotspot_clusters (hotspots: &mut [Hotspot]) {
+    let pixel_size = |h: &Hotspot| h.scan.get::<meter>().max( h.track.get::<meter>());
+    let idx: Vec<usize> = (0..hotspots.len()).filter( |&i| pixel_size( &hotspots[i]) <= MAX_CLUSTER_PIXEL_SIZE).collect();
+    if idx.is_empty() { return }
+
+    // spatial hash on ECEF coordinates with cells of the max neighbor distance, so that neighbors are in adjacent cells
+    let cell = idx.iter().map( |&i| pixel_size( &hotspots[i])).fold( 0.0, f64::max) * CLUSTER_DIST_FACTOR;
+    let key = |p: &Cartesian3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+    let mut grid: HashMap<(i64,i64,i64),Vec<usize>> = HashMap::new();
+    for (k,&i) in idx.iter().enumerate() { grid.entry( key( &hotspots[i].pos)).or_default().push(k) }
+
+    // union-find over idx positions
+    let mut parent: Vec<usize> = (0..idx.len()).collect();
+    fn find (parent: &mut [usize], mut k: usize)->usize {
+        while parent[k] != k { parent[k] = parent[parent[k]]; k = parent[k]; }
+        k
+    }
+
+    for (k,&i) in idx.iter().enumerate() {
+        let (h, p) = (&hotspots[i], &hotspots[i].pos);
+        let (cx,cy,cz) = key( p);
+        for dx in -1..=1 { for dy in -1..=1 { for dz in -1..=1 {
+            if let Some(cands) = grid.get( &(cx+dx, cy+dy, cz+dz)) {
+                for &m in cands {
+                    if m <= k { continue }
+                    let o = &hotspots[idx[m]];
+                    let max_dist = pixel_size( h).max( pixel_size( o)) * CLUSTER_DIST_FACTOR;
+                    let (ex,ey,ez) = (p.x - o.pos.x, p.y - o.pos.y, p.z - o.pos.z);
+                    if ex*ex + ey*ey + ez*ez <= max_dist * max_dist {
+                        let (a,b) = (find( &mut parent, k), find( &mut parent, m));
+                        if a != b { parent[a] = b }
+                    }
+                }
+            }
+        }}}
+    }
+
+    let roots: Vec<usize> = (0..idx.len()).map( |k| find( &mut parent, k)).collect();
+    let mut sizes: HashMap<usize,u32> = HashMap::new();
+    for r in &roots { *sizes.entry(*r).or_default() += 1 }
+    for (k,&i) in idx.iter().enumerate() { hotspots[i].cluster = Some( sizes[&roots[k]]) }
+}
+
 /// overpass data containing hotspots
 /// note this structure can be used as a trampoline - if hotspots are empty the full data can be obtained from fname
 #[derive(Debug,Serialize,Deserialize)]
@@ -247,11 +314,23 @@ pub struct HotspotList {
     low: usize,
 
     fname: String, // to retrieve the full hotspots if collapsed (hotspots are empty)
-    hotspots: Vec<Hotspot>
+    hotspots: Vec<Hotspot>,
+
+    /// import status (not sent to clients): false if the importer is still processing this overpass, i.e. the list
+    /// can still get more hotspots (e.g. Sentinel-2 tiles that become available over several hours)
+    #[serde(default="default_complete")]
+    complete: bool,
+
+    /// optional importer specific processing progress (done, expected), e.g. processed Sentinel-2 tiles
+    #[serde(default)]
+    progress: Option<(usize,Option<usize>)>,
 }
 
+fn default_complete()->bool { true }
+
 impl HotspotList {
-    pub fn new (op: &Overpass, hotspots: Vec<Hotspot>)->Self {
+    pub fn new (op: &Overpass, mut hotspots: Vec<Hotspot>)->Self {
+        compute_hotspot_clusters( &mut hotspots);
         let start = &op.start;
         let fname = format!("{}_{:4}-{:02}-{:02}_{:02}{:02}_{}_hotspots.json",
                             op.sat_id, start.year(), start.month(), start.day(), start.hour(), start.minute(), (op.end-start).num_minutes());
@@ -274,8 +353,17 @@ impl HotspotList {
             end: op.end,
             high, nominal, low,
             fname,
-            hotspots
+            hotspots,
+            complete: true,
+            progress: None,
         }
+    }
+
+    /// set the import status of this list (default is complete without progress info)
+    pub fn with_status (mut self, complete: bool, progress: Option<(usize,Option<usize>)>)->Self {
+        self.complete = complete;
+        self.progress = progress;
+        self
     }
 
     pub fn save_to (&self, dir: impl AsRef<Path>)->Result<()> {
@@ -354,6 +442,21 @@ pub trait HotspotImporter {
 
     /// get the download time for the provided overpass end (might be either a const delay of depending on ground stations)
     fn get_download_schedule (&self, overpass_end: DateTime<Utc>) -> DateTime<Utc>;
+
+    //--- retrieval policy (defaults are for products that are retrieved as a whole, such as FIRMS day files)
+
+    /// do we have all the data for this overpass (default: if it has any data)
+    fn is_complete (&self, cop: &CompletedOverpass<HotspotList>)->bool { cop.data.is_some() }
+
+    /// interval between retries if data is not yet complete
+    fn retry_interval (&self)->chrono::TimeDelta { chrono::TimeDelta::minutes(10) }
+
+    /// how long after the first scheduled download we keep retrying
+    fn max_retry_duration (&self)->chrono::TimeDelta { chrono::TimeDelta::minutes(60) }
+
+    /// does a retrieval also cover previous overpasses (e.g. FIRMS day files), i.e. can we skip retries if the next
+    /// overpass ends soon. Importers that process each overpass separately return false
+    fn covers_previous_overpasses (&self)->bool { true }
 }
 
 /// this is a dummy HotspotImporter that does not import anything but does so right away

@@ -21,7 +21,7 @@ use odin_server::prelude::*;
 use odin_bushfire::{Bushfire, BushfireService, BushfireStore, actor::{BushfireActor,BushfireActorMsg}, load_config, get_json_update_msg};
 
 run_actor_system!( actor_system => {
-    let pre_fire = PreActorHandle::new( &actor_system, "bushfires", 8);
+    let pre_fire = PreActorHandle::new( &actor_system, "bushfires");
 
     let hserver = spawn_actor!( actor_system, "server",
         SpaServer::new(

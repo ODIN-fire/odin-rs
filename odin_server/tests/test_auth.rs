@@ -41,7 +41,7 @@ fn server_config (dir: &TestDir, sock_addr: &str, allow_insecure: bool)->ServerC
     auth.min_password_len = 8;
     auth.db_path = Some( EnvPathBuf( dir.0.join("auth.db")));
     auth.allow_insecure = allow_insecure;
-    ServerConfig{ sock_addr: sock_addr.parse().unwrap(), tls: None, heartbeat_interval: None, auth: Some(auth) }
+    ServerConfig{ sock_addr: sock_addr.parse().unwrap(), tls: None, heartbeat_interval: None, auth: Some(auth), access: None }
 }
 
 async fn send (router: &Router, req: Request<Body>)->(StatusCode, Option<String>, Value) {

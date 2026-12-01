@@ -257,7 +257,7 @@ use odin_alertca::{
 use anyhow::Result;
 
 run_actor_system!( actor_system => {
-    let pre_aca = PreActorHandle::new( &actor_system, "alertca", 8);
+    let pre_aca = PreActorHandle::new( &actor_system, "alertca");
 
     let haca = pre_aca.to_actor_handle();
     let hserver = spawn_actor!( actor_system, "server", 

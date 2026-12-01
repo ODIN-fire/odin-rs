@@ -131,7 +131,7 @@ use odin_actor::prelude::*;
 use odin_share::prelude::*;
 
 run_actor_system!( asys => {
-    let client = PreActorHandle::new( &asys, "client", 8); 
+    let client = PreActorHandle::new( &asys, "client"); 
 
     let hstore = spawn_actor!( asys, "store", SharedStoreActor::new(
         HashMap::new(),
@@ -158,7 +158,7 @@ use odin_server::prelude::*;
 use odin_share::prelude::*;
 
 run_actor_system!( actor_system => {
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     let hstore = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), &"examples/shared_items.json", false)?;
 

@@ -30,7 +30,7 @@ run_actor_system!( actor_system => {
     odin_scrub::start_scrubber( odin_scrub::load_config("scrub.ron")?)?; // run cache cleanup background thread
 
     let config: AlertCaConfig = load_config("sf_bay_area.ron")?;
-    let pre_aca = PreActorHandle::new( &actor_system, "alertca", 8);
+    let pre_aca = PreActorHandle::new( &actor_system, "alertca");
 
     let haca = pre_aca.to_actor_handle();
     let hserver = spawn_actor!( actor_system, "server",

@@ -1,0 +1,7 @@
+// DeltaEdgeConfig of the Sentinel-2 hotspot delta edge server (serve_s2_hotspots)
+DeltaEdgeConfig(
+    max_age: "10d",          // partitions (overpasses) older than this are removed
+    min_retry_after: "1m",   // bounds of the Retry-After hints we send to clients
+    max_retry_after: "1h",
+    prune_interval: "1h",
+)

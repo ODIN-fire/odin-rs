@@ -14,8 +14,9 @@
  */
 
 //! command line tool to build the true color mosaic of a Sentinel-2 overpass (as computed by `get_overpass`). This
-//! retrieves the TCI tiles of the overpass (found with a STAC search), converts them into RGBA WEBP COGs and builds a
-//! GDAL Raster Tile Index (GTI) plus a low resolution overview mosaic that can be used as a WMS layer dataset
+//! retrieves the TCI tiles of the overpass (tone corrected L1C by default, or L2A found with a STAC search), converts
+//! them into RGBA WEBP COGs and builds a GDAL Raster Tile Index (GTI) plus a low resolution overview mosaic that can be
+//! used as a WMS layer dataset
 
 use std::{collections::HashSet, fs::{self, File}, path::PathBuf, time::Instant};
 use anyhow::{Result, anyhow};
@@ -26,7 +27,8 @@ use odin_orbital::{
     Overpass,
     copernicus::{get_overpass_tiles, get_swath_tiles, load_kdtree},
     mosaic::{MosaicOptions, build_mosaic, find_latest_mosaic, get_tile_paths, import_tiles, remove_old_versions, res_deg},
-    sentinel2::{TCI_RES_M, get_overpass_items, mgrs_tile, mosaic_name, nodata_percentage, tci_sources},
+    mosaic_actor::MosaicSource,
+    sentinel2::{TCI_RES_M, Sentinel2L1cMosaicSource, Sentinel2MosaicSource, get_overpass_items, mgrs_tile, mosaic_name, nodata_percentage},
     stac::StacItem
 };
 
@@ -36,6 +38,7 @@ define_cli! { ARGS [about="build the true color mosaic of a Sentinel-2 overpass"
     quality: u8 [help="lossy WEBP quality [1-100] of stored tiles", short, long, default_value="85", value_parser=clap::value_parser!(u8).range(1..=100)],
     jobs: usize [help="max number of concurrent tile imports", short, long, default_value="4"],
     list: bool [help="only list the tiles of the overpass (no download)", short, long],
+    l2a: bool [help="use (atmospherically corrected) L2A TCI tiles from Earth Search instead of tone corrected L1C TCI tiles", long],
     kdtree: bool [help="compare found tiles with tiles predicted by the S2 tiling kd-tree", short, long],
     radius: f64 [help="kd-tree search radius in km (with --kdtree)", long, default_value="150"],
     overpass: PathBuf [help="filename of (RON) serialized overpass"]
@@ -52,20 +55,27 @@ async fn main()->Result<()> {
     println!("overpass {name}: {} - {}", overpass.start, overpass.end);
 
     let client = reqwest::Client::new();
-    let t0 = Instant::now();
-    let items = get_overpass_items( &client, &overpass, bbox).await?;
-    println!("found {} tiles in {:.1} s", items.len(), t0.elapsed().as_secs_f64());
-
-    if ARGS.kdtree { compare_kdtree( &overpass, &items, bbox)? }
-
-    if ARGS.list {
-        for item in &items {
-            println!("  {}  {}  nodata: {:5.1}%", item.id, item.datetime().map( |d| d.format("%H:%M:%S").to_string()).unwrap_or_default(), nodata_percentage( item));
+    if ARGS.l2a && (ARGS.kdtree || ARGS.list) {
+        let items = get_overpass_items( &client, &overpass, bbox).await?;
+        if ARGS.kdtree { compare_kdtree( &overpass, &items, bbox)? }
+        if ARGS.list {
+            for item in &items {
+                println!("  {}  {}  nodata: {:5.1}%", item.id, item.datetime().map( |d| d.format("%H:%M:%S").to_string()).unwrap_or_default(), nodata_percentage( item));
+            }
+            return Ok(())
         }
+    }
+
+    let source: Box<dyn MosaicSource> = if ARGS.l2a { Box::new( Sentinel2MosaicSource::new()?) } else { Box::new( Sentinel2L1cMosaicSource::new()?) };
+    let t0 = Instant::now();
+    let sources = source.get_tile_sources( &client, &overpass, bbox).await?;
+    println!("found {} tiles in {:.1} s", sources.len(), t0.elapsed().as_secs_f64());
+    if let Some(tone) = sources.first().and_then( |s| s.tone) { println!("tone correction: {tone:?}") }
+    if ARGS.list {
+        for s in &sources { println!("  {}  {}", s.id, s.url) }
         return Ok(())
     }
 
-    let sources = tci_sources( &items);
     if sources.is_empty() { return Err( anyhow!("no TCI tiles found for overpass {name}")) }
 
     let dir = ARGS.output_dir.clone().unwrap_or_else( || pkg_cache_dir!().join("sentinel2")).join( &name);

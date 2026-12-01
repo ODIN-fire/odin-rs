@@ -6,7 +6,7 @@ This is an application domain crate to support data acquisition, processing and 
 Since those satellites move with respect to terrestrical reference systems ([geodetic](https://en.wikipedia.org/wiki/Geodetic_coordinates) or 
 [ECEF](https://en.wikipedia.org/wiki/Earth-centered,_Earth-fixed_coordinate_system)) it is considerably more complex than support for
 [geostationary satellites](https://en.wikipedia.org/wiki/Geostationary_orbit) (e.g. [`odin_goesr`](../odin_goesr/odin_goesr.md)). 
-Its functions can broken down into:
+Its functions can be broken down into:
 
 1. orbit propagation
 2. overpass ground-track/-swath computation for a given macro-area (e.g. CONUS)
@@ -163,6 +163,36 @@ also supports interactive selection/entry of incident areas (as geographic recta
 that cover them. This is done (on the client) by computing overpasses for which at least one area vertex is within the swath (has a 
 distance to the closest groung track point < swath-width/2).
 
+### Hotspot Clusters
+
+Hotspots of high resolution instruments (Landsat OLI 30m, Sentinel-2 MSI 20m, i.e. pixel footprints ≤
+`MAX_CLUSTER_PIXEL_SIZE` = 100m) have a `cluster` attribute with the number of pixels in their cluster, which is computed
+when a `HotspotList` is created (`compute_hotspot_clusters(..)`). Clusters are connected components of pixels whose centers
+are within 1.5 pixel sizes (`CLUSTER_DIST_FACTOR`, which includes diagonal neighbors). Low resolution hotspots (VIIRS,
+MODIS) are not clustered since single pixels can be real (early) detections.
+
+Due to their latency (3-5h) high resolution hotspots are not suitable for early fire detection - their main use is fire
+perimeter snapshots of larger fires, esp. in remote areas. Isolated pixels and small clusters on the other hand are mostly
+reflections (rooftops, solar farms, specular surfaces). Measured on 2026-11-29 overpasses (S2C 15:39 UTC, Landsat 8
+17:58 UTC, Landsat 9 15:31 UTC) about 30% of the hotspots were isolated pixels, and a minimum cluster size of 3 hides about
+55% of the S2C hotspots. Since reflections of larger structures (solar farms) also form clusters this is complemented by
+the persistence test of `Sentinel2HotspotImporter`.
+
+The cluster filter only affects the display: all hotspots are stored. The "Orbiting Satellites" window has a "cluster"
+choice to select the minimum cluster size of displayed hotspots ("all", "≥2", ..), which also applies to the hotspot list
+and the hotspot counts of completed overpasses. Selectable sizes and the default are configured in
+`odin_orbital_config.js`:
+
+```javascript
+    cluster: {
+        sizes: [1, 2, 3, 4, 5, 10], // selectable minimum cluster sizes (1: show all pixels)
+        minSize: 3,                 // default minimum cluster size of displayed hotspots
+    },
+```
+
+Hotspots without `cluster` attribute (low resolution instruments, files written before clusters were added) are always
+shown.
+
 
 ## How to use `odin_orbital` actors
 
@@ -239,7 +269,7 @@ whose `add_services(..)` method adds the respective micro services. An example c
 ```rust
 run_actor_system!( actor_system => {
     // we need to pre-instantiate a server handle since it is used as input for the other actors
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     // spawn a shared store actor so that we can share areas of interest with other users
     let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
@@ -264,6 +294,386 @@ run_actor_system!( actor_system => {
 });
 ```
 
+## Sentinel-2 Data
+
+[Sentinel-2](https://sentiwiki.copernicus.eu/web/s2-mission) MSI data is distributed as tiles of the 110x110km
+[Sentinel-2 tiling grid](https://hls.gsfc.nasa.gov/products-description/tiling-system/) (MGRS, UTM projected) in two
+processing levels:
+
+- **Level-1C** (L1C) - top-of-atmosphere (TOA) reflectance, 13 spectral bands (10/20/60m) plus a true color image (`TCI`)
+- **Level-2A** (L2A) - bottom-of-atmosphere (atmospherically corrected) reflectance, derived from L1C, plus a scene
+  classification layer (`SCL`)
+
+True color mosaics and hotspot detection are only the first products we compute from this data - more will follow, and
+some users will have their own access to the Copernicus Data Space. Data retrieval is therefore treated as a common,
+product independent layer with interchangeable sources.
+
+### Data Sources
+
+| | AWS Earth Search (STAC) | AWS Open Data S3 (direct) | Copernicus Data Space (CDSE) |
+|---|---|---|---|
+| catalog | [Earth Search](https://earth-search.aws.element84.com/v1) STAC API (`sentinel-2-l1c`, `sentinel-2-l2a`, `sentinel-2-c1-l2a`) | none - deterministic paths `s3://sentinel-s2-l1c/tiles/{zone}/{band}/{sq}/{yyyy}/{m}/{d}/{seq}/` | public [OData catalog](https://catalogue.dataspace.copernicus.eu/odata/v1) (also STAC) |
+| data | L2A COGs (`s3://sentinel-cogs`, us-west-2), L1C JPEG2000 (refers to the direct S3 bucket) | L1C JPEG2000 per band (`sentinel-s2-l1c`, eu-central-1) | L1C/L2A SAFE products (JPEG2000) via `eodata` S3 |
+| access | anonymous | anonymous | free account, S3 keys, download quotas |
+| per tile metadata | STAC item properties | `tileInfo.json` (timestamp, data/cloud coverage, product name) | catalog properties |
+| tile discovery | search by time window, platform and bbox - complete incl. swath edge tiles | probe/list predicted tiles (swath sampling with kd-tree) | catalog query - complete incl. swath edge tiles |
+| L1C latency (sensing to available) | same as L2A (see below) | median ~2.8h | ~0.25h earlier than AWS |
+
+#### Measured Latencies
+
+Based on 200 CONUS tiles (2026-11-20 to 2026-11-27, processing baseline 05.13), using the ESA product generation time,
+the STAC `created` time and S3 object modification times (S3 and CDSE values from spot checks of 10 tiles and 1 tile):
+
+| step | median | range |
+|---|---|---|
+| sensing -> L1C generated (ESA) | 1.7h | 1.5 - 3.4h |
+| sensing -> L2A generated (ESA) | 2.9h | 1.8 - 4.9h |
+| L1C generated -> L2A generated | 1.2h | 0.25 - 1.5h |
+| L1C `B12.jp2` on S3 -> L2A `B12.tif` on S3 | 53min | 49 - 64min |
+| sensing -> Earth Search STAC item (L1C *and* L2A) | 4.0h | 2.7 - 6.5h |
+| L1C STAC item -> L2A STAC item | 0 | 0 |
+
+Example tile 11SKR (S2C, 2026-11-26): sensing 18:47, ESA L1C 20:26 / L2A 21:19, CDSE published L1C 21:19 / L2A 22:06,
+AWS S3 L1C 21:35 / L2A 22:25, STAC L1C and L2A items 22:25.
+
+Earth Search creates the L1C and L2A items at the same time, i.e. *after* the L2A product is available. Using L1C through
+STAC therefore has no latency advantage - the ~1h gain is only realized by accessing the L1C S3 bucket directly (or CDSE).
+With a total sensing-to-availability latency of < 5h this is significant.
+
+### Decision: L1C
+
+We use **L1C** as the primary data level and retrieve tiles directly from the AWS `sentinel-s2-l1c` bucket (free) or from
+CDSE (with user credentials), using the same processing for both:
+
+- **latency** - L1C is available ~1h earlier (see above)
+- **algorithms** - active fire detection algorithms are calibrated on TOA reflectance (L1C), atmospheric correction
+  changes the reflectances these thresholds are based on. Specifically the AFD-S2 multi-criteria algorithm
+  ([Hu, Ban & Nascetti 2021](https://doi.org/10.1016/j.jag.2021.102347)) uses L1C B4, B11 and B12 at 20m
+- **volume** - L1C JPEG2000 bands are about half the size of the L2A COGs (B12/B11/B8A of a full tile: 22-25MB each vs.
+  ~46MB, the 10m B4 is ~93MB). The L1C `TCI.jp2` is ~20-135MB for a full tile vs. up to 370MB for the L2A `TCI.tif` COG
+- **partial reads** - although not COGs, the L1C JPEG2000 files are internally tiled (512x512 blocks for 20m bands,
+  1024x1024 for 10m bands, i.e. the same 10.24km grid) and have 4 resolution levels. GDAL (`/vsis3/`, JP2OpenJPEG)
+  reads an aligned block with HTTP range requests (B11 of 11SLB: 0.26MB of 28.6MB, ~1/121 of the file). Unaligned
+  windows are expensive (a 572x572 window touches 9 blocks: 2.1MB). Reduced resolution reads do *not* save bandwidth
+  (reading B4 at 20m still downloads the whole file), only spatial windows do. Moreover, reduced resolution reads
+  (which decode JPEG2000 wavelet resolution levels) produce **wrong values** for S2 L1C files (e.g. DN 1093 instead of
+  6973 for a cloud pixel in a 2x reduced B04 block), i.e. data has to be read at native resolution and aggregated
+  explicitly (`aggregate(..)`). Reduced resolution reads are only usable for visualization. Block reads are latency bound (~1.3s
+  per block from the US west coast), whereas downloading a whole file is much faster than reading it through range
+  requests (28.6MB: 2.7s with plain HTTP vs. 15s through GDAL), i.e. we download whole files if most blocks are needed
+- **same files on all paths** - CDSE SAFE products contain the same JPEG2000 band files, i.e. readers and processing
+  can be shared between the free (AWS) and the credentialed (CDSE) path
+
+Consequences:
+
+- **tile discovery** - without STAC we predict the tiles of an overpass by sampling its swath with the tiling grid kd-tree
+  (`copernicus.rs`). Since probing non-existing tiles is cheap (one S3 `ListObjectsV2` per tile and poll) the swath margin
+  can be generous to avoid missing swath edge tiles. Alternatively, the public CDSE catalog lists all tiles of an
+  overpass before they are available on AWS, which can be used as the expected tile set for both paths. For the S2C
+  overpass of 2026-11-26 18:49 UTC (CONUS) the CDSE catalog (2s query), the AWS lookup and the Earth Search STAC search
+  all found the same 129 tiles (135 tile parts). Swath prediction with a 30km margin produced 152 candidates (all 129
+  found, 23 non-existing), with the previous one sample step (10km) margin it missed 3 swath edge tiles
+- **sequence numbers** - a tile can have several `{seq}` directories for the *same* overpass, which are different datastrips
+  that each cover part of the tile (e.g. 11SMC on 2026-11-26: seq 0 with 55.8% and seq 1 with 15.6% data coverage). A
+  single list request on the date prefix returns all of them, the `tileInfo.json` timestamp associates them with the overpass
+- **STAC** remains useful as a late reconciliation pass (to pick up tiles the prediction missed) and for L2A based products
+- **true color** - L1C TCI images are not atmospherically corrected (hazier than L2A TCI), which is compensated by a tone correction during mosaic import (see [True Color Mosaics](#true-color-mosaics))
+
+Surface reflectance products that need L2A (e.g. based on `SCL`) can still use the Earth Search / `sentinel-cogs` path.
+
+### L1C Data Layer (`sentinel2_l1c`)
+
+The product independent L1C layer consists of:
+
+- **tile discovery** - `get_cdse_overpass_tiles(..)` queries the public CDSE OData catalog for all L1C products of the
+  satellite whose datatake started up to 85min before the overpass start (`ContentDate` is the datatake start, which can
+  be well before a regional overpass) and that intersect the swath (or an area of interest). The fallback is
+  `get_swath_tiles_with_margin(..)` with the tiling grid kd-tree
+- **tile lookup** - an `L1cSource` resolves tile ids into the available `L1cTile`s of an overpass (all datastrips, with
+  data/cloud coverage and product name). Tiles are matched by sensing time and satellite (product name prefix) - S2A
+  (extended campaign) passes the same tiles ~10min after S2B on the adjacent orbit. The source also provides access to band files, either as GDAL VSI paths (for block reads with
+  `read_blocks(..)`) or as whole file downloads (held in `/vsimem/` by `MemBand`). `AwsL1cSource` uses the anonymous
+  `sentinel-s2-l1c` bucket, a CDSE source can be added by implementing the same trait (`eodata` S3 endpoint with user
+  credentials)
+- **reflectance** - `L1cTile::reflectance(dn)` converts DN values into TOA reflectance, taking the -1000 DN offset of
+  processing baselines >= 04.00 into account (DN 0 is nodata, 65535 saturated). Per pixel conversions have to use
+  `L1cTile::reflectance_fn()`, which determines the offset only once (parsing the product name for each pixel made the
+  hotspot actor CPU bound)
+
+The `get_s2_l1c` tool lists the tiles of an overpass and compares tile discovery methods:
+
+```shell
+$> get_s2_l1c [--bbox w,s,e,n] [--margin <km>] [--no-cdse] [-l] [--band B12] <overpass.ron>
+```
+
+## Sentinel-2 Active Fire Detection
+
+The `sentinel2_fire` module detects active fires (hotspots) in L1C tiles at 20m resolution. Since MSI has no thermal
+or mid-wave infrared bands detection is based on the short wave infrared (B12: 2.19µm, B11: 1.61µm) signal of flaming
+fires, relative to NIR (B8A) and red (B4). This means daytime only, no fire radiative power or brightness temperature,
+and smoldering fires are mostly not detected. On the other hand, 20m pixels can map fire lines.
+
+### Algorithms
+
+The algorithm is selected per pixel based on its biome (from the RESOLVE Ecoregions 2017 map, see below):
+
+| biome (RESOLVE `BIOME_NUM`) | algorithm | B12 screening threshold |
+|---|---|---|
+| 1 Tropical & Subtropical Moist Broadleaf Forests | AFD-S2 | 0.068 |
+| 2 Tropical & Subtropical Dry Broadleaf Forests | AFD-S2 | 0.076 |
+| 5 Temperate Conifer Forests | AFD-S2 | 0.393 |
+| 6 Boreal Forests/Taiga | AFD-S2 | 0.151 |
+| 7 Tropical & Subtropical Grasslands, Savannas & Shrublands | AFD-S2 | 0.077 |
+| 12 Mediterranean Forests, Woodlands & Scrub | AFD-S2 | 0.355 |
+| all others (3,4,8,9,10,11,13,14) and none | Schroeder | 0.170 |
+
+- **AFD-S2** ([Hu, Ban & Nascetti 2021](https://doi.org/10.1016/j.jag.2021.102347)) - multi-criteria tests derived from
+  11 million L1C observations of fire-prone biomes: C1 `ρ4 <= a·ρ12 + b` (biome specific 3σ lower prediction bound of
+  B4/B12 regressions), plus C2/C3 for some biomes (Mediterranean: `ρ12 >= 0.355` and `ρ11 >= 0.475 OR ρ12 >= 1.0`)
+- **Schroeder** ([Schroeder et al. 2016](https://doi.org/10.1016/j.rse.2016.08.032), the Landsat-8 OLI algorithm used
+  by FIRMS) with OLI bands 5/6/7 mapped to B8A/B11/B12: unambiguous fires (`R75 > 2.5 AND ρ7-ρ5 > 0.3 AND ρ7 > 0.5`),
+  and candidates (`R75 > 1.8 AND ρ7-ρ5 > 0.17`) that pass contextual tests against the mean and standard deviation of
+  valid background pixels in a 61x61 window (`R75 > mean + max(3σ,0.8)`, `ρ7 > mean + max(3σ,0.08)`, `R76 > 1.6`)
+
+Schroeder unambiguous fires are reported in all biomes (high confidence), all other detections have medium confidence.
+
+Adaptations of the published algorithms:
+
+- AFD-S2 applies `ρ12 >= 1.4·ρ11` (a stricter version of the paper's C2 for tropical moist forests) to all biomes
+  (`MIN_AFD_SWIR_RATIO`). With plain C1 bright bare soil and sand produce thousands of false alarms in Mediterranean
+  regions (e.g. 3181 pixels on Santa Rosa Island in tile 10SGC, all with ρ11 ≈ 0.5 > ρ12 ≈ 0.42), and `ρ12 >= ρ11` is
+  not enough for urban/industrial surfaces (roofs, concrete): 10,632 AFD-S2 detections around Houston (biome 7, S2A
+  2026-11-28) had ratios of mostly 1.0-1.2. Measured ρ12/ρ11 ratios:
+
+  | detections | n | ratio < 1.2 | 1.2-1.4 | > 2 |
+  |---|---|---|---|---|
+  | Houston AFD-S2 (2026-11-28) | 10,678 | 77% | 11% | 3% |
+  | SoCal coast, rooftops (2026-11-26) | 192 | 42% | 29% | 10% |
+  | Mojave/Tehachapi, rooftops/solar (2026-11-26) | 32 | 34% | 38% | 0% |
+  | Alberta flares (2026-11-26) | 411 | 7% | 3% | 79% |
+  | Sierra Nevada cluster (2026-11-26) | 34 | 0% | 0% | 100% |
+
+  On the 2026-11-26 overpass the 1.4 threshold removes 119 of 712 detections (SoCal 105 of 192, Mojave 17 of 32,
+  Alberta 2 of 411, Sierra 0 of 34). Background surfaces have ratios of ~0.5-1.3 whereas even small fire fractions of a
+  20m pixel raise B12 much more than B11. Schroeder's candidate test uses 1.6
+- candidates with lost or degraded data are rejected (`MIN_VALID_REFLECTANCE`). L1C fills lost instrument packets with
+  radiometric zero (DN ~950-1100 for baseline 05.xx, i.e. ρ ≈ 0) instead of the nodata value 0, separately per band. A
+  cloud with lost B04 passes AFD-S2 C1, with lost B8A the Schroeder unambiguous test. The S2B overpass of 2026-11-28
+  16:58 had large lost packet areas over northern Ontario (visible as colored blocks in `preview.jp2`), which produced
+  217,395 false fire pixels in 4 tiles. Rejecting candidates with ρ4, ρ8A or ρ11 < 0.02 (real TOA reflectances of
+  candidate pixels are higher due to atmospheric path radiance) in the pixel or its 3x3 neighborhood (lost areas of
+  different bands don't align and their boundary pixels are corrupted by JPEG2000 ringing) reduced this to 25
+- the OLI DN folding test is not used since MSI saturates instead of folding (saturated B12 pixels pass the unambiguous test)
+- the Schroeder water mask (only used to exclude background pixels) is reduced to `ρ4 > ρ5 > ρ6 > ρ7` since we don't
+  read the coastal/blue/green bands
+- the Schroeder multi-temporal persistence test is implemented by `FireHistory` (detections at the same 20m pixel ±1 on
+  an earlier date within 176 days become low confidence persistent sources), the "bright surface" test (mean B12 of
+  previous cloud free observations) is not implemented
+- B4 (10m) is aggregated to the 20m grid as mean of 2x2 pixels (the AFD-S2 paper resampled with nearest neighbor)
+
+### Download Strategy
+
+Detection runs in three stages, each of which only applies necessary conditions of the respective algorithm, i.e.
+filtering does not reduce sensitivity:
+
+1. download the whole B12 band and screen it with the biome specific threshold (see table)
+2. read B11 and B8A for blocks with candidates (plus neighbor blocks within the 61x61 context window) and apply all
+   tests that don't need B4 (Schroeder unambiguous/candidate/R76, AFD-S2 C2/C3 and `ρ12 >= 1.4·ρ11`, lost data)
+3. read B4 only for blocks with remaining candidates and apply AFD-S2 C1 and the Schroeder contextual tests
+
+Blocks are the 10.24km JPEG2000 blocks of the bands, which are read with parallel range requests. If more than 25% of
+the data blocks are needed the whole band files are downloaded instead. Since B4 is the largest file (10m, up to 135MB)
+stage 3 mostly avoids reading it.
+
+### Results
+
+S2C overpass 2026-11-26 18:49 UTC (Baja California to Alberta, 129 tiles / 135 tile parts, mostly cloudy north of 40°N),
+processed with 4 concurrent tiles from the US west coast (before the `ρ12 >= 1.4·ρ11` and lost data adaptations):
+
+| | |
+|---|---|
+| processing time | 936s (~27s per tile part, dominated by downloads from eu-central-1) |
+| B12 screening candidates | 40% of valid pixels (clouds are bright in B12), clear tiles 0.04-17% (bright desert soil) |
+| B11/B8A | whole files for 113 tile parts, blocks for 22 |
+| B04 | whole files for 33 tile parts (cloudy tiles), blocks for the rest |
+| download volume | 9.0GB whole files + 0.46GB block reads (~70MB per tile part) |
+| fire pixels | 712 after removing 396 duplicates from overlapping tiles (472 high, 240 medium confidence), 94 tile parts without detections |
+
+The detections are plausible heat sources, but have not been validated against other products yet:
+
+- 403 pixels in the central Alberta oil fields (Schroeder, B12 up to 3.2), most likely gas flares, which would be
+  classified as persistent sources by the (not yet implemented) multi-temporal tests
+- ~150 pixels in coastal Southern California (Ventura County, Simi Valley) and ~45 around Tehachapi/Mojave. Most of the
+  AFD-S2 (medium confidence) detections there have high red and NIR reflectance (bright rooftops, specular reflection
+  from solar farms), which is the false alarm class addressed by Gui et al. (TGRS)
+
+Clouds dominate screening and therefore the download volume. The optional ESA cloud mask pre-screen
+(`DetectionOptions::use_cloud_mask`, `detect_s2_fires --cloud-mask`, 20kB `qi/CLASSI_B00.jp2` per tile) reduces
+candidates from 40% to 9%, downloads from 9.45GB to 6.47GB and processing time from 936s to 632s, but it lost ~35
+detections (~5%, mostly Alberta flares below clouds classified as opaque). It is therefore disabled by default.
+
+**Persistence test** - with a fire history seeded from the S2B overpass of 2026-11-21 (same relative orbit R070), 182
+detections of 2026-11-26 were flagged as persistent (low confidence). These were mostly in coastal Southern California
+(96 of 146 pixels) and around Tehachapi/Mojave (46 of 97), i.e. the rooftop/solar farm detections. Alberta detections
+were not flagged since the region was cloud covered on 2026-11-21 - the test needs clear sky history.
+
+**FIRMS comparison** (`detect_s2_fires --firms`, same day VIIRS NOAA-20/21, S-NPP and Landsat hotspots within the swath):
+only 15 FIRMS hotspots were reported within the swath (VIIRS passes ~3h later and misses most small gas flares that are
+resolved by 20m pixels). The largest S2 cluster (Alberta, 107 pixels) is within 100m of a VIIRS NOAA-21 hotspot,
+1 of 131 S2 clusters and 2 of 15 FIRMS hotspots match within 1km. This means FIRMS can confirm large sources but is not
+suitable to estimate S2 commission errors - a new 34 pixel high confidence cluster in the southern Sierra Nevada
+(36.15N, 118.50W) has no FIRMS counterpart. Before the B04 fix (see below) cloud pixels produced ~4000 false detections, which shows how sensitive AFD-S2 C1
+is to wrong B4 values.
+
+### `Sentinel2HotspotImporter`
+
+Sentinel-2 satellites (instrument `MSI`) get an `OrbitalHotspotActor` with a `Sentinel2HotspotImporter`, which computes
+hotspots instead of importing them. It is configured by `sentinel2_hotspots.ron` (if the config or the biome map is
+missing the satellite has no hotspots, which is reported on the console):
+
+- processing of an overpass starts `initial_delay` (2h30m) after its end and is repeated every `poll_interval` (30m)
+  until all tiles of the CDSE catalog have been processed or `max_poll_duration` (10h) is exceeded. Older overpasses
+  (e.g. after a restart) and night time overpasses are not processed
+- each poll only processes new tile parts (up to `max_jobs` concurrently) and re-publishes the accumulated hotspot list
+  of the overpass, i.e. hotspots become available early and are updated as tiles come in
+- detections of overlapping tiles are de-duplicated, detections at locations of previous detections (fire history in
+  `ODIN_ROOT/data/odin_orbital/s2_fire_history/`) are reported as persistent (low confidence) if `persistence` is set
+- hotspots have 20m footprints (actual UTM pixel corners), no FRP/temperature and medium (AFD-S2, Schroeder
+  contextual) or high (Schroeder unambiguous) confidence
+
+To support this the `HotspotImporter` trait has retrieval policy methods with defaults for FIRMS style importers
+(`is_complete`, `retry_interval`, `max_retry_duration`, `covers_previous_overpasses`). Importers that process
+overpasses separately (`covers_previous_overpasses() == false`) are scheduled for all incomplete overpasses, not just
+the last one.
+
+### Edge Server (`serve_s2_hotspots`)
+
+Sentinel-2 hotspot detection is network- and compute-intensive (~10GB download and significant CPU load per full
+CONUS overpass) but produces small results, which makes it a typical edge server task. The `serve_s2_hotspots`
+application runs the same `OverpassActor`s and `OrbitalHotspotActor`s with `Sentinel2HotspotImporter`s but publishes
+the results through a [`DeltaEdgeServer`](../odin_server/odin_server.md#delta-edge-servers) instead of a `SpaServer`:
+
+```shell
+$> serve_s2_hotspots [-r <region.ron>] [-c <sentinel2_hotspots.ron>] [-s <s2_edge_server.ron>] [-e <s2_delta_edge.ron>]
+                   [-n <name>] [<sat-info.ron>..]
+```
+
+- there is one product per satellite (`<sat-name>-hotspots`, e.g. `S2C-hotspots`) with one partition per overpass
+  (id `<sat-id>_<start>`, `meta` contains the `satId`)
+- completed descending overpasses that are still within `max_poll_duration` are published as `pending` (with the
+  estimated first data at `initial_delay` after the overpass end), hotspot lists as `partial` (with progress =
+  processed/expected tiles) or `complete`. The `next_partition` estimate is the end of the next descending overpass
+  plus `initial_delay`
+- hotspots are published as items keyed by their rounded ECEF position. The cluster size is not published since it
+  depends on other hotspots of the overpass - clients recompute it (`HotspotList::new`) after merging deltas
+- the store is in `ODIN_ROOT/data/odin_orbital/<name>/` (default name `s2_hotspots`), with server address in
+  `s2_edge_server.ron` (default `127.0.0.1:9010`) and store retention/retry bounds in `s2_delta_edge.ron`
+
+User servers switch from local detection to edge import by adding an `edge` field to their `sentinel2_hotspots.ron`:
+
+```rust
+    edge: Some( EdgeHotspotConfig( url: "http://<edge-host>:9010/s2_hotspots", descending_only: true )),
+```
+
+If the edge server is protected (`access` field in `s2_edge_server.ron`, see
+[Edge Server Access Protection](../odin_server/auth.md#edge-server-access-protection)) the `EdgeHotspotConfig` also
+needs an `api_key: Some("odin_<id>_<secret>")` that was created with the `edge_keys` tool on the edge server.
+
+`spawn_orbital_actors` then uses an `EdgeHotspotImporter` (module `edge_hotspots`) for `MSI` satellites. This importer
+polls the edge server according to its `Retry-After` hints (between 1min and `poll_interval`), starting
+`initial_delay` after the overpass end, and matches edge partitions with its own overpasses by satellite and time
+overlap (user servers can compute overpasses from different TLEs and regions). Overpasses are complete once their
+partition is complete or expired, or if they are older than `max_poll_duration`.
+
+The resulting multi-node configuration reuses the same hotspot computation infrastructure on all nodes. The edge server
+runs the same `OverpassActor` / `OrbitalHotspotActor` / `Sentinel2HotspotImporter` chain a stand-alone user server
+would use for local detection - only its outputs are connected to a `DeltaEdgeServer` instead of a `SpaServer`. On user
+servers the `OrbitalHotspotActor`, `OverpassActor`, `SpaServer`, `OrbitalHotspotService` and the browser side JS module
+stay the same, only the `HotspotImporter` is replaced:
+
+```
+    ╔══════════════════════════╗                    ╔═══════════════╗
+    ║ Sentinel-2 L1C tiles     ║                    ║ Space-Track   ║
+    ║ (AWS S3, CDSE catalog)   ║                    ║ (TLEs)        ║
+    ╚══════════════════════════╝                    ╚═══════════════╝
+                 │ ~10GB / overpass                         │
+                 ▼                                          │
+  ┌──────────────────────────────┐                          ▼
+  │ OrbitalHotspotActor          │    overpasses    ┌───────────────┐
+  │ ┌──────────────────────────┐ │◄─────────────────│ OverpassActor │
+  │ │ Sentinel2HotspotImporter │ │                  └───────┬───────┘
+  │ └──────────────────────────┘ │                          │
+  └──────────────┬───────────────┘                          │
+                 │ UpdatePartition (complete item sets)     │
+                 │                pending partitions,       │
+      ┏━━━━━━━━━━▼━━━━━━━━━━━┓    next_partition            │
+      ┃ DeltaEdgeServer      ┃◄─────────────────────────────┘         tier 3: edge server
+      ┃ DeltaEdgeStore       ┃                                        (serve_s2_hotspots)
+      ┗━━━━━━━━━━┯━━━━━━━━━━━┛
+                 │
+─────────────────┼──────────────────────────────────────────────────────────────────────────────
+                 │ HTTP: GET manifest (cursor), GET chunks (static, immutable)
+                 └─────────┬───────────────────────────────────────────────┐
+                           │                              ╎                │
+  ┌────────────────────────▼───────┐                      ╎   ┏━━━━━━━━━━━━▼━━━━━━━━━━━━━┓
+  │ OrbitalHotspotActor    │       │                      ╎   ┃ user server 2..M         ┃
+  │ ┌──────────────────────┼─────┐ │   ┌───────────────┐  ╎   ┃ (same as user server 1)  ┃
+  │ │ EdgeHotspotImporter  │     │ │◄──│ OverpassActor │  ╎   ┃                          ┃
+  │ │ ┌────────────────────▼─┐   │ │   └───────────────┘  ╎   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+  │ │ │ DeltaEdgeClient      │   │ │   (own TLEs)         ╎
+  │ │ └──────────────────────┘   │ │                      ╎
+  │ └────────────────────────────┘ │                      ╎
+  └──────────────┬─────────────────┘                      ╎
+                 │ hotspot lists                          ╎
+                 │                                        ╎
+  ┏━━━━━━━━━━━━━━▼━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓     ╎
+  ┃ SpaServer                                       ┃     ╎
+  ┃ ┌───────────────────────┐                       ┃     ╎
+  ┃ │ OrbitalHotspotService │                       ┃     ╎
+  ┃ └───────────────────────┘                       ┃     ╎
+  ┗━━━━━━━┯━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┯━━━━━━━━━━━┛     ╎   tier 2: user servers
+          │                             │                 ╎
+──────────┼─────────────────────────────┼─────────────────╎─────────────────────────────────────
+          ▼                             ▼                 ╎
+     ┌──────────┐                  ┌──────────┐           ╎   tier 1: browsers
+     │ browser1 │      ...         │ browserN │           ╎
+     └──────────┘                  └──────────┘           ╎
+```
+
+This is a variation of the [`WindServer`](../odin_wind/odin_wind.md#windserver) scheme. While the `WindServer` uses a
+data product specific client actor (`WindServerClient`) that replaces the computing actor on user servers and keeps a
+websocket subscription to the edge server, here the computing actor itself stays in place and only its importer
+changes. The connection between nodes is the generic, stateless delta edge protocol (`DeltaEdgeClient`), i.e. the edge
+server does not have to track subscribers, user servers can be added or removed at any time, and edge server chunks
+can be served through caches or mirrors.
+
+Note that edge partitions can stay `partial` or `pending` if the edge server gives up on an overpass (tiles not
+available within `max_poll_duration`) - clients use their own `max_poll_duration` to stop polling such overpasses.
+Running both an edge server and a user server with local detection on the same machine should be avoided since both
+update the same fire history.
+
+### Biome Map
+
+The biome map is a 0.02° (~2km) global GeoTIFF of RESOLVE `BIOME_NUM` values (1.1MB) in
+`ODIN_ROOT/data/odin_orbital/resolve_biomes.tif`, which is created by the `get_biomes` tool (downloads and rasterizes the
+150MB [RESOLVE Ecoregions 2017](https://ecoregions.appspot.com/) shapefile, CC-BY 4.0):
+
+```shell
+$> get_biomes [--force] [--keep] [--zip <path>] [-o <output>]
+```
+
+Pixels on coast lines and lakes (no biome) use the most frequent biome within ~6km.
+
+### Tool
+
+```shell
+$> detect_s2_fires [--bbox w,s,e,n] [-t <tile>,..] [-j <jobs>] [--no-cdse] [--cloud-mask] [--history <dir>] [--firms]
+                   [-o <geojson>] [--show-table] <overpass.ron>
+```
+
+processes all tiles of an overpass and reports screening statistics, download volume per band and the detected fire
+pixels (optionally as GeoJSON).
+
 ## True Color Mosaics
 
 `odin_orbital` can build true color mosaics of high resolution (10-30m) satellite overpasses, starting with
@@ -276,14 +686,24 @@ run_actor_system!( actor_system => {
 
 ### Data Source
 
-We use the Level-2A true color images (`TCI.tif`, 10980x10980 pixels, 10m resolution) of the public
-`s3://sentinel-cogs/sentinel-s2-l2a-cogs/` AWS bucket (no credentials required), which are already Cloud Optimized GeoTIFFs.
-They are cataloged by the [Earth Search](https://earth-search.aws.element84.com/v1) STAC API (collection `sentinel-2-l2a`,
-asset `visual`). A search for the overpass time window and the satellite platform (e.g. `sentinel-2b`) returns the actual
-tiles of an overpass, including partial tiles at the swath edges. This is more accurate than predicting tiles with the
-[Sentinel-2 tiling grid](https://hls.gsfc.nasa.gov/products-description/tiling-system/) kd-tree (`copernicus.rs`), which
-does not know about partial tiles and needs a ~225km search radius to cover all swath edge tiles. Tiles are usually
-available 3-7 hours after acquisition.
+By default we use the Level-1C true color images (`TCI.jp2`, 10980x10980 pixels, 10m resolution, 8 bit RGB) of the
+AWS `sentinel-s2-l1c` bucket, i.e. the same tile discovery (CDSE catalog, fallback swath prediction) and tile lookup as
+all other L1C products (see [Sentinel-2 Data](#sentinel-2-data)). L1C tiles are available ~1h earlier than L2A tiles and
+the TCI does not clip as early: L1C TCI is ~714 x TOA reflectance (clipping at ~0.36), whereas the L2A TCI is
+~1000 x surface reflectance (clipping at ~0.25), which turns snow, bright desert soil and sunlit slopes into flat white.
+
+Since L1C is not atmospherically corrected (blue haze, low color contrast) the import applies a `ToneCorrection`
+(per channel lookup table in a GDAL VRT): haze subtraction, a soft knee curve that brightens mid-tones and compresses
+highlights instead of clipping them, and a toe exponent that keeps water dark. The haze values are estimated once per
+overpass as the per channel minimum of the 0.5 percentile of the tile previews (`preview.jp2`, ~26kB per tile) so that
+all tiles of a mosaic use the same correction (no seams). Note that the correction is kept in memory, i.e. tiles
+imported after a restart might use slightly different values.
+
+L1C `TCI.jp2` sizes vary between ~20MB and ~135MB per full tile (depending on content), which is less than the L2A COGs
+(up to ~370MB).
+
+The previous L2A source (`Sentinel2MosaicSource`: `TCI.tif` COGs from `s3://sentinel-cogs`, cataloged by the
+[Earth Search](https://earth-search.aws.element84.com/v1) STAC API) is still available (`get_s2_mosaic --l2a`).
 
 ### Mosaic Structure
 
@@ -336,11 +756,11 @@ a new version is published.
 
 ```shell
 $> get_overpass --date 2026-11-20T00:00:00Z -p 1 -f 0 sentinel-2b_msi.ron   # computes <cache-dir>/S2B_MSI_<date>.ron overpasses
-$> get_s2_mosaic [--bbox w,s,e,n] [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--kdtree] <overpass.ron>
+$> get_s2_mosaic [--bbox w,s,e,n] [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--l2a [--kdtree]] <overpass.ron>
 ```
 
-`--bbox` restricts retrieval to an area of interest, `--list` only lists the tiles of the overpass and `--kdtree` compares
-them with the kd-tree prediction. Already imported tiles are skipped, i.e. interrupted imports can be resumed.
+`--bbox` restricts retrieval to an area of interest, `--list` only lists the tiles of the overpass, `--l2a` uses the
+L2A source and `--kdtree` compares the STAC search result with the kd-tree prediction. Already imported tiles are skipped, i.e. interrupted imports can be resumed.
 
 ### Data Volume
 

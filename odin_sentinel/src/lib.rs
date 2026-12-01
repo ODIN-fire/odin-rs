@@ -20,6 +20,7 @@ use std::{
     fs::File, future::Future, io::{Read, Write}, ops::RangeBounds, path::{Path,PathBuf},
     rc::Rc, sync::{atomic::{self,AtomicU64}, Arc}, time::Duration
 };
+use http::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 use serde_json;
 use ron::{self, to_string};
@@ -1126,13 +1127,16 @@ pub async fn get_device_list (client: &Client, base_uri: &str, access_token: &st
     let uri = format!("{base_uri}/devices");
     match client.get(uri).bearer_auth(access_token).send().await {
         Ok(response) => {
-            let device_list: DeviceList = from_json(response).await?;
-            Ok(device_list)
+            if response.status() == StatusCode::OK {
+                let device_list: DeviceList = from_json(response).await?;
+                Ok(device_list)
+            } else {
+                Err( op_failed!("device list request from {base_uri} failed: {}", response.status()) )
+            }
         }
         Err(e) => {
             // since this is our first query be explicit about errors
-            let msg = format!("error obtaining device list from {base_uri}: {e:?}");
-            Err( OdinSentinelError::OpFailed(msg) )
+            Err( op_failed!("error obtaining device list from {base_uri}: {e:?})") )
         }
     }
 }

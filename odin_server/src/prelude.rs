@@ -16,6 +16,9 @@ pub use crate::{
     spa::{SpaServer, SpaServerMsg, SpaServerState, SpaComponents, SpaService, WsConnection, SpaServiceList, DataAvailable,
         SendWsMsg, SendGroupWsMsg, SendAllOthersWsMsg, BroadcastWsMsg, WsMsgReaction, open
     },
+    delta_edge::{DeltaEdgeServer, DeltaEdgeServerMsg, DeltaEdgeStore, DeltaEdgeConfig, DeltaEdgeClient, UpdatePartition, SetNextPartition,
+        PartitionUpdate, PartitionSpec, PartitionState, EdgeItem, Progress, EdgePollResult, EdgePartitionData
+    },
     ui_service::UiService,
     code_service::CodeService,
     ws_service::{WsService, WsMsg, WsMsgParts, ws_msg_from_json},

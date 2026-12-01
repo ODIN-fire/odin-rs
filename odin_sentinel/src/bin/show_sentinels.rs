@@ -21,7 +21,7 @@ use odin_sentinel::{load_config, sentinel_service::SentinelService, PollConnecto
 
 run_actor_system!( actor_system => {
 
-    let pre_sentinel = PreActorHandle::new( &actor_system, "updater", 8);
+    let pre_sentinel = PreActorHandle::new( &actor_system, "updater");
 
     let hserver = spawn_actor!( actor_system, "server", SpaServer::new(
         odin_server::load_config("spa_server.ron")?,

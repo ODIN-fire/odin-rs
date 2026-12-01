@@ -116,7 +116,7 @@ impl_actor! { match msg for Actor<Client,ClientMsg> as
 //--- the system construction
 
 run_actor_system!( asys => {
-    let client = PreActorHandle::new( &asys, "client", 8); 
+    let client = PreActorHandle::new( &asys, "client"); 
 
     let hstore = spawn_actor!( asys, "store", SharedStoreActor::new(
         HashMap::new(),

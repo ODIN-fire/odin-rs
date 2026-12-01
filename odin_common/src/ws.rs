@@ -97,10 +97,10 @@ pub struct RemoveWsConnection {
     pub remote_addr: SocketAddr,
 }
 
-pub async fn ws_loop<E: Error> (ws_uri: String, access_token: String, ws_rx: AsyncReceiver<String>, reconnect_delay: Option<Duration>, proc_incoming: impl AsyncFn(Message)->Result<(),E>) {
+pub async fn ws_loop<E: Error> (ws_uri: String, api_key: Option<crate::net::ApiKey>, ws_rx: AsyncReceiver<String>, reconnect_delay: Option<Duration>, proc_incoming: impl AsyncFn(Message)->Result<(),E>) {
     loop {
         // TODO - report re-init
-        match connect( ws_uri.as_str(), access_token.as_str()).await {
+        match connect( ws_uri.as_str(), api_key.as_ref()).await {
             Ok((mut ws_stream,_)) => {
                 loop {
                     select! { // NOTE - this requires all awaited futures to be cancellation safe !
@@ -151,12 +151,15 @@ pub async fn ws_loop<E: Error> (ws_uri: String, access_token: String, ws_rx: Asy
     }
 }
 
-pub async fn connect (ws_uri: &str, access_token: &str)->Result<(WsStream, Response),OdinNetError> {
+/// connect to websocket server, with optional [`ApiKey`](crate::net::ApiKey) that is sent as bearer token
+pub async fn connect (ws_uri: &str, api_key: Option<&crate::net::ApiKey>)->Result<(WsStream, Response),OdinNetError> {
     let mut request = ws_uri.into_client_request().map_err(|e| OdinNetError::OpFailed(format!("invalid websocket URL: {e}")))?;
 
-    let mut hdrs = request.headers_mut();
-    let auth_val = format!("Bearer {}", access_token);
-    hdrs.append( AUTHORIZATION, HeaderValue::from_str(auth_val.as_str()).map_err(|e| OdinNetError::OpFailed(format!("invalid auth header: {e}")))?);
+    if let Some(api_key) = api_key {
+        let mut hdrs = request.headers_mut();
+        let auth_val = format!("Bearer {}", api_key.as_secret_str());
+        hdrs.append( AUTHORIZATION, HeaderValue::from_str(auth_val.as_str()).map_err(|e| OdinNetError::OpFailed(format!("invalid auth header: {e}")))?);
+    }
 
     //let request = Request::builder()
     //    .uri( ws_uri)

@@ -40,6 +40,7 @@ hashbrown = { workspace = true }
 bit-set = { workspace = true }
 csv = { workspace = true }
 kiddo = { workspace = true }
+futures = { workspace = true }
 rkyv = { workspace = true }
 
 satkit = "0.24"

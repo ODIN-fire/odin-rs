@@ -1,0 +1,10 @@
+// ServerConfig of the Sentinel-2 hotspot delta edge server (serve_s2_hotspots)
+// user servers import with a `edge: Some( EdgeHotspotConfig( url: "http://<host>:9010/s2_hotspots", descending_only: true))`
+// entry in their sentinel2_hotspots.ron
+ServerConfig(
+    sock_addr: "127.0.0.1:9010", // use a public address (e.g. "0.0.0.0:9010") for remote user servers
+    tls: None,
+    heartbeat_interval: None,
+    // optional access key protection (keys are maintained with the `edge_keys` tool)
+    //access: Some( AccessConfig( keys: "s2_edge_keys.ron" )),
+)

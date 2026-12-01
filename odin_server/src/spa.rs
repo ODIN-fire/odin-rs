@@ -48,7 +48,7 @@ use serde::{Deserialize,Serialize};
 use async_trait::async_trait;
 
 use odin_build::LoadAssetFp;
-use odin_common::{fs::get_file_basename,strings::{self, mk_query_string},collections::empty_vec, datetime::epoch_millis};
+use odin_common::{fs::get_file_basename,strings::{self, mk_query_string},collections::empty_vec, datetime::{epoch_millis,secs}};
 pub use odin_common::ws::{WsConnection,AddWsConnection,RemoveWsConnection}; // re-export (it's predominantly used for SpaService implementations)
 use odin_macro::define_struct;
 use odin_actor::prelude::*;
@@ -306,6 +306,9 @@ impl SpaServer {
     /// called when receiving _Start_ message
     async fn start_server (&mut self, hself: ActorHandle<SpaServerMsg>)->OdinServerResult<()> {
         if self.server_task.is_none() {
+            if self.config.access.is_some() {
+                return Err( op_failed("'access' (static access keys) is not supported by SpaServer - use 'auth' instead"))
+            }
             if let Some(auth_config) = &self.config.auth {
                 let auth = ServerAuth::new( &self.config, auth_config).await?;
                 let defaults: Vec<(String,Vec<String>)> = self.services.iter().flat_map( |s| s.service.ws_msg_roles()).collect();
@@ -337,9 +340,9 @@ impl SpaServer {
                     .try_init();
             }
 
-            println!("serving SPA on {}", self.doc_url());
             let router = self.build_router( &hself)?;
-            self.server_task = Some(spawn_server_task( &self.config, router));
+            self.server_task = Some( spawn_server_task( &self.config, router).await?);
+            println!("serving SPA on {}", self.doc_url());
 
             if let Some(heartbeat_interval) = self.config.heartbeat_interval {
                 println!("started connection heartbeat timer ({}sec)", heartbeat_interval.as_secs());
@@ -909,7 +912,12 @@ impl_actor! { match actor_msg for Actor<SpaServer,SpaServerMsg> as
     _Start_ => cont! {
         let hself = self.hself.clone();
         if let Err(e) = self.start_server( hself).await {
+            // without its server the application is useless - report and shut down the whole actor system
             error!("failed to start server: {e:?}");
+            eprintln!("failed to start server '{}': {e}, terminating", self.name);
+            if let Err(e) = self.request_termination( secs(1)).await {
+                eprintln!("failed to request termination: {e}");
+            }
         }
     }
     _Timer_ => cont!{ // (optional) heartbeat timer messages

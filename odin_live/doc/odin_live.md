@@ -15,14 +15,29 @@ More data sources will be added to `odin_live` as they become available. The cur
 - basic [`odin_cesium`](../odin_cesium/odin_cesium.md) services (clock, view and imagery)
 - [`odin_share`](../odin_share/odin_share.md) service (both for shared data and messaging)
 - [`odin_geolayer`](../odin_geolayer/odin_geolayer.md) to show configured GeoJSON data sets
+- [`odin_landfire`](../odin_landfire/odin_landfire.md) landfire.gov seasonal fuel and vegetation data
+- [`odin_nfdrs`](../odin_nfdrs/odin_nfdrs.md) NFDRS fire danger rating system
+- [`odin_fems`](../odin_fems/odin_fems.md) FEMS weather stations
 - [`odin_fires`](../odin_fires/odin_fires.md) historical operational fire data
-- [`odin_goesr](../odin_goesr/odin_goesr.md) geostationary satellite hotspots
-- [`odin_orbital](../odin_orbital/odin_orbital.md) various orbiting satellites
 - [`odin_wind`](../odin_wind/odin_wind.md) micro grid wind simulation and display with WindNinja
+- [`odin_nexrad`](../odin_nexrad/odin_nexrad.md) NEXRAD weather radar (reflectivity and overview contours)
+- [`odin_goesr](../odin_goesr/odin_goesr.md) geostationary satellite data products
+- [`odin_orbital](../odin_orbital/odin_orbital.md) various orbiting satellite data products
 - [`odin_alertca`](../odin_alertca/odin_alertca.md) [AlertCalifornia](https://alertcalifornia.org/) web cameras
 - [`odin_n5`](../odin_n5/odin_n5.md) [N5Sensor](https://n5sensors.com/) fire sensors (requires to build with `n5` feature)
 - [`odin_sentinel`](../odin_sentinel/odin_sentinel.md) [Delphire](https://delphiretech.com/) Sentinel fire sensors (requires to build with `sentinel` feature)
 - [`odin_adsb`](../odin_adsb/odin_adsb.md) ADS-B import from connected SBS device (requires `adsb` feature)
+
+Please note that running all these importers and micro-services on the same machine will require substantial memory, disk space
+and compute resources (CPU), especially when also using a local web-browser (GPU) to connect to the `odin_live` user server.
+This might also require to raise OS process limits (e.g. `ulimit -n 1024` on macOS to increase per-process open file limits).
+
+On a M4 Max MacStudio with 16 cores / 64G memory (running macOS 26.7.3) the `odin_live` server with all features runs at 
+
+- ~65% user CPU / ~4G while obtaining/processing GOES-R mosaic and Sentinel-2 tiles
+- ~2% user CPU / ~1.5G without mosaic/tile processing 
+- ~250 simultaneously open file handles
+- 20G `ODIN_ROOT/cache` transient disk space
 
 ## Features
 

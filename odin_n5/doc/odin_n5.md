@@ -90,7 +90,7 @@ use odin_n5::{
 };
 
 run_actor_system!( actor_system => {
-    let pre_n5 = PreActorHandle::new( &actor_system, "n5", 8);
+    let pre_n5 = PreActorHandle::new( &actor_system, "n5");
 
     let hn5 = pre_n5.to_actor_handle();
     let hserver = spawn_actor!( actor_system, "server", 

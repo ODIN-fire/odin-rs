@@ -33,7 +33,7 @@ run_actor_system!( actor_system => {
     let config: NexradConfig = load_config( &ARGS.config)?;
     let wms = NexradWms::new( &config); // shared between the actor actions and the service
 
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     let actor_id = "nexrad";
     let hnexrad = spawn_actor!( actor_system, actor_id, NexradActor::new(

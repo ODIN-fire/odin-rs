@@ -21,7 +21,7 @@ use odin_hrrr::{self,HrrrActor,HrrrService,HrrrConfig,schedule::{HrrrSchedules,g
 use odin_wind::{AddWindClient,SubscribeResponse,WindRegion,actor::{WindActor, WindActorMsg}, errors::Result, Forecast, ForecastStore};
 
 run_actor_system!( actor_system => {
-    let pre_wx = PreActorHandle::new( &actor_system, "hrrr", 8);
+    let pre_wx = PreActorHandle::new( &actor_system, "hrrr");
 
     let wxs: WxServiceList = vec_boxed![ HrrrService::new_basic( pre_wx.to_actor_handle()) ];
     let hwind = spawn_actor!( actor_system, "wind", WindActor::new(

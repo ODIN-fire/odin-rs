@@ -42,7 +42,7 @@ use tracing_subscriber::{filter, EnvFilter, layer::SubscriberExt, util::Subscrib
 use odin_build::set_bin_context;
 use odin_common::{define_serde_struct, define_cli, fs::{self,EnvPathBuf}, net::ServerAddr, BoundingBox, strings::{deserialize_arr4,parse_array}, if_let, datetime };
 use odin_image::overlay_imgs;
-use odin_server::{spawn_server_task,ServerConfig, TlsConfig, server_error};
+use odin_server::{spawn_server_task,ServerConfig, TlsConfig, server_error, access::AccessConfig};
 
 use crate::{
     CACHE_DIR, create_wh_image_from_ds, errors::{OdinGdalError, Result, invalid_filename, misc_error}, geods::{GeoDsImgType, GeoDsSrs, get_local_res_file_path, get_local_wh_file_path, get_local_wh_overlay_file_path, read_res_file, read_values, read_wh_file}
@@ -57,7 +57,7 @@ define_serde_struct! { pub GeoDsServerConfig: Debug =
     // the HTTP server settings - we don't use a separate config file here to keep things simple and centralized
     sock_addr: ServerAddr,
     tls: Option<TlsConfig>,
-    app_key_file: Option<EnvPathBuf> // if present requests are checked for valid x-app-key headers
+    access: Option<AccessConfig>  [default = "no_access"] // optional access key protection (bearer tokens, see odin_server::access)
 }
 
 // WMS server config
@@ -68,8 +68,10 @@ define_serde_struct! { pub WmsServerConfig: Debug =
 
     sock_addr: ServerAddr,
     tls: Option<TlsConfig>,
-    app_key_file: Option<EnvPathBuf> // if present requests are checked for valid x-app-key headers
+    access: Option<AccessConfig>  [default = "no_access"] // optional access key protection (bearer tokens, see odin_server::access)
 }
+
+fn no_access()->Option<AccessConfig> { None }
 
 fn default_max_cache() -> u64 { 1024*1024*100 } // 100MB - wouldn't be enough if used for map tiles
 
@@ -123,7 +125,8 @@ pub async fn run_wms_server (config_path: String) -> Result<()> {
         sock_addr: config.sock_addr.clone(),
         tls: config.tls.clone(),
         heartbeat_interval: None,
-        auth: None
+        auth: None,
+        access: config.access.clone(),
     };
 
     let cache_dir = Arc::new(CACHE_DIR.join( "wms"));
@@ -150,8 +153,9 @@ pub async fn run_wms_server (config_path: String) -> Result<()> {
         spawn_cache_cleanup_task( cache_dir.clone(), config.max_cache);
     }
 
+    let server_task = spawn_server_task( &srv_config, router).await
+        .map_err( |e| misc_error(format!("failed to start server: {e}")))?;
     println!("serving WMS requests on {}", srv_config.url());
-    let server_task = spawn_server_task( &srv_config, router);
 
     server_task.await.map_err( |e| misc_error(format!("failed to start server task: {e}")))
 }
@@ -163,7 +167,8 @@ pub async fn run_server (config_path: String) -> Result<()> {
         sock_addr: config.sock_addr.clone(),
         tls: config.tls.clone(),
         heartbeat_interval: None,
-        auth: None
+        auth: None,
+        access: config.access.clone(),
     };
 
     let cache_dir = Arc::new(CACHE_DIR.clone());
@@ -196,8 +201,9 @@ pub async fn run_server (config_path: String) -> Result<()> {
         spawn_cache_cleanup_task( cache_dir.clone(), config.max_cache);
     }
 
+    let server_task = spawn_server_task( &srv_config, router).await
+        .map_err( |e| misc_error(format!("failed to start server: {e}")))?;
     println!("serving GeoDs data on {}", srv_config.url());
-    let server_task = spawn_server_task( &srv_config, router);
 
     server_task.await.map_err( |e| misc_error(format!("failed to start server task: {e}")))
 }

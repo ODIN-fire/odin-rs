@@ -49,6 +49,9 @@ pub enum OdinServerError {
     #[error("task join error: {0}")]
     TaskJoin(#[from] tokio::task::JoinError),
 
+    #[error("HTTP client error {0}")]
+    HttpClientError( #[from] reqwest::Error),
+
     #[error("RON deserialization error {0}")]
     RonDeError( #[from] ron::de::SpannedError),
 

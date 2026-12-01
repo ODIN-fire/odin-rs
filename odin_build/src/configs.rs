@@ -68,7 +68,11 @@ pub fn create_config_data ()->Result<()> {
                     if !path.is_file() { error!("file does not exist: {:?}", path) }
 
                     let data = utils::file_contents_as_bytes(&path)?;
-                    let processed_data = process_config_resource( &resource, data)?;
+                    let mut processed_data = process_config_resource( &resource, data)?;
+                    if resource.encrypt { // encrypt after compression
+                        processed_data = encrypt_resource_data( &processed_data)?;
+                        info!("encrypted {}", resource.file);
+                    }
 
                     write!( buf, "static _D{}_: &[u8] = &{:?};\n", n_resources, processed_data);
                     write!( buf, "map.insert( \"{}\", odin_build::EmbeddedConfigEntry{{ src:_D{}_,is_encrypted:{} }} );\n", 
@@ -130,17 +134,34 @@ macro_rules! define_load_config {
                 let bin_ctx = odin_build::BIN_CONTEXT.get();
                 let resource_crate = env!("CARGO_PKG_NAME");
 
+                let embedded = EMBEDDED_CONFIGS.get( filename);
+                let embedded_encrypted = embedded.map( |ce| ce.is_encrypted).unwrap_or(false);
+
                 // only do filesytem lookup if ODIN_EMBEDDED_ONLY env var is not enabled at runtime (set to 1|true|on)
                 if !odin_build::is_env_enabled("ODIN_EMBEDDED_ONLY") {
-                    if let Some(path) = odin_build::find_config_file( &bin_ctx, resource_crate, filename) {
-                        let data = odin_build::file_contents_as_bytes(&path)?;
+                    // encrypted config files (<filename>.age) take precedence
+                    let age_name = format!("{filename}.{}", odin_build::ENCRYPTED_EXT);
+                    if let Some(path) = odin_build::find_config_file( &bin_ctx, resource_crate, &age_name) {
+                        let data = odin_build::decrypt_resource_data( &odin_build::file_contents_as_bytes(&path)?)?;
                         return Ok( ron::de::from_bytes( data.as_slice())? )
+                    }
+
+                    if let Some(path) = odin_build::find_config_file( &bin_ctx, resource_crate, filename) {
+                        if embedded_encrypted { // encrypted embedded configs can't be overridden by unencrypted files
+                            eprintln!("ignoring unencrypted config file {path:?} (embedded {filename} is encrypted)");
+                        } else {
+                            let data = odin_build::file_contents_as_bytes(&path)?;
+                            return Ok( ron::de::from_bytes( data.as_slice())? )
+                        }
                     }
                 }
 
-                if let Some(ce) = EMBEDDED_CONFIGS.get( filename) {
-                    let data = odin_build::decompress_vec( ce.src)?;
-                    // ... this is where additional EmbeddedConfigEntry attribute processing (decryption etc) would take place
+                if let Some(ce) = embedded {
+                    let data = if ce.is_encrypted { // decrypt before decompression
+                        odin_build::decompress_vec( &odin_build::decrypt_resource_data( ce.src)?)?
+                    } else {
+                        odin_build::decompress_vec( ce.src)?
+                    };
                     return Ok( ron::de::from_bytes( data.as_slice())? )
                 }
 

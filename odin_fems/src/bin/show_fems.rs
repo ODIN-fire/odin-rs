@@ -18,7 +18,7 @@ use odin_server::prelude::*;
 use odin_fems::{ load_config, FemsStore, FemsStation, actor::{FemsActor,FemsActorMsg}, service::FemsService };
 
 run_actor_system!( actor_system => {
-    let pre_fems = PreActorHandle::new( &actor_system, "fems", 8);
+    let pre_fems = PreActorHandle::new( &actor_system, "fems");
 
     let hserver = spawn_actor!( actor_system, "server",
         SpaServer::new(

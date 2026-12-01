@@ -151,7 +151,7 @@ impl_actor! { match msg for Actor<WsServer<A>,WsServerMsg> where A: DataAction<T
 #[tokio::main]
 async fn main ()->Result<()> {
     let mut actor_system = ActorSystem::new("main");
-    let provider = PreActorHandle::new( &actor_system, "provider", 8); // we need it to construct the client
+    let provider = PreActorHandle::new( &actor_system, "provider"); // we need it to construct the client
 
     //--- set up the client
     let client = spawn_actor!( actor_system, "client", 

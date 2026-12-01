@@ -319,7 +319,7 @@ use odin_sentinel::{SentinelStore,SentinelUpdate,WsConnector,SentinelActor,load_
 
 run_actor_system!( actor_system => {
 
-    let hsentinel = PreActorHandle::new( &actor_system, "updater", 8);
+    let hsentinel = PreActorHandle::new( &actor_system, "updater");
 
     let hserver = spawn_actor!( actor_system, "server", SpaServer::new(
         odin_server::load_config("spa_server.ron")?,
@@ -367,6 +367,11 @@ ServerConfig(
     //)),
 )
 ```
+
+`spawn_server_task(..)` loads the TLS config and binds the configured address(es) before spawning the server task and
+returns an error if none of them can be bound (e.g. because the port is already used by another ODIN application). The
+`SpaServer` reports this on the console and terminates the actor system, i.e. the application exits instead of running
+without a server.
 
 | field | description |
 |-------|-------------|
@@ -418,3 +423,125 @@ client (browser side) code that interacts with the `SpaServer` and `SpaService` 
 
 These clients are represented by Javascript modules (served as service specific [**assets**](../odin_build/odin_build.md)) that do
 direct DOM manipulation and use JSON message sent over websockets to communicate with the server.
+
+## Delta Edge Servers
+
+Besides the `SpaServer` for user servers `odin_server` provides edge server types that make data products of
+compute- or bandwidth-intensive importers available to downstream (user) servers. Common server infrastructure
+(`ServerConfig`, `spawn_server_task()`, response utilities) is in `lib.rs`, the specific server types are in their
+own modules.
+
+The `delta_edge` module implements an edge server for *temporally sparse* data products such as satellite hotspots,
+for which neither push mechanisms (websockets, SSE) nor naive polling of static URLs are a good fit. Data is organized
+as **products** (e.g. `S2C-hotspots`) that consist of **partitions** (fixed units of observation time such as an
+overpass). Each partition has a state (`pending`, `partial`, `complete` or `expired`) and a list of immutable
+**chunk** files. Chunks are either deltas (items added since the previous chunk) or snapshots (replacing all previous
+items of the partition, e.g. if items were reclassified or removed). Each change increments a product sequence
+number (`seq`) that serves as the client cursor.
+
+The following diagram shows how complete item sets sent by publishers are turned into delta and snapshot chunks of
+a partition, and which chunks clients get depending on their cursor:
+
+```
+  publisher: UpdatePartition( <complete item set of partition> )
+
+     {a,b}                     {a,b,c,d}                  {a,b',d}
+     state: partial            state: partial             state: complete   (b changed, c removed)
+       │                          │                          │
+  ═════╪══════════════════════════╪══════════════════════════╪═════════════════════ DeltaEdgeStore
+       ▼                          ▼                          ▼
+  ┌─ product "S2C-hotspots" (seq: 4) ────────────────────────────────────────────────────────────┐
+  │                                                                                              │
+  │ partition "66111_20261129T153900"   start, end, state, progress, next_update, seq: 4         │
+  │                                                                                              │
+  │   ┌──────────────────┐       ┌──────────────────┐       ┌──────────────────┐                 │
+  │   │ snapshot   seq 2 │       │ delta      seq 3 │       │ snapshot   seq 4 │                 │
+  │   │ [a, b]           │──────▶│ [c, d]           │       │ [a, b', d]       │                 │
+  │   └──────────────────┘       └──────────────────┘       └──────────────────┘                 │
+  │   └──── superseded (files kept until pruned) ───┘       └──── current ─────┘                 │
+  │                                                                                              │
+  │ partition "66111_20261130T151200"   ...                                                      │
+  │                                                                                              │
+  └──────────────────────────────────────────────────────────────────────────────────────────────┘
+
+  client cursor   before seq 4                 after seq 4
+  ─────────────   ──────────────────────────   ──────────────────────────
+  none (new)      snapshot 2 + delta 3         snapshot 4        (replace)
+  since=2         delta 3           (append)   snapshot 4        (replace)
+  since=3         304 Not Modified             snapshot 4        (replace)
+```
+
+Clients use a two stage protocol:
+
+1. `GET /<name>/<product>/manifest?from=<date>&to=<date>&since=<seq>&epoch=<epoch>` returns a `Manifest` with
+   the partitions that overlap the `[from,to]` interval and changed after the client cursor, including only their
+   new chunk keys. If nothing changed the server responds with `304 Not Modified`. All responses have a `Retry-After`
+   header (and manifest field) that is computed from the estimated next update of unfinished partitions and the
+   estimated start of the next partition (`next_partition`), clamped to configured bounds. If the cursor is invalid
+   (different store `epoch` or future `seq`) the manifest has `reset: true` and contains all data
+2. `GET /<name>/<product>/data/<key>` serves the chunk files as static files with `Cache-Control: immutable`. Since
+   chunks do not depend on clients they can be cached or mirrored
+
+A typical protocol sequence (including a publisher) looks like this:
+
+```
+  DeltaEdgeClient                                      DeltaEdgeServer                        publisher
+      │                                                       │                                   │
+      │                                                       │ UpdatePartition{a,b} partial      │
+      │                                                       │◀──────────────────────────────────┤
+      │                                                       │ → snapshot chunk k2 (seq 2)       │
+      │                                                       │                                   │
+      │ GET /<name>/<product>/manifest?from=<date>            │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 200 Manifest {epoch, seq: 2, partitions:              │                                   │
+      │   [p1: partial, chunks: [k2]]}, Retry-After: 1800     │                                   │
+      │ GET /<name>/<product>/data/k2                         │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 200 [a,b]   (Cache-Control: immutable)                │                                   │
+      │ cursor := (epoch, 2)                                  │                                   │
+      ┆                                                       │                                   │
+      ┆ ... wait Retry-After ...                              │                                   │
+      ┆                                                       │                                   │
+      │ GET manifest?since=2&epoch=<epoch>                    │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 304 Not Modified, Retry-After: 1800                   │                                   │
+      ┆                                                       │                                   │
+      │                                                       │ UpdatePartition{a,b,c,d} complete │
+      │                                                       │◀──────────────────────────────────┤
+      │                                                       │ → delta chunk k3 [c,d] (seq 3)    │
+      ┆                                                       │                                   │
+      │ GET manifest?since=2&epoch=<epoch>                    │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 200 Manifest {seq: 3, partitions:                     │                                   │
+      │   [p1: complete, chunks: [k3]]}, Retry-After: 3600    │                                   │
+      │ GET data/k3                                           │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 200 [c,d]                                             │                                   │
+      │ append to p1, cursor := (epoch, 3)                    │                                   │
+      │                                                       │                                   │
+      │ (edge store was re-created)                           │                                   │
+      │ GET manifest?since=3&epoch=<old-epoch>                │                                   │
+      ├──────────────────────────────────────────────────────▶│                                   │
+      │◀──────────────────────────────────────────────────────┤                                   │
+      │ 200 Manifest {reset: true, epoch: <new>, ..}          │                                   │
+      │ drop all data, reload                                 │                                   │
+```
+
+Publishers don't have to compute deltas themselves - they send `UpdatePartition` messages with the *complete* current
+item set of a partition (as pre-serialized `EdgeItem`s with partition-unique keys) to the `DeltaEdgeServer` actor.
+The `DeltaEdgeStore` compares this set with the published items: new keys produce a delta chunk, changed or removed
+items produce a snapshot. The store index (including item hashes) is persisted in `<dir>/<product>/index.json`, i.e.
+server restarts do not invalidate client cursors. Partitions older than the configured `max_age` are pruned.
+
+The `DeltaEdgeClient` implements the client side for a single product. It keeps the cursor, retrieves new chunks and
+returns per-partition updates (`replace` flag and items). The cursor is only advanced if all chunks of a manifest could
+be retrieved.
+
+There is no long-poll support since common intermediaries (proxies, load balancers) limit idle requests to about a
+minute, which does not help for products with update intervals in the tens of minutes. Low latency products should use
+a push based edge server instead.

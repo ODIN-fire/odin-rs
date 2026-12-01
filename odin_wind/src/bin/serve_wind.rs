@@ -32,8 +32,8 @@ use odin_wind::{
 };
 
 run_actor_system!( actor_system => {
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
-    let pre_wx = PreActorHandle::new( &actor_system, "wx", 8);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
+    let pre_wx = PreActorHandle::new( &actor_system, "wx");
 
     let wxs: WxServiceList = vec_boxed![ HrrrService::new_basic( pre_wx.to_actor_handle()) ];
 

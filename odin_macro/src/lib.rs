@@ -1010,7 +1010,7 @@ pub fn term (ts: TokenStream)->TokenStream {
 /// 
 /// use like so:
 /// ```rust,ignore
-/// let hserver = spawn_actor!( actor_system, "server", SpaServer::new(...), 64)?;
+/// let hserver = spawn_actor!( actor_system, "server", SpaServer::new(...), server_channel_bounds())?;
 /// ```
 #[proc_macro]
 pub fn spawn_actor (item: TokenStream)->TokenStream {
@@ -1018,7 +1018,7 @@ pub fn spawn_actor (item: TokenStream)->TokenStream {
         Ok(actor_receive) => actor_receive,
         Err(e) => panic!( "expected \"spawn_actor!( «actorSystem», «actorName», «actorState» [,«channelBounds»])\", got {:?}", e)
     };
-    let cbounds = if let Some(channel_bounds) = channel_bounds { quote!{#channel_bounds} } else { quote!{ DEFAULT_CHANNEL_BOUNDS} };
+    let cbounds = if let Some(channel_bounds) = channel_bounds { quote!{#channel_bounds} } else { quote!{ default_channel_bounds()} };
     
     let new_item: TokenStream = quote! { 
         #spawner.spawn_actor( #spawner.new_actor( #aname_expr, #astate_expr, #cbounds)) 
@@ -1062,7 +1062,7 @@ pub fn spawn_dyn_actor (item: TokenStream)->TokenStream {
         Err(e) => panic!( "expected \"spawn_dyn_actor!( «actorHandle», «actorName», «actorState» [,«channelBounds»])\", got {:?}", e)
     };
 
-    let cbounds = if let Some(channel_bounds) = channel_bounds { quote!{#channel_bounds} } else { quote!{ DEFAULT_CHANNEL_BOUNDS} };
+    let cbounds = if let Some(channel_bounds) = channel_bounds { quote!{#channel_bounds} } else { quote!{ default_channel_bounds()} };
 
     let new_item: TokenStream = quote! {
         #spawner.hsys().spawn_actor( #spawner.new_actor( #aname_expr, #astate_expr, #cbounds))

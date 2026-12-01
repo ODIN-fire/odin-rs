@@ -80,7 +80,7 @@ async fn main ()->Result<()> {
         println!("-- running ping pong bench (2 actors) with {} rounds", max_rounds);
         let mut actor_system = ActorSystem::new("main");
 
-        let pre_hpong = PreActorHandle::new( &actor_system, "ponger", 8);
+        let pre_hpong = PreActorHandle::new( &actor_system, "ponger");
         let hping = spawn_actor!( actor_system, "pinger", Pinger{ponger: pre_hpong.to_actor_handle(), start: Instant::now(), round: 0, max_rounds})?;
         let hpong = spawn_pre_actor!( actor_system, pre_hpong, Ponger{pinger: hping})?;
 

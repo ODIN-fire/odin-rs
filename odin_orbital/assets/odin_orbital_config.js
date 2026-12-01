@@ -13,6 +13,12 @@ export const config = {
         maximumLevel: 14,    // most detailed (geographic tiling scheme) level we request (~5m with oversample 2, tiles have 10m cells)
         wmsUrl: "orbital/wms",
     },
+    // display filter for hotspots of high resolution instruments (Landsat, Sentinel-2) that have a 'cluster' (size) attribute.
+    // Isolated pixels of these instruments are mostly reflections - their main use is fire perimeters of larger fires
+    cluster: {
+        sizes: [1, 2, 3, 4, 5, 10], // selectable minimum cluster sizes (1: show all pixels)
+        minSize: 3,                 // default minimum cluster size of displayed hotspots
+    },
     checkInterval: 60000, // check for completed overpasses once per minute
     maxAgeInDays: 10, // maximum age (in days) after which we drop completed overpasses
     timeSteps: [

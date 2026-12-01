@@ -46,6 +46,9 @@ pub enum OdinBuildError {
 
     #[error("unknown resource type {0}")]
     ResourceTypeError(String),
+
+    #[error("encryption error: {0}")]
+    EncryptionError(String),
 }
 
 pub fn var_error()->OdinBuildError {

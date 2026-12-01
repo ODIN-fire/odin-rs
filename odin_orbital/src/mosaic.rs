@@ -84,7 +84,54 @@ const M_PER_DEG_LAT: f64 = 111_320.0;
 #[derive(Debug, Clone)]
 pub struct MosaicTileSource {
     pub id: String, // unique tile id - used as the file name of the imported tile
-    pub url: String, // URL of the (RGB, 8 bit, nodata=0) source GeoTIFF
+    pub url: String, // URL of the (RGB, 8 bit, nodata=0) source raster (e.g. GeoTIFF or JPEG2000)
+    pub tone: Option<ToneCorrection>, // optional color correction applied during import
+}
+
+/// per channel color correction of 8 bit RGB images that are not atmospherically corrected (e.g. Sentinel-2 L1C TCI):
+/// subtract the haze (`dark` values, usually estimated from the darkest pixels of all tiles of an overpass so that
+/// tiles are consistent), then apply a soft knee curve `(1-exp(-k·x))/(1-exp(-k))` that brightens mid-tones and
+/// compresses highlights instead of clipping them, followed by a `toe` exponent that keeps dark areas (water) dark.
+/// Nodata (0) is preserved, valid pixels are mapped to [1..255]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToneCorrection {
+    pub dark: [u8;3],
+    pub knee: f32,
+    pub toe: f32,
+}
+
+impl ToneCorrection {
+    pub fn new (dark: [u8;3])->Self { ToneCorrection { dark, knee: 2.0, toe: 1.2 } }
+
+    /// lookup table for channel `c` (0: red, 1: green, 2: blue)
+    pub fn lut (&self, c: usize)->[u8;256] {
+        let d = self.dark[c].min(200) as f32;
+        let norm = 1.0 - (-self.knee).exp();
+        let mut lut = [0u8;256];
+        for v in 1..256 {
+            let x = ((v as f32 - d) / (255.0 - d)).clamp( 0.0, 1.0);
+            let y = ((1.0 - (-self.knee * x).exp()) / norm).powf( self.toe);
+            lut[v] = (255.0 * y).round().clamp( 1.0, 255.0) as u8;
+        }
+        lut
+    }
+
+    /// a VRT for the RGB raster `src_ds` (at `src_path`) that applies this correction
+    pub fn vrt_xml (&self, src_ds: &Dataset, src_path: &Path)->Result<String> {
+        let (w, h) = src_ds.raster_size();
+        let gt = src_ds.geo_transform()?;
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let src = esc( &src_path.display().to_string());
+        let mut xml = format!("<VRTDataset rasterXSize=\"{w}\" rasterYSize=\"{h}\">\n  <SRS>{}</SRS>\n  <GeoTransform>{}, {}, {}, {}, {}, {}</GeoTransform>\n",
+                              esc( &src_ds.projection()), gt[0], gt[1], gt[2], gt[3], gt[4], gt[5]);
+        for (c, ci) in ["Red", "Green", "Blue"].iter().enumerate() {
+            let lut: Vec<String> = self.lut(c).iter().enumerate().map( |(i,v)| format!("{i}:{v}")).collect();
+            xml.push_str( &format!("  <VRTRasterBand dataType=\"Byte\" band=\"{}\">\n    <NoDataValue>0</NoDataValue>\n    <ColorInterp>{ci}</ColorInterp>\n    <ComplexSource>\n      <SourceFilename relativeToVRT=\"0\">{src}</SourceFilename>\n      <SourceBand>{}</SourceBand>\n      <NODATA>0</NODATA>\n      <LUT>{}</LUT>\n    </ComplexSource>\n  </VRTRasterBand>\n",
+                                   c+1, c+1, lut.join(",")));
+        }
+        xml.push_str( "</VRTDataset>\n");
+        Ok(xml)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +212,8 @@ pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, o
     let (quality, threads) = (opts.quality, opts.gdal_threads);
     let res = {
         let (src_path, tmp_path) = (src_path.clone(), tmp_path.clone());
-        tokio::task::spawn_blocking( move || convert_rgb_tile( &src_path, &tmp_path, quality, threads)).await
+        let tone = src.tone;
+        tokio::task::spawn_blocking( move || convert_rgb_tile( &src_path, &tmp_path, quality, threads, tone.as_ref())).await
     };
     let _ = fs::remove_file( &src_path);
 
@@ -179,14 +227,27 @@ pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, o
     }
 }
 
-/// convert a RGB (8 bit, nodata=0) GeoTIFF into a lossy WEBP compressed RGBA COG with internal overviews. The alpha
-/// band is derived from the nodata value, which is then removed. This is a blocking function
-pub fn convert_rgb_tile (src: &Path, dst: &Path, quality: u8, threads: usize)->Result<()> {
-    let src_ds = Dataset::open( src)?;
+/// convert a RGB (8 bit, nodata=0) raster into a lossy WEBP compressed RGBA COG with internal overviews, applying the
+/// optional tone correction. The alpha band is derived from the nodata value, which is then removed. This is a
+/// blocking function
+pub fn convert_rgb_tile (src: &Path, dst: &Path, quality: u8, threads: usize, tone: Option<&ToneCorrection>)->Result<()> {
+    let mut src_ds = Dataset::open( src)?;
+    let vrt_path = src.with_extension("vrt");
+    if let Some(tone) = tone {
+        fs::write( &vrt_path, tone.vrt_xml( &src_ds, src)?)?;
+        src_ds = Dataset::open( &vrt_path)?;
+    }
+    let res = translate_rgba( &src_ds, dst, quality, threads);
+    drop( src_ds);
+    if tone.is_some() { let _ = fs::remove_file( &vrt_path); }
+    res
+}
+
+fn translate_rgba (src_ds: &Dataset, dst: &Path, quality: u8, threads: usize)->Result<()> {
     let quality = format!("QUALITY={}", quality.clamp(1,100));
     let threads = format!("NUM_THREADS={}", threads.max(1));
 
-    translate( &src_ds, dst, &[
+    translate( src_ds, dst, &[
         "-of", "COG", "-co", "COMPRESS=WEBP", "-co", &quality, "-co", &threads, "-co", "OVERVIEW_RESAMPLING=AVERAGE",
         "-b", "1", "-b", "2", "-b", "3", "-b", "mask", "-colorinterp", "red,green,blue,alpha", "-a_nodata", "none"
     ])?;

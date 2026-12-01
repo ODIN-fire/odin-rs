@@ -220,7 +220,7 @@ impl_actor! { match msg for Actor<HrrrMonitor,HrrrMonitorMsg> as
 }
 
 run_actor_system!( actor_system => {
-    let pre_hmon = PreActorHandle::new( &actor_system, "monitor", 8);
+    let pre_hmon = PreActorHandle::new( &actor_system, "monitor");
 
     let hrrr_config: HrrrConfig = load_config( "hrrr_conus-1.ron")?;
     let schedules: HrrrSchedules = get_hrrr_schedules( &hrrr_config, ARGS.statistic_schedules).await?;

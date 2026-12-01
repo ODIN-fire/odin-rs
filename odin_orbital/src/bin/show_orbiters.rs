@@ -35,7 +35,7 @@ define_cli! { ARGS [about="show data given orbital satellites"] =
 
 run_actor_system!( actor_system => {
     // we need to pre-instantiate a server handle since it is used as input for the other actors
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     // spawn a shared store actor so that we can share areas of interest with other users
     let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;

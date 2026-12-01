@@ -22,7 +22,7 @@ pub use crate::{
     SysMsgReceiver, SysMsg, DefaultReceiveAction, FromSysMsg, Identifiable,
     _Start_, _Ping_, _Timer_, _Exec_, _Pause_, _Resume_, _Terminate_,
     OdinActorError, OdinActorResult,
-    DEFAULT_CHANNEL_BOUNDS,
+    DEFAULT_CHANNEL_BOUNDS, ActorConfig, actor_config, default_channel_bounds, server_channel_bounds,
     define_actor_msg_set, match_actor_msg, cont, stop, term, impl_actor, spawn_actor, spawn_pre_actor, spawn_dyn_actor,
     DataAction, DataMutAction, DataRefAction, DataRefMutAction, BiDataAction, BiDataRefAction, DynDataAction, DynDataRefAction, DynDataActionList, DynDataRefActionList,
     no_data_action, no_dataref_action, no_bi_data_action, no_bi_dataref_action,

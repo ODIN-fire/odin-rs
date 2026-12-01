@@ -25,6 +25,7 @@ use gdal;
 
 use odin_build;
 use odin_common::{fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, NO_HEADERS}, BoundingBox};
+use odin_common::net::ApiKey;
 use crate::{
     CACHE_DIR, get_values_for_ds_positions, get_driver_name_for_extension, csl_string_list, create_wh_image_from_ds,
     Dataset, SpatialRef, CslStringList,
@@ -41,7 +42,8 @@ use crate::{
 #[derive(Deserialize,Debug)]
 pub enum GeoDs {
     File { layers: HashMap<String,EnvPathBuf> },
-    Server { url: String, app_key: Option<String> }
+    /// a `serve_geods` server. `app_key` is sent as bearer token (required if the server is protected by `access` keys)
+    Server { url: String, #[serde(default)] app_key: Option<ApiKey> }
 }
 
 impl GeoDs {
@@ -50,7 +52,7 @@ impl GeoDs {
     pub async fn get_values (&self, layer: &str, no_data: Option<f64>, srs: &GeoDsSrs, locations: &mut [(f64,f64)]) -> Result<Vec<f64>> {
         match self {
             GeoDs::Server{url,app_key} => {
-                let ak = app_key.as_ref().map(|k| k.as_str());
+                let ak = app_key.as_ref();
                 request_values( url.as_str(), ak, layer, no_data, srs, locations).await
             }
             GeoDs::File{layers} => {
@@ -67,7 +69,7 @@ impl GeoDs {
     {
         match self {
             GeoDs::Server{url,app_key} => {
-                let ak = app_key.as_ref().map(|k| k.as_str());
+                let ak = app_key.as_ref();
                 request_res_file(url, ak, layer, bbox, srs, res_x, res_y, no_data, img_type, file_path).await
             }
             GeoDs::File{layers} => {
@@ -84,7 +86,7 @@ impl GeoDs {
     {
         match self {
             GeoDs::Server{url,app_key} => {
-                let ak = app_key.as_ref().map(|k| k.as_str());
+                let ak = app_key.as_ref();
                 request_wh_file(url, ak, layer, bbox, srs, w, h, no_data, img_type, file_path).await
             }
             GeoDs::File{layers} => {
@@ -98,14 +100,14 @@ impl GeoDs {
     //.. possibly more to follow
 }
 
-async fn request_values (base_url: &str, app_key: Option<&str>, layer: &str, no_data: Option<f64>, srs: &GeoDsSrs, pts: &[(f64,f64)]) -> Result<Vec<f64>> {
+async fn request_values (base_url: &str, app_key: Option<&ApiKey>, layer: &str, no_data: Option<f64>, srs: &GeoDsSrs, pts: &[(f64,f64)]) -> Result<Vec<f64>> {
     let url = match no_data {
         Some(no_data_value) => format!("{base_url}/GetValues?epsg={}&nodata={}&layer={}", srs.epsg(), no_data_value,layer),
         None => format!("{base_url}/GetValues?epsg={}&layer={}", srs.epsg(), layer)
     };
 
     let client = Client::new();
-    let values: Vec<f64> = odin_common::net::post_json_query( &client, &url, pts).await?;
+    let values: Vec<f64> = odin_common::net::post_json_query_with_key( &client, &url, app_key, pts).await?;
 
     Ok(values)
 }
@@ -176,7 +178,7 @@ pub fn read_res_file<P,Q> (
 
 /// send request to a GeoDs server
 async fn request_res_file <P> (
-    base_url: &str, app_key: Option<&str>,
+    base_url: &str, app_key: Option<&ApiKey>,
     layer: &str,
     bbox: &BoundingBox<f64>,
     srs: GeoDsSrs,
@@ -201,7 +203,7 @@ async fn request_res_file <P> (
 
 
         let client = reqwest::Client::new();
-        download_url( &client, &url, NO_HEADERS, file_path).await?;
+        download_url( &client, &url, Some( &odin_common::net::api_key_headers( app_key)), file_path).await?;
         // we could check here if the length is > 0
 
     } else {
@@ -247,7 +249,7 @@ pub fn read_wh_file<P,Q> (
 
 /// send request to a GeoDs server
 async fn request_wh_file <P> (
-    base_url: &str, app_key: Option<&str>,
+    base_url: &str, app_key: Option<&ApiKey>,
     layer: &str,
     bbox: &BoundingBox<f64>,
     srs: GeoDsSrs,
@@ -271,7 +273,7 @@ async fn request_wh_file <P> (
         };
 
         let client = reqwest::Client::new();
-        download_url( &client, &url, NO_HEADERS, file_path).await?;
+        download_url( &client, &url, Some( &odin_common::net::api_key_headers( app_key)), file_path).await?;
         // we could check here if the length is > 0
 
     } else {

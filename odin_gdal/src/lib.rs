@@ -147,6 +147,36 @@ pub fn apply_gdal_config (config: &GdalConfig) {
     }
 }
 
+/// set a GDAL configuration option that only applies to (virtual) file paths starting with `path_prefix`, e.g.
+/// `set_path_option( "/vsis3/sentinel-s2-l1c/", "AWS_NO_SIGN_REQUEST", "YES")`. This is preferable to global config
+/// options if different remote sources need different settings (e.g. credentials or regions)
+pub fn set_path_option (path_prefix: &str, key: &str, value: &str)->Result<()> {
+    let c_prefix = CString::new( path_prefix)?;
+    let c_key = CString::new( key)?;
+    let c_value = CString::new( value)?;
+    unsafe { gdal_sys::VSISetPathSpecificOption( c_prefix.as_ptr(), c_key.as_ptr(), c_value.as_ptr()); }
+    Ok(())
+}
+
+/// enable and reset the GDAL network statistics for /vsicurl/, /vsis3/ etc. (process global)
+pub fn reset_network_stats ()->Result<()> {
+    gdal::config::set_config_option( "CPL_VSIL_NETWORK_STATS_ENABLED", "YES")?;
+    unsafe { gdal_sys::VSINetworkStatsReset(); }
+    Ok(())
+}
+
+/// the GDAL network statistics as JSON string (see `VSINetworkStatsGetAsSerializedJSON`). Requires a prior
+/// [`reset_network_stats`] call to enable statistics
+pub fn get_network_stats ()->String {
+    unsafe {
+        let p = gdal_sys::VSINetworkStatsGetAsSerializedJSON( null_mut());
+        if p.is_null() { return String::new() }
+        let s = CStr::from_ptr( p).to_string_lossy().into_owned();
+        gdal_sys::VSIFree( p as *mut c_void);
+        s
+    }
+}
+
 #[constructor(0)]
 extern "C" fn _initialize_gdal() {
     gdal::config::set_error_handler(no_error_output);

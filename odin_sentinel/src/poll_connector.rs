@@ -127,6 +127,8 @@ impl PollConnection {
         let http_client = get_http_client()?;
 
         let mut sentinel_store = SentinelStore::new();
+
+        // note that we don't get past this line if the Delphire server rejects our queries
         sentinel_store.fetch_from_config( &http_client, &config).await?; // retrieve all records we need - this can take some time
 
         let latest_recs = sentinel_store.latest_records();

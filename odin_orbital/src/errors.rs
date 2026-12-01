@@ -32,6 +32,9 @@ pub enum OdinOrbitalError {
     #[error("http error {0}")]
     HttpError( #[from] odin_common::net::OdinNetError),
 
+    #[error("http request error {0}")]
+    ReqwestError( #[from] reqwest::Error),
+
     #[error("gdal error {0}")]
     GdalError( #[from] odin_gdal::errors::OdinGdalError),
 

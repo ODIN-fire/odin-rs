@@ -19,7 +19,7 @@ use odin_goesr::{GoesrService, actor::spawn_goesr_hotspot_actors};
  
 run_actor_system!( actor_system => {
 
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     let sat_configs = vec![ "goes_18.ron", "goes_19.ron" ];
     let sats = spawn_goesr_hotspot_actors( &mut actor_system, pre_server.to_actor_handle(), &sat_configs, "fdcc")?;

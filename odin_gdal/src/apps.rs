@@ -24,7 +24,8 @@ use gdal_sys::{
     GDALDatasetH,
     GDALTranslate, GDALTranslateOptionsNew, GDALTranslateOptionsFree,
     GDALWarp, GDALWarpAppOptionsNew, GDALWarpAppOptionsFree,
-    GDALTileIndex, GDALTileIndexOptionsNew, GDALTileIndexOptionsFree
+    GDALTileIndex, GDALTileIndexOptionsNew, GDALTileIndexOptionsFree,
+    GDALRasterize, GDALRasterizeOptionsNew, GDALRasterizeOptionsFree
 };
 use crate::errors::{Result, OdinGdalError, last_gdal_error, misc_error, reset_last_gdal_error};
 
@@ -106,5 +107,23 @@ pub fn tile_index (dst: impl AsRef<Path>, srcs: &[&str], args: &[&str])->Result<
         let h_ds = GDALTileIndex( c_dst.as_ptr(), p_srcs.len() as c_int, p_srcs.as_ptr(), opts, &mut usage_error);
         GDALTileIndexOptionsFree( opts);
         check_result( "gdaltindex", h_ds, usage_error)
+    }
+}
+
+/// `gdal_rasterize` equivalent - burn the vector features of `src` into a new raster dataset `dst` (args have to
+/// specify the target size or resolution, e.g. `&["-a", "BIOME_NUM", "-te", .., "-ts", .., "-ot", "Byte"]`).
+/// Returns the (open) target dataset
+pub fn rasterize (src: &Dataset, dst: impl AsRef<Path>, args: &[&str])->Result<Dataset> {
+    let csl = to_csl( args)?;
+    let c_dst = path_cstring( dst.as_ref())?;
+    let mut usage_error: c_int = 0;
+    reset_last_gdal_error();
+
+    unsafe {
+        let opts = GDALRasterizeOptionsNew( csl.as_ptr() as *mut *mut c_char, ptr::null_mut());
+        if opts.is_null() { return Err( misc_error( format!("invalid gdal_rasterize options {args:?}: {}", last_gdal_error()))) }
+        let h_ds = GDALRasterize( c_dst.as_ptr(), ptr::null_mut(), src.c_dataset(), opts, &mut usage_error);
+        GDALRasterizeOptionsFree( opts);
+        check_result( "gdal_rasterize", h_ds, usage_error)
     }
 }

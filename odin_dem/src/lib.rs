@@ -23,7 +23,7 @@ use odin_gdal::{
     warp::SimpleWarpBuilder,
 };
 pub use odin_gdal::warp::ResampleAlg; // so that clients don't need to depend on odin_gdal
-use odin_common::{fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, NO_HEADERS}, BoundingBox};
+use odin_common::{fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, api_key_headers, post_json_query_with_key, ApiKey, NO_HEADERS}, BoundingBox};
 use odin_build::define_load_config;
 
 pub mod errors;
@@ -273,7 +273,7 @@ pub fn get_res_dem<P> (bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: 
 }
 
 
-pub async fn query_res_dem (base_url: &str, bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: f64, alg: ResampleAlg, img_type: DemImgType, file_path: &PathBuf) -> Result<()>  {
+pub async fn query_res_dem (base_url: &str, api_key: Option<&ApiKey>, bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: f64, alg: ResampleAlg, img_type: DemImgType, file_path: &PathBuf) -> Result<()>  {
     if !file_path.exists() {
         let url = format!("{}/GetResDem?crs=EPSG:{}&bbox={:.0},{:.0},{:.0},{:.0}&res_x={}&res_y={}&resample={}&format=image/tif",
             base_url, srs.epsg(),
@@ -281,7 +281,7 @@ pub async fn query_res_dem (base_url: &str, bbox: &BoundingBox<f64>, srs: DemSRS
             res_x, res_y, alg.name()
         );
         let client = reqwest::Client::new();
-        download_url( &client, &url, NO_HEADERS, &file_path).await?;
+        download_url( &client, &url, Some( &api_key_headers( api_key)), &file_path).await?;
         // we could check here if the length is > 0
 
     } else {
@@ -309,23 +309,23 @@ pub fn check_dem_file (path: &Path)->Result<()> {
     }
 }
 
-pub async fn query_dem_heights (base_url: &str, no_data: Option<f64>, pts: &[(f64,f64)]) -> Result<Vec<f64>> {
+pub async fn query_dem_heights (base_url: &str, api_key: Option<&ApiKey>, no_data: Option<f64>, pts: &[(f64,f64)]) -> Result<Vec<f64>> {
     let url = match no_data {
         Some(no_data_value) => format!("{base_url}/GetHeights?no_data={no_data_value}"),
         None => format!("{base_url}/GetHeights")
     };
 
     let client = reqwest::Client::new();
-    let heights: Vec<f64> = odin_common::net::post_json_query( &client, &url, pts).await?;
+    let heights: Vec<f64> = post_json_query_with_key( &client, &url, api_key, pts).await?;
 
     Ok(heights)
 }
 
 /// compute terrain intersections for the given rays on a remote `serve_dem` server (see `RayIntersections` route)
-pub async fn query_ray_intersections (base_url: &str, queries: &[RayQuery]) -> Result<Vec<Option<RayHit>>> {
+pub async fn query_ray_intersections (base_url: &str, api_key: Option<&ApiKey>, queries: &[RayQuery]) -> Result<Vec<Option<RayHit>>> {
     let url = format!("{base_url}/RayIntersections");
     let client = reqwest::Client::new();
-    let hits: Vec<Option<RayHit>> = odin_common::net::post_json_query( &client, &url, queries).await?;
+    let hits: Vec<Option<RayHit>> = post_json_query_with_key( &client, &url, api_key, queries).await?;
     Ok(hits)
 }
 
@@ -334,23 +334,33 @@ pub async fn query_ray_intersections (base_url: &str, queries: &[RayQuery]) -> R
 #[derive(Debug,Serialize,Deserialize,Clone)]
 pub enum DemSource {
     Server(String), // get DEM from URL - this has to be a serve_dem
+    ProtectedServer(String,ApiKey), // get DEM from a serve_dem with access key protection (key is sent as bearer token)
     File(EnvPathBuf) // get DEM from local (VRT) file
 }
 
 impl DemSource {
+    /// (url, optional access key) if this is a server source
+    pub fn server (&self)->Option<(&str,Option<&ApiKey>)> {
+        match self {
+            DemSource::Server(url) => Some( (url.as_str(), None)),
+            DemSource::ProtectedServer(url,key) => Some( (url.as_str(), Some(key))),
+            DemSource::File(_) => None
+        }
+    }
+
     /// check if this source is usable (local files exist). Failures are configuration errors that are reported on the
     /// console. Clients should call this when they are initialized so that config errors are reported early
     pub fn check (&self)->Result<()> {
         match self {
-            DemSource::Server(_) => Ok(()),
+            DemSource::Server(_) | DemSource::ProtectedServer(..) => Ok(()),
             DemSource::File(path) => check_dem_file( &path.0)
         }
     }
 
     pub async fn get_heights (&self, no_data: Option<f64>, locations: &[(f64,f64)]) -> Result<Vec<f64>> {
         match self {
-            DemSource::Server(url) => {
-                query_dem_heights( url.as_str(), no_data, locations).await
+            DemSource::Server(url) | DemSource::ProtectedServer(url,_) => {
+                query_dem_heights( url.as_str(), self.server().and_then( |s| s.1), no_data, locations).await
             }
             DemSource::File(path) => {
                 get_dem_heights( &path, no_data, locations)
@@ -361,7 +371,7 @@ impl DemSource {
     /// a short, filename compatible identifier of this source that can be used to name cached files
     pub fn cache_tag (&self)->String {
         let s = match self {
-            DemSource::Server(url) => url.split("://").last().unwrap_or(url).to_string(),
+            DemSource::Server(url) | DemSource::ProtectedServer(url,_) => url.split("://").last().unwrap_or(url).to_string(),
             DemSource::File(path) => fs::basename( path).map( |s| s.to_string()).unwrap_or_else( || path.to_string_lossy().to_string())
         };
         s.chars().map( |c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' }).collect()
@@ -372,8 +382,8 @@ impl DemSource {
     /// geographic SRS (which is the case for our VRTs) since rays are computed on the native DEM grid (see `blockcache`)
     pub async fn ray_intersections (&self, queries: &[RayQuery]) -> Result<Vec<Option<RayHit>>> {
         match self {
-            DemSource::Server(url) => {
-                query_ray_intersections( url.as_str(), queries).await
+            DemSource::Server(url) | DemSource::ProtectedServer(url,_) => {
+                query_ray_intersections( url.as_str(), self.server().and_then( |s| s.1), queries).await
             }
             DemSource::File(path) => { // this might have to read DEM blocks - don't block the async runtime
                 let (path, queries) = (path.0.clone(), queries.to_vec());
@@ -385,8 +395,8 @@ impl DemSource {
 
     pub async fn get_res_dem (&self, bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: f64, alg: ResampleAlg, img_type: DemImgType, file_path: &PathBuf) -> Result<()>  {
         match self {
-            DemSource::Server(base_url) => {
-                query_res_dem(base_url, bbox, srs, res_x, res_y, alg, img_type, file_path).await
+            DemSource::Server(base_url) | DemSource::ProtectedServer(base_url,_) => {
+                query_res_dem(base_url, self.server().and_then( |s| s.1), bbox, srs, res_x, res_y, alg, img_type, file_path).await
             }
             DemSource::File(vrt_file) => {
                 get_res_dem( bbox, srs, res_x, res_y, alg, img_type, vrt_file, file_path)

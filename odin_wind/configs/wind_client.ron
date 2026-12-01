@@ -4,7 +4,8 @@ WindServerClientConfig (
     ws_uri: "ws://localhost:9010/wind/ws",
     file_uri: "http://localhost:9010/wind/wind-data",
 
-    access_token: "my-super-secret-access-token",
+    // optional access key if the WindServer is protected (`access` in its ServerConfig), see `edge_keys` tool
+    //api_key: Some("odin_<id>_<secret>"),
 
     max_forecasts: 18, // max number of forecasts to keep for each region (in ringbuffer)
 )

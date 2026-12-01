@@ -23,14 +23,16 @@
 //!
 //! Tiles are usually available 3-7 hours after acquisition.
 
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 use chrono::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
 use crate::{
     Overpass,
-    copernicus::{TileKdTree, get_swath_tiles, load_kdtree},
+    copernicus::{TileKdTree, get_swath_tiles, get_swath_tiles_with_margin, load_kdtree},
     errors::{Result, OdinOrbitalError, op_failed},
-    mosaic::MosaicTileSource,
+    mosaic::{MosaicTileSource, ToneCorrection},
+    sentinel2_l1c::{band, estimate_dark_values, get_cdse_overpass_tiles, AwsL1cSource, L1cSource},
     mosaic_actor::MosaicSource,
     stac::{StacItem, StacSearch, search_items}
 };
@@ -87,7 +89,7 @@ pub fn nodata_percentage (item: &StacItem)->f64 {
 /// mosaic sources (TCI assets) for the given STAC items. Items without TCI assets are ignored
 pub fn tci_sources (items: &[StacItem])->Vec<MosaicTileSource> {
     items.iter().filter_map( |item| {
-        item.asset_href( TCI_ASSET).map( |url| MosaicTileSource { id: item.id.clone(), url: url.to_string() })
+        item.asset_href( TCI_ASSET).map( |url| MosaicTileSource { id: item.id.clone(), url: url.to_string(), tone: None })
     }).collect()
 }
 
@@ -140,5 +142,88 @@ impl MosaicSource for Sentinel2MosaicSource {
     async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<MosaicTileSource>> {
         let items = get_overpass_items( client, overpass, bbox).await?;
         Ok( tci_sources( &items))
+    }
+}
+
+/// swath margin (km) for tile prediction if the CDSE catalog is not available
+pub const SWATH_MARGIN_KM: f64 = 30.0;
+
+/// the [`MosaicSource`] for Sentinel-2 true color mosaics from Level-1C `TCI.jp2` tiles (the default). Since L1C is
+/// not atmospherically corrected we apply a [`ToneCorrection`] whose haze values are estimated once per overpass from
+/// the previews of all tiles available at the first import (so that tiles of a mosaic are consistent). Tiles are
+/// discovered through the public CDSE catalog (fallback: swath prediction) and retrieved from the AWS L1C bucket
+pub struct Sentinel2L1cMosaicSource {
+    kdtree: TileKdTree,
+    l1c: Arc<dyn L1cSource>,
+    tones: Mutex<HashMap<String,ToneCorrection>>, // mosaic name -> tone correction
+}
+
+impl Sentinel2L1cMosaicSource {
+    pub fn new ()->Result<Self> {
+        let kdtree = load_kdtree().map_err( |e| op_failed!("failed to load Sentinel-2 tile kd-tree: {e}"))?;
+        let l1c: Arc<dyn L1cSource> = Arc::new( AwsL1cSource::new()?);
+        Ok( Sentinel2L1cMosaicSource { kdtree, l1c, tones: Mutex::new( HashMap::new()) })
+    }
+
+    /// overpass haze values: per channel minimum of the preview dark values of all tiles
+    async fn estimate_tone (&self, client: &Client, tiles: &[crate::sentinel2_l1c::L1cTile])->Option<ToneCorrection> {
+        let futs: Vec<_> = tiles.iter().map( |t| async move {
+            let data = self.l1c.download_band( client, t, band::PREVIEW).await.ok()?;
+            let t = t.clone();
+            tokio::task::spawn_blocking( move || estimate_dark_values( &t, data)).await.ok()?.ok()?
+        }).collect();
+        let darks: Vec<[u8;3]> = futures::future::join_all( futs).await.into_iter().flatten().collect();
+        if darks.is_empty() { return None }
+        let mut dark = [255u8;3];
+        for d in &darks { for c in 0..3 { dark[c] = dark[c].min( d[c]) } }
+        Some( ToneCorrection::new( dark))
+    }
+}
+
+#[async_trait]
+impl MosaicSource for Sentinel2L1cMosaicSource {
+    fn name (&self)->&str { "sentinel2" }
+
+    fn handles (&self, sat_id: u32)->bool { platform_for_sat_id( sat_id).is_some() }
+
+    fn has_data (&self, overpass: &Overpass)->bool { overpass.is_descending() }
+
+    fn mosaic_name (&self, overpass: &Overpass)->String { mosaic_name( overpass) }
+
+    fn mosaic_title (&self, overpass: &Overpass)->String {
+        format!("{} true color {}", sat_prefix( overpass.sat_id), overpass.start.format("%Y-%m-%d %H:%MZ"))
+    }
+
+    fn res_m (&self)->f64 { TCI_RES_M }
+
+    fn expected_tiles (&self, overpass: &Overpass, bbox: Option<[f64;4]>)->Option<usize> {
+        let n = get_swath_tiles( &self.kdtree, overpass, bbox, EXPECTED_TILES_STEP_KM).len();
+        if n > 0 { Some(n) } else { None }
+    }
+
+    async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<MosaicTileSource>> {
+        let tile_ids = match get_cdse_overpass_tiles( client, overpass, bbox).await {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => return Ok( Vec::new()),
+            Err(e) => {
+                eprintln!("CDSE catalog query failed ({e}), using swath prediction");
+                get_swath_tiles_with_margin( &self.kdtree, overpass, bbox, EXPECTED_TILES_STEP_KM, SWATH_MARGIN_KM)
+            }
+        };
+        let tiles = self.l1c.get_tiles( client, overpass, &tile_ids).await?;
+        if tiles.is_empty() { return Ok( Vec::new()) }
+
+        let name = mosaic_name( overpass);
+        let tone = { self.tones.lock().unwrap().get( &name).cloned() };
+        let tone = match tone {
+            Some(tone) => Some(tone),
+            None => {
+                let tone = self.estimate_tone( client, &tiles).await;
+                if let Some(t) = &tone { self.tones.lock().unwrap().insert( name, *t); }
+                tone
+            }
+        };
+
+        Ok( tiles.iter().filter_map( |t| self.l1c.band_url( t, band::TCI).map( |url| MosaicTileSource { id: t.id(), url, tone })).collect())
     }
 }

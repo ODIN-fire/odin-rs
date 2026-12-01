@@ -34,6 +34,8 @@ pub use odin_common::net::ServerAddr;
 
 pub mod prelude;
 pub mod spa;
+pub mod delta_edge;
+pub mod access;
 pub mod ui_service;
 pub mod code_service;
 
@@ -61,6 +63,12 @@ pub struct ServerConfig {
     /// optional user authentication/authorization. If not set (default) all resources are publicly accessible
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub auth: Option<odin_common::auth::AuthConfig>,
+
+    /// optional static access key protection for dedicated (edge) servers that are accessed by other servers. If set
+    /// all routes require an `Authorization: Bearer <key>` header with a valid key (see [`access`]). Not supported
+    /// by `SpaServer` (which uses `auth`)
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub access: Option<access::AccessConfig>,
 }
 
 impl ServerConfig {
@@ -96,47 +104,67 @@ fn build_ok_response (content_type: &str, encoding: Option<&str>, bytes: Bytes)-
     builder.body( Body::from(bytes)).unwrap()
 }
 
-/// spawn the server task. If the configured host name resolves to several addresses (e.g. the mDNS/bonjour name of
-/// the local machine) the server listens on all of them (see [`ServerAddr::bind_addrs`]). Addresses that cannot be bound
-/// are reported but only fail the server if none of them can be bound
-pub fn spawn_server_task (config: &ServerConfig, router: Router) -> JoinHandle<()> {
-    let bind_addrs = config.sock_addr.bind_addrs().to_vec();
-    let tls = config.tls.clone();
+/// bind the configured server address(es) and spawn the server task. If the configured host name resolves to several
+/// addresses (e.g. the mDNS/bonjour name of the local machine) the server listens on all of them (see
+/// [`ServerAddr::bind_addrs`]). Addresses that cannot be bound are reported but only fail the server if none of them can
+/// be bound.
+/// Binding and TLS initialization happen before the task is spawned, i.e. errors (such as a port that is already in use)
+/// are returned to the caller, which can then terminate the application.
+/// If the config has an `access` section the key store is loaded (errors are returned) and all routes are protected
+pub async fn spawn_server_task (config: &ServerConfig, router: Router) -> OdinServerResult<JoinHandle<()>> {
+    let tls_config = if let Some(tls) = &config.tls {
+        let cert_path = strings::env_expand( &tls.cert_path);
+        let key_path = strings::env_expand( &tls.key_path);
+        let rustls_config = RustlsConfig::from_pem_file( PathBuf::from(&cert_path), PathBuf::from(&key_path)).await
+            .map_err( |e| op_failed( format!("invalid TLS config (cert: {cert_path}, key: {key_path}): {e}")))?;
+        Some( rustls_config)
+    } else {
+        None
+    };
 
-    tokio::spawn( async move {
-        let tls_config = if let Some(tls) = &tls {
-            let cert_path = strings::env_expand( &tls.cert_path);
-            let key_path = strings::env_expand( &tls.key_path);
-            Some( RustlsConfig::from_pem_file(PathBuf::from(cert_path), PathBuf::from(key_path)).await.unwrap())
-        } else {
-            None
-        };
-
-        let mut servers = tokio::task::JoinSet::new();
-        for addr in bind_addrs {
-            let router_svc = router.clone().into_make_service_with_connect_info::<SocketAddr>();
-            match std::net::TcpListener::bind( addr) {
-                Ok(listener) => {
-                    listener.set_nonblocking(true).unwrap();
-                    if let Some(tls_config) = &tls_config {
-                        let tls_config = tls_config.clone();
-                        servers.spawn( async move {
-                            axum_server::from_tcp_rustls( listener, tls_config).unwrap().serve( router_svc).await.unwrap();
-                        });
-                    } else {
-                        servers.spawn( async move {
-                            let listener = tokio::net::TcpListener::from_std( listener).unwrap();
-                            axum::serve( listener, router_svc).await.unwrap();
-                        });
-                    }
-                }
-                Err(e) => eprintln!("failed to bind server address {addr}: {e}")
+    let router = match &config.access {
+        Some(access_config) => {
+            let store = access::KeyStore::open( access_config)?;
+            if config.tls.is_none() && !config.sock_addr.is_loopback() {
+                eprintln!("WARNING: access keys of {} are sent unencrypted (no TLS on non-loopback address)", config.sock_addr);
             }
+            println!("server access requires keys from {:?} ({} keys)", store.path(), store.len());
+            access::protect( router, store)
         }
+        None => router
+    };
 
-        if servers.is_empty() { panic!("server could not bind any address") }
-        servers.join_all().await;
-    })
+    let mut listeners: Vec<(SocketAddr,std::net::TcpListener)> = Vec::new();
+    for addr in config.sock_addr.bind_addrs() {
+        match std::net::TcpListener::bind( addr) {
+            Ok(listener) => {
+                listener.set_nonblocking(true)?;
+                listeners.push( (*addr, listener));
+            }
+            Err(e) => eprintln!("failed to bind server address {addr}: {e}")
+        }
+    }
+    if listeners.is_empty() {
+        return Err( op_failed( format!("server could not bind any address of {}", config.sock_addr)))
+    }
+
+    let mut servers = tokio::task::JoinSet::new();
+    for (addr, listener) in listeners {
+        let router_svc = router.clone().into_make_service_with_connect_info::<SocketAddr>();
+        if let Some(tls_config) = &tls_config {
+            let server = axum_server::from_tcp_rustls( listener, tls_config.clone())?;
+            servers.spawn( async move {
+                if let Err(e) = server.serve( router_svc).await { eprintln!("server on {addr} failed: {e}") }
+            });
+        } else {
+            let listener = tokio::net::TcpListener::from_std( listener)?;
+            servers.spawn( async move {
+                if let Err(e) = axum::serve( listener, router_svc).await { eprintln!("server on {addr} failed: {e}") }
+            });
+        }
+    }
+
+    Ok( tokio::spawn( async move { servers.join_all().await; }))
 }
 
 //--- handler utility functions

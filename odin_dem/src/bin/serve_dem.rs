@@ -139,8 +139,8 @@ async fn main () -> Result<()> {
         spawn_cache_cleanup_task( cache_dir.clone(), dem_config.max_cache);
     }
 
+    let server_task = spawn_server_task( &srv_config, router).await?;
     println!("serving WMS DEM on {}", srv_config.url());
-    let server_task = spawn_server_task( &srv_config, router);
     Ok( server_task.await? )
 }
 

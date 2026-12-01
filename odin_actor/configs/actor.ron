@@ -1,0 +1,7 @@
+// general actor system settings (loaded automatically, built-in defaults are used if this file is missing)
+ActorConfig(
+    channel_bounds: 16,         // default bounds of actor channels
+    server_channel_bounds: 64,  // default bounds of server actor channels (SpaServer etc.)
+    terminate_timeout: "5s",    // max time for actors to process _Terminate_ before they are aborted
+    shutdown_timeout: "5s",     // max time to wait for remaining blocking tasks before the process exits
+)

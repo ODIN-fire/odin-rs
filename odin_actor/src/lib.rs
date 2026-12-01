@@ -26,7 +26,11 @@ use trait_set::trait_set;
 
 pub mod prelude;
 
+/// built-in channel bounds. Use [`default_channel_bounds()`] to get the configured value
 pub const DEFAULT_CHANNEL_BOUNDS: usize = 16;
+
+pub mod config;
+pub use config::{ActorConfig, actor_config, default_channel_bounds, server_channel_bounds};
 
 pub mod tokio_rt;
 

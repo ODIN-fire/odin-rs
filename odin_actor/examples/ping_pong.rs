@@ -60,7 +60,7 @@ impl_actor! { match msg for Actor<Ponger<P>,PongerMsg> where P: MsgReceiver<Pong
 async fn main ()->Result<()> {
     let mut actor_system = ActorSystem::new("main");
 
-    let pre_hpong = PreActorHandle::new( &actor_system, "ponger", 8);
+    let pre_hpong = PreActorHandle::new( &actor_system, "ponger");
     let hping = spawn_actor!( actor_system, "pinger", Pinger{ponger: pre_hpong.to_actor_handle()})?;
     let hpong = spawn_pre_actor!( actor_system, pre_hpong, Ponger{pinger: hping})?;
 

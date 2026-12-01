@@ -150,11 +150,17 @@ pub async fn post_query<'a,I> (client: &Client, url: &str, headers: Option<I>, p
 }
 
 pub async fn post_json_query<T,U> (client: &Client, url: &str, data: T) -> Result<U> where T: Serialize, U: for<'a> Deserialize<'a> {
+    post_json_query_with_key( client, url, None, data).await
+}
+
+/// POST JSON query with optional [`ApiKey`] (bearer token)
+pub async fn post_json_query_with_key<T,U> (client: &Client, url: &str, api_key: Option<&ApiKey>, data: T) -> Result<U> where T: Serialize, U: for<'a> Deserialize<'a> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
     let req = client.post( url)
         .headers( headers)
+        .with_api_key( api_key)
         .json( &data);
 
     let mut response = req.send().await?;
@@ -464,3 +470,74 @@ impl<'de> Deserialize<'de> for ServerAddr {
 }
 
 /* #endregion ServerAddr */
+
+/* #region ApiKey ****************************************************************************************************/
+
+/// a static access key (app key) that is sent as `Authorization: Bearer <key>` header to protected (edge) servers.
+/// ODIN keys have the format `odin_<id>_<secret>`. To avoid leaking secrets in config dumps or error messages the
+/// `Debug` and `Display` implementations only show the key id (or nothing for non-ODIN keys).
+/// Deserialized keys support environment variable expansion (e.g. `"{S2_EDGE_KEY}"`)
+#[derive(Clone,PartialEq,Eq)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn new (key: impl ToString)->Self { ApiKey( key.to_string()) }
+
+    /// the full key (including the secret) - only use this to create request headers
+    pub fn as_secret_str (&self)->&str { &self.0 }
+
+    /// the (non-secret) key id if this is an ODIN key (`odin_<id>_<secret>`)
+    pub fn id (&self)->Option<&str> {
+        let mut parts = self.0.splitn( 3, '_');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("odin"), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some(id),
+            _ => None
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt (&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!( f, "ApiKey({})", self.id().unwrap_or("…"))
+    }
+}
+
+impl std::fmt::Display for ApiKey {
+    fn fmt (&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!( f, "{}", self.id().unwrap_or("…"))
+    }
+}
+
+impl Serialize for ApiKey {
+    fn serialize<S> (&self, serializer: S)->std::result::Result<S::Ok, S::Error> where S: serde::Serializer {
+        serializer.serialize_str( &self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiKey {
+    fn deserialize<D> (deserializer: D)->std::result::Result<Self, D::Error> where D: serde::Deserializer<'de> {
+        let s = String::deserialize( deserializer)?;
+        let key = crate::strings::env_expand( &s);
+        if key.is_empty() { return Err( serde::de::Error::custom( "empty api key (undefined environment variable?)")) }
+        Ok( ApiKey( key))
+    }
+}
+
+/// (header-name, header-value) list for functions that take explicit header lists (e.g. [`get_file`], [`download_url`])
+pub fn api_key_headers (api_key: Option<&ApiKey>)->Vec<(String,String)> {
+    match api_key {
+        Some(key) => vec![ ("Authorization".to_string(), format!("Bearer {}", key.as_secret_str())) ],
+        None => Vec::new()
+    }
+}
+
+/// add an optional [`ApiKey`] as bearer token to a request
+pub trait WithApiKey {
+    fn with_api_key (self, key: Option<&ApiKey>)->Self;
+}
+
+impl WithApiKey for reqwest::RequestBuilder {
+    fn with_api_key (self, key: Option<&ApiKey>)->Self {
+        match key { Some(key) => self.bearer_auth( key.as_secret_str()), None => self }
+    }
+}

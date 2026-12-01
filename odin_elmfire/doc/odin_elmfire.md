@@ -483,7 +483,7 @@ use odin_server::prelude::*;
 use odin_elmfire::{ElmfireService, actor::{ElmfireActor,ElmfireActorMsg, server_update_action, server_remove_action}, load_config};
 
 run_actor_system!( actor_system => {
-    let pre_fire = PreActorHandle::new( &actor_system, "elmfire", 8);
+    let pre_fire = PreActorHandle::new( &actor_system, "elmfire");
 
     let hserver = spawn_actor!( actor_system, "server",
         SpaServer::new(

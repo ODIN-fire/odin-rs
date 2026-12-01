@@ -26,7 +26,7 @@ use odin_wind::{
 };
 
 run_actor_system!( actor_system => {
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     // spawn a shared store actor - the JS module only allows forecast region requests for shared GeoRects
     let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;

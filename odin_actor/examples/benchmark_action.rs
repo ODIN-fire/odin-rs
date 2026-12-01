@@ -125,7 +125,7 @@ async fn main()->Result<()> {
 
     let mut actor_system = ActorSystem::new("benchmark_action");
 
-    let pre_prov = PreActorHandle::new(&actor_system, "provider",8);
+    let pre_prov = PreActorHandle::new( &actor_system, "provider");
     let cli = spawn_actor!( actor_system, "client", Client::new(max_rounds, pre_prov.to_actor_handle()))?;
 
     let prov = spawn_pre_actor!( actor_system, pre_prov, Provider::new( 

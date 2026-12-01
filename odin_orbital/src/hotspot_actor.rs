@@ -42,16 +42,14 @@ use crate::{
     overpass_service::{OverpassSat, OrbitalOverpassService},
     mosaic_actor::{MosaicOverpasses, MosaicSource, MosaicStore, MosaicUpdate, OrbitalMosaicActor, OrbitalMosaicActorMsg, OrbitalMosaicConfig},
     mosaic_service::{OrbitalMosaic, OrbitalMosaicService},
-    sentinel2::Sentinel2MosaicSource,
+    sentinel2::Sentinel2L1cMosaicSource,
+    sentinel2_hotspots::{Sentinel2HotspotConfig, Sentinel2HotspotImporter},
+    edge_hotspots::EdgeHotspotImporter,
     load_config, save_retrieved_hotspots_to, tle_store::SpaceTrackTleStore,
     CompletedOverpass, HotspotImporter, HotspotList, OrbitalSatelliteInfo, Overpass
 };
 
-/// how long we retry to retrieve hotspots for the last completed overpass after its first scheduled download
-const MAX_RETRY_DURATION: TimeDelta = TimeDelta::minutes(60);
-
-/// interval between retries
-const RETRY_INTERVAL: TimeDelta = TimeDelta::minutes(10);
+// retry interval and max retry duration are defined by the HotspotImporter (default 10min/60min)
 
 /// we don't retry if the next overpass ends within this time (its retrieval will also cover the last one)
 const NEXT_OVERPASS_THRESHOLD: TimeDelta = TimeDelta::minutes(30);
@@ -161,20 +159,30 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
 
     /// when should we try to retrieve hotspots for the last completed overpass (if at all)
     fn get_next_schedule (&self, now: DateTime<Utc>)->Option<DateTime<Utc>> {
-        let last = self.data.completed.back()?;
-        if last.data.is_some() { return None } // we already have data for the last completed overpass
-        if self.importer.last_reported() >= last.overpass.end { return None } // we got newer data but none for this overpass
+        if self.importer.covers_previous_overpasses() {
+            self.get_next_overpass_schedule( self.data.completed.back()?, now)
+        } else { // each overpass is retrieved separately - check all that are not complete yet
+            self.data.completed.iter().filter_map( |co| self.get_next_overpass_schedule( co, now)).min()
+        }
+    }
 
-        let t_first = self.importer.get_download_schedule( last.overpass.end);
+    /// when should we try to retrieve hotspots for the given completed overpass (if at all)
+    fn get_next_overpass_schedule (&self, cop: &CompletedOverpass<HotspotList>, now: DateTime<Utc>)->Option<DateTime<Utc>> {
+        if self.importer.is_complete( cop) { return None } // we already have (all) data for this overpass
+        if self.importer.last_reported() >= cop.overpass.end { return None } // we got newer data but none for this overpass
+
+        let t_first = self.importer.get_download_schedule( cop.overpass.end);
         if now < t_first { return Some(t_first) } // first download not yet due
         if self.last_retrieval.map( |t| t < t_first).unwrap_or(true) { return Some(now) } // first download overdue
 
         // retries
-        if now - t_first > MAX_RETRY_DURATION { return None } // give up
-        if let Some(next) = self.upcoming.front() {
-            if next.end - now < NEXT_OVERPASS_THRESHOLD { return None } // the next retrieval will cover it
+        if now - t_first > self.importer.max_retry_duration() { return None } // give up
+        if self.importer.covers_previous_overpasses() {
+            if let Some(next) = self.upcoming.front() {
+                if next.end - now < NEXT_OVERPASS_THRESHOLD { return None } // the next retrieval will cover it
+            }
         }
-        Some( now + RETRY_INTERVAL)
+        Some( now + self.importer.retry_interval())
     }
 
     fn schedule_next_retrieval (&mut self, hself: ActorHandle<OrbitalHotspotActorMsg>) {
@@ -194,7 +202,12 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
     async fn retrieve_data (&mut self, hself: ActorHandle<OrbitalHotspotActorMsg>)->Result<()> {
         self.retrieval_job = None;
 
-        if self.data.completed.back().map( |co| co.data.is_none()).unwrap_or(false) {
+        let incomplete = if self.importer.covers_previous_overpasses() {
+            self.data.completed.back().map( |co| !self.importer.is_complete( co)).unwrap_or(false)
+        } else {
+            self.data.completed.iter().any( |co| !self.importer.is_complete( co))
+        };
+        if incomplete {
             self.last_retrieval = Some( datetime::utc_now());
             match self.importer.import_hotspots( 1, &mut self.data.completed).await {
                 Ok(retrieved) => {
@@ -312,7 +325,7 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
     //--- the (multi-satellite) mosaic actor
     let mosaic: Option<OrbitalMosaic> = match mosaic_config {
         Some(config) => {
-            let source = Sentinel2MosaicSource::new().map_err( |e| {
+            let source = Sentinel2L1cMosaicSource::new().map_err( |e| {
                 eprintln!("ERROR: cannot create Sentinel-2 mosaic source: {e}"); e
             })?;
             if sat_infos.iter().any( |si| source.handles( si.sat_id)) {
@@ -337,6 +350,28 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
             "OLI" => {
                 let importer = OliHotspotImporter::new( firms_config.clone(), sat_info.clone(), cache_dir.clone());
                 Some( spawn_hotspot_actor( actor_system, &hserver, sat_info.clone(), importer)?)
+            }
+            "MSI" => { // Sentinel-2 - we compute hotspots ourselves from L1C tiles, or import them from an edge server
+                match load_config::<Sentinel2HotspotConfig>( "sentinel2_hotspots.ron") {
+                    Ok(config) => match config.edge.clone() {
+                        Some(edge) => {
+                            println!("{} hotspots are imported from delta edge server {}", sat_info.name, edge.url);
+                            let importer = EdgeHotspotImporter::new( edge, sat_info.clone(), config.initial_delay, config.poll_interval, config.max_poll_duration);
+                            Some( spawn_hotspot_actor( actor_system, &hserver, sat_info.clone(), importer)?)
+                        }
+                        None => match Sentinel2HotspotImporter::new( config, sat_info.clone()) {
+                            Ok(importer) => Some( spawn_hotspot_actor( actor_system, &hserver, sat_info.clone(), importer)?),
+                            Err(e) => {
+                                odin_common::report_config_error( format!("no {} hotspots: Sentinel-2 detection data missing: {e}", sat_info.name));
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        odin_common::report_config_error( format!("no {} hotspots: invalid or missing sentinel2_hotspots.ron config: {e}", sat_info.name));
+                        None
+                    }
+                }
             }
             _ => None // no hotspot import for this instrument
         };

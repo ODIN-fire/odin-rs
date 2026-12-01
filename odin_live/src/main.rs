@@ -49,8 +49,8 @@ use odin_server::ServerConfig;
 run_actor_system!( actor_system => {
     odin_scrub::start_scrubber( odin_scrub::load_config("scrub.ron")?)?; // run cache cleanup background thread
 
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
-    let pre_hrrr = PreActorHandle::new( &actor_system, "hrrr", 8);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
+    let pre_hrrr = PreActorHandle::new( &actor_system, "hrrr");
 
     let svc_list = SpaServiceList::new();
 

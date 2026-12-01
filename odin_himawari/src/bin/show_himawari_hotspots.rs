@@ -23,7 +23,7 @@ use odin_himawari::{
 
 run_actor_system!( actor_system => {
 
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
     let config: Arc<HimawariConfig> = Arc::new( odin_himawari::load_config("himawari.ron")?);
     let himawari = spawn_actor!( actor_system, "himawari", HimawariHotspotActor::new(

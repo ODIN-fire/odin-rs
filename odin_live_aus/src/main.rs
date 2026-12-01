@@ -36,9 +36,9 @@ use odin_bushfire::{Bushfire, BushfireService, BushfireStore, actor::{BushfireAc
 run_actor_system!( actor_system => {
     odin_scrub::start_scrubber( odin_scrub::load_config("scrub.ron")?)?; // run cache cleanup background thread
 
-    let pre_server = PreActorHandle::new( &actor_system, "server", 64);
-    let pre_wx = PreActorHandle::new( &actor_system, "wx", 8);
-    let pre_fire = PreActorHandle::new( &actor_system, "bushfires", 8);
+    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
+    let pre_wx = PreActorHandle::new( &actor_system, "wx");
+    let pre_fire = PreActorHandle::new( &actor_system, "bushfires");
 
     let svc_list = SpaServiceList::new();
 
