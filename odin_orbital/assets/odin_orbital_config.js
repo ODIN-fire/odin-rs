@@ -16,7 +16,7 @@ export const config = {
     // display filter for hotspots of high resolution instruments (Landsat, Sentinel-2) that have a 'cluster' (size) attribute.
     // Isolated pixels of these instruments are mostly reflections - their main use is fire perimeters of larger fires
     cluster: {
-        sizes: [1, 2, 3, 4, 5, 10], // selectable minimum cluster sizes (1: show all pixels)
+        sizes: [1, 2, 3, 4, 5, 10, 15, 20], // selectable minimum cluster sizes (1: show all pixels)
         minSize: 3,                 // default minimum cluster size of displayed hotspots
     },
     checkInterval: 60000, // check for completed overpasses once per minute
@@ -28,11 +28,11 @@ export const config = {
         { "hours": 48, "color": Cesium.Color.fromCssColorString("#80404080") }
     ],
     bright: {
-        value: 310, 
+        value: 310,
         color: Cesium.Color.fromCssColorString('#ffff00')
     },
     frp: {
-        value: 10, 
+        value: 10,
         color: Cesium.Color.fromCssColorString('#000000')
     },
     pixelSize: 4,
@@ -44,7 +44,7 @@ export const config = {
     regionColor:Cesium.Color.fromCssColorString("#00ffffff"),
     font: "bold 14px monospace",
     swathDC: new Cesium.DistanceDisplayCondition(  150000, Number.MAX_VALUE),
-    smallFootprintLength: 100, // minimal footprint width/height (in meters) for which we always display points  
+    smallFootprintLength: 100, // minimal footprint width/height (in meters) for which we always display points
     smallFootprintDist: 15000, // below this we don't show points for small footprints
     footprintDist: 100000 // above this we only show points, no areas
   };

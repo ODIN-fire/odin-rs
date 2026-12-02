@@ -17,6 +17,7 @@ GoesrGlmActorConfig(
     fed_window: "5m",           // FED accumulation window (NOAA uses 1min and 5min)
     fed_cell_deg: 0.02,         // FED grid cell size (~2km). Note that clients use a single image texture (< 4096 pixels)
     nadir_pixel_km: 8.0,        // GLM pixel size at nadir for event footprints (grows to ~14km at the edge)
+    fed_smooth_km: 2.5,         // Gaussian smoothing (sigma) of published FED frames to avoid blocky GLM pixels (0: none)
     fed_update_interval: "2m",  // publish interval of FED frames
     max_frames: 15,             // FED frames kept per satellite (for loops)
 

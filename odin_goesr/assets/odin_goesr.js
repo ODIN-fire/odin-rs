@@ -99,7 +99,10 @@ var glmFollowLatest = config.glm.followLatest;
 var glmFedOpacity = config.glm.fedOpacity;
 var glmFlashFadeMin = config.glm.flashFadeMin;
 var isUpdatingGlm = false;
-var glmFedLut = buildFedLut( config.glm.fedColors);
+var glmFedLuts = { // per pixel value encoding of FED frames (see odin_goesr::glm)
+    linear: buildFedLut( config.glm.fedColors, v => v),
+    sqrt16: buildFedLut( config.glm.fedColors, v => (v/16) * (v/16)),
+};
 
 createIcon();
 createWindow();
@@ -1025,8 +1028,8 @@ function initGlmViews() {
         { name: "FED", tip: "show flash extent density", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( s.showFed, toggleGlmFed) },
         { name: "flash", tip: "show flashes", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( s.showFlashes, toggleGlmFlashes) },
         ui.listItemSpacerColumn(0.5),
-        { name: "FED time", width: "8rem", attrs: ["fixed", "alignRight"], map: s => s.shownFrame ? util.toLocalMDHMString( s.shownFrame.date) : "-" },
-        { name: "flashes", tip: "displayed flashes", width: "4rem", attrs: ["fixed", "alignRight"], map: s => s.showFlashes ? s.flashes.length : "-" },
+        { name: "FED time", tip: "time of displayed or (if none) latest FED frame", width: "8rem", attrs: ["fixed", "alignRight"], map: s => glmSatFedTime( s) },
+        { name: "flashes", tip: "flashes within fade time (displayed or announced)", width: "4rem", attrs: ["fixed", "alignRight"], map: s => glmSatFlashCount( s) },
     ]);
 
     ui.setListItemDisplayColumns( glmFrameView, ["fit", "header"], [
@@ -1059,6 +1062,20 @@ function getGlmSat (satId, name) {
     return s;
 }
 
+// FED time column - the displayed frame or (if there is none) the latest available frame
+function glmSatFedTime (s) {
+    let f = s.shownFrame || s.frames[0];
+    return f ? util.toLocalMDHMString( f.date) : "-";
+}
+
+// flashes column - the displayed flashes or (if not displayed) the flashes of the announced batches within fade time.
+// This does not require to retrieve the batch files
+function glmSatFlashCount (s) {
+    if (s.showFlashes) return s.flashes.length;
+    let tMin = glmNow() - glmFlashFadeMin * 60000;
+    return s.batches.reduce( (acc, b) => (b.date >= tMin) ? acc + b.nFlashes : acc, 0);
+}
+
 function glmFileUrl (file) { return `${config.glm.url}/${file}`; }
 
 // { satellites: [{satId,name}], fedFrames: [frame..], flashBatches: [batch..] } (oldest first), sent for each (re-)connect
@@ -1089,6 +1106,7 @@ function handleGlmFedFrame (msg) {
         setGlmFrameItems();
         if (glmFollowLatest) showLatestGlmFrames();
     }
+    ui.updateListItems( glmSatView); // FED time is shown even if FED is not displayed
 }
 
 // { added: batch, removed: [file..] }
@@ -1099,6 +1117,7 @@ function handleGlmFlashBatch (msg) {
     s.batches.unshift( msg.added);
     msg.removed.forEach( f => s.loaded.delete( f));
     if (s.showFlashes) loadGlmFlashBatches( s);
+    else ui.updateListItems( glmSatView); // flash count is shown even if flashes are not displayed
 }
 
 //--- FED frames
@@ -1203,13 +1222,14 @@ function toggleGlmFed (event) {
     updateGlmViews();
 }
 
-// map 8bit flash counts to RGBA
-function buildFedLut (colors) {
+// map 8bit encoded flash counts to RGBA
+function buildFedLut (colors, decode) {
     let lut = new Uint8ClampedArray( 256 * 4); // 0 is transparent
     let cs = colors.map( ([v,c]) => [v, Cesium.Color.fromCssColorString( c)]).sort( (a,b) => a[0] - b[0]);
     for (let i = 1; i < 256; i++) {
         let c = undefined;
-        cs.forEach( ([v,clr]) => { if (i >= v) c = clr; });
+        let count = decode(i);
+        cs.forEach( ([v,clr]) => { if (count >= v) c = clr; });
         if (c) {
             lut[i*4] = Math.round( c.red * 255);
             lut[i*4+1] = Math.round( c.green * 255);
@@ -1220,29 +1240,81 @@ function buildFedLut (colors) {
     return lut;
 }
 
-// retrieve the greyscale PNG of a frame and colorize it (cached as data URL for loops)
+// max texture size we use for colorized FED images
+function maxFedImageSize() {
+    let max = config.glm.fedMaxImageSize || 4096;
+    let gpuMax = Cesium.ContextLimits?.maximumTextureSize;
+    return (gpuMax > 0) ? Math.min( max, gpuMax) : max;
+}
+
+// retrieve the greyscale PNG of a frame, crop it to the area with data, upsample the values with bilinear interpolation
+// and colorize the result. Colorizing interpolated values gives smooth color boundaries without increasing the download
+// size. The result (data URL and its rectangle) is cached in the frame for loops. Returns undefined if there is no data
 async function getFedImageUrl (frame) {
-    if (frame._dataUrl) return frame._dataUrl;
+    if (frame._dataUrl !== undefined) return frame._dataUrl;
 
     let img = new Image();
     img.src = glmFileUrl( frame.file);
     await img.decode();
+    let [iw, ih] = [img.width, img.height];
+
+    // find the bounds of non-zero cells
+    let srcCanvas = document.createElement( "canvas");
+    srcCanvas.width = iw;
+    srcCanvas.height = ih;
+    let srcCtx = srcCanvas.getContext( "2d", { willReadFrequently: true });
+    srcCtx.drawImage( img, 0, 0);
+    let src = srcCtx.getImageData( 0, 0, iw, ih).data;
+    let x0 = iw, x1 = -1, y0 = ih, y1 = -1;
+    for (let y = 0; y < ih; y++) {
+        let row = y * iw * 4;
+        for (let x = 0; x < iw; x++) {
+            if (src[row + x*4] > 0) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                y1 = y;
+            }
+        }
+    }
+    if (x1 < 0) { // no data
+        frame._dataUrl = null;
+        return null;
+    }
+
+    let pad = 2; // zero cells around data so that interpolation fades out
+    x0 = Math.max( 0, x0 - pad); x1 = Math.min( iw-1, x1 + pad);
+    y0 = Math.max( 0, y0 - pad); y1 = Math.min( ih-1, y1 + pad);
+    let [sw, sh] = [x1 - x0 + 1, y1 - y0 + 1];
+
+    let maxSize = maxFedImageSize();
+    let f = Math.max( 1, Math.min( config.glm.fedUpsample || 1, Math.floor( maxSize / sw), Math.floor( maxSize / sh)));
+    let [dw, dh] = [sw * f, sh * f];
 
     let canvas = document.createElement( "canvas");
-    canvas.width = img.width;
-    canvas.height = img.height;
+    canvas.width = dw;
+    canvas.height = dh;
     let ctx = canvas.getContext( "2d", { willReadFrequently: true });
-    ctx.drawImage( img, 0, 0);
-    let imgData = ctx.getImageData( 0, 0, img.width, img.height);
+    ctx.imageSmoothingEnabled = (f > 1);
+    ctx.imageSmoothingQuality = "low"; // bilinear - avoid overshoot of higher order filters
+    ctx.drawImage( srcCanvas, x0, y0, sw, sh, 0, 0, dw, dh);
+
+    let lut = glmFedLuts[frame.encoding] || glmFedLuts.linear;
+    let imgData = ctx.getImageData( 0, 0, dw, dh);
     let d = imgData.data;
     for (let i = 0; i < d.length; i += 4) {
         let j = d[i] * 4; // grey value (r == g == b)
-        d[i] = glmFedLut[j]; d[i+1] = glmFedLut[j+1]; d[i+2] = glmFedLut[j+2]; d[i+3] = glmFedLut[j+3];
+        d[i] = lut[j]; d[i+1] = lut[j+1]; d[i+2] = lut[j+2]; d[i+3] = lut[j+3];
     }
     ctx.putImageData( imgData, 0, 0);
+
+    let [w, s, e, n] = frame.bbox;
+    let dx = (e - w) / iw;
+    let dy = (n - s) / ih;
+    frame._rect = Cesium.Rectangle.fromDegrees( w + x0 * dx, n - (y1 + 1) * dy, w + (x1 + 1) * dx, n - y0 * dy);
     frame._dataUrl = canvas.toDataURL( "image/png");
-    frame._width = img.width;
-    frame._height = img.height;
+    frame._width = dw;
+    frame._height = dh;
     return frame._dataUrl;
 }
 
@@ -1258,15 +1330,17 @@ function showGlmFrame (s, frame) {
 
     getFedImageUrl( frame).then( url => {
         if (s.shownFrame !== frame) return; // replaced in the meantime
-        let [w, south, e, n] = frame.bbox;
+        if (!url) { // frame without data
+            if (s.fedLayer) { removeImageryLayer( s.fedLayer); s.fedLayer = undefined; odinCesium.requestRender(); }
+            return;
+        }
         let provider = new Cesium.SingleTileImageryProvider({
             url,
-            rectangle: Cesium.Rectangle.fromDegrees( w, south, e, n),
+            rectangle: frame._rect,
             tileWidth: frame._width,
             tileHeight: frame._height,
         });
         let layer = new Cesium.ImageryLayer( provider, { alpha: glmFedOpacity, show: isGoesrVisible });
-        if (!config.glm.fedSmooth) layer.magnificationFilter = Cesium.TextureMagnificationFilter.NEAREST;
 
         odinCesium.imageryReadyPromise.then( () => {
             if (s.shownFrame !== frame) return;
@@ -1399,10 +1473,8 @@ function updateGlmFlashes() {
             changed = true;
         }
     });
-    if (changed) {
-        ui.updateListItems( glmSatView);
-        odinCesium.requestRender();
-    }
+    if (changed) odinCesium.requestRender();
+    ui.updateListItems( glmSatView); // also updates announced flash counts of satellites without displayed flashes
 }
 
 function clearGlmFlashes (s) {

@@ -197,7 +197,7 @@ fn test_fed_png () {
     process_glm_bytes( "glm_test3.nc", bytes, &bbox, true, GLM_NADIR_PIXEL_KM, &mut grid).unwrap();
 
     let path = std::env::temp_dir().join( "odin_glm_test_fed.png");
-    save_u8_png( &path, grid.width, grid.height, grid.to_u8()).unwrap();
+    save_u8_png( &path, grid.width, grid.height, grid.to_smoothed_sqrt_u8( DEFAULT_FED_SMOOTH_KM)).unwrap();
     let ds = odin_gdal::gdal::Dataset::open( &path).unwrap();
     assert_eq!( ds.raster_size(), (grid.width, grid.height));
     let size = std::fs::metadata( &path).unwrap().len();
@@ -207,11 +207,60 @@ fn test_fed_png () {
 }
 
 #[test]
+fn test_smoothed_u8 () {
+    let bbox = GeoRect::from_wsen_degrees( -1.0, -1.0, 1.0, 1.0);
+    let mut grid = FedGrid::new( &bbox, 0.02);
+
+    // no data
+    assert!( grid.to_smoothed_u8( 2.5).iter().all( |v| *v == 0));
+
+    // a single block of 5x5 cells with 100 flashes each
+    for r in 48..53 { for c in 48..53 { grid.counts[r * grid.width + c] = 100; } }
+
+    // no smoothing is the same as to_u8
+    assert_eq!( grid.to_smoothed_u8( 0.0), grid.to_u8());
+
+    let s = grid.to_smoothed_u8( 2.5);
+    let raw_sum: u32 = grid.to_u8().iter().map( |v| *v as u32).sum();
+    let sum: u32 = s.iter().map( |v| *v as u32).sum();
+    let nz = s.iter().filter( |v| **v > 0).count();
+    println!("raw: sum {raw_sum}, 25 cells; smoothed: sum {sum}, {nz} cells, center {}", s[50 * grid.width + 50]);
+
+    assert!( nz > 25);                                               // spread out
+    assert!( (sum as f64 - raw_sum as f64).abs() < 0.05 * raw_sum as f64); // (approximately) mass preserving
+    let center = s[50 * grid.width + 50];
+    assert!( center < 100 && center > 30);                           // peak reduced
+    assert_eq!( s[50 * grid.width + 45], s[50 * grid.width + 55]);  // symmetric (lon)
+    assert_eq!( s[45 * grid.width + 50], s[55 * grid.width + 50]);  // symmetric (lat)
+    assert_eq!( s[0], 0);                                            // far away cells are not touched
+
+    // sqrt encoding
+    let e = grid.to_smoothed_sqrt_u8( 2.5);
+    assert_eq!( e[0], 0);
+    assert_eq!( e[50 * grid.width + 45], e[50 * grid.width + 55]);
+    assert!( (fed_sqrt_decode( e[50 * grid.width + 50]) - center as f32).abs() < 3.0);
+}
+
+#[test]
+fn test_fed_sqrt_encoding () {
+    assert_eq!( fed_sqrt_encode( 0.0), 0);
+    assert_eq!( fed_sqrt_encode( 0.2), 0);
+    assert_eq!( fed_sqrt_encode( 1.0), 16);
+    assert_eq!( fed_sqrt_encode( 4.0), 32);
+    assert_eq!( fed_sqrt_encode( 1000.0), 255);
+    assert!( fed_sqrt_decode( 255) > 250.0);
+    for c in [0.5f32, 1.0, 2.0, 7.3, 64.0, 200.0] {
+        let d = fed_sqrt_decode( fed_sqrt_encode( c));
+        assert!( (d - c).abs() <= 0.1 * c.max(1.0), "{c} -> {d}");
+    }
+}
+
+#[test]
 fn test_store () {
     let t0 = Utc.with_ymd_and_hms( 2026, 12, 2, 3, 0, 0).unwrap();
     let frame = |sat_id: u32, min: i64| {
         let date = t0 + chrono::TimeDelta::minutes(min);
-        GlmFedFrame { sat_id, sat: format!("S{sat_id}"), date, window: 300, n_flashes: 1, max_count: 1, bbox: [0.0,0.0,1.0,1.0],
+        GlmFedFrame { sat_id, sat: format!("S{sat_id}"), date, window: 300, n_flashes: 1, max_count: 1, encoding: FED_ENCODING_SQRT16.into(), bbox: [0.0,0.0,1.0,1.0],
                       file: fed_frame_file_name( &format!("S{sat_id}"), &date), path: Default::default() }
     };
     let batch = |sat_id: u32, min: i64| {
@@ -237,4 +286,8 @@ fn test_store () {
     let v = update.json_value();
     assert_eq!( v["removed"].as_array().unwrap().len(), 2);
     assert_eq!( v["added"]["satId"], 1);
+
+    let update = store.add_fed_frame( frame(1, 20), 3);
+    let v = update.json_value();
+    assert_eq!( v["added"]["encoding"], FED_ENCODING_SQRT16);
 }

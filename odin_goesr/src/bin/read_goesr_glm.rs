@@ -15,14 +15,15 @@
  */
 
 //! read one or more GLM-L2-LCFA NetCDF files, print flash statistics and compute the accumulated Flash Extent Density
-//! (FED) grid, which can be saved as a GeoTIFF for inspection
+//! (FED) grid, which can be saved as a GeoTIFF for inspection or as (smoothed) 8bit greyscale PNG as published by the
+//! GoesrGlmActor
 
 use std::{path::PathBuf, time::Instant};
 use anyhow::{Result, anyhow};
 use clap::Parser;
 
 use odin_common::geo::GeoRect;
-use odin_goesr::glm::{read_glm_file, FedGrid, DEFAULT_FED_CELL_DEG, GLM_NADIR_PIXEL_KM};
+use odin_goesr::glm::{read_glm_file, FedGrid, save_u8_png, DEFAULT_FED_CELL_DEG, DEFAULT_FED_SMOOTH_KM, GLM_NADIR_PIXEL_KM};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "read GOES-R GLM-L2-LCFA files and compute flash extent density")]
@@ -50,6 +51,14 @@ struct Args {
     /// save the accumulated FED grid as GeoTIFF
     #[arg(long)]
     tif: Option<PathBuf>,
+
+    /// save the accumulated FED grid as smoothed, sqrt encoded 8bit greyscale PNG (as published by the GoesrGlmActor)
+    #[arg(long)]
+    png: Option<PathBuf>,
+
+    /// Gaussian smoothing sigma [km] for PNG output (0: no smoothing)
+    #[arg(long, default_value_t = DEFAULT_FED_SMOOTH_KM)]
+    smooth_km: f64,
 
     /// GLM-L2-LCFA NetCDF files
     files: Vec<PathBuf>,
@@ -98,6 +107,14 @@ fn main ()->Result<()> {
     if let Some(path) = &args.tif {
         fed.save_as_geotiff( path)?;
         println!("saved FED grid to {path:?}");
+    }
+
+    if let Some(path) = &args.png {
+        let t0 = Instant::now();
+        let data = fed.to_smoothed_sqrt_u8( args.smooth_km);
+        let t_smooth = t0.elapsed();
+        save_u8_png( path, fed.width, fed.height, data)?;
+        println!("saved FED PNG to {path:?} (smoothing: {t_smooth:?}, size: {} bytes)", std::fs::metadata( path)?.len());
     }
     Ok(())
 }

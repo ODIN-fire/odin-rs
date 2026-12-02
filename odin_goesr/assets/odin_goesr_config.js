@@ -23,12 +23,16 @@ export const config = {
         followLatest: true,    // show (and follow) the newest FED frames
         fedOpacity: 0.7,
         // FED color scale: [min flashes per cell and window, css color]. Cells below the first threshold are transparent,
-        // values are clipped at 255
+        // (smoothed) values are clipped at ~254
         fedColors: [
             [1, "#4d4dff"], [2, "#00a0ff"], [4, "#00e0e0"], [8, "#00e000"], [16, "#ffff00"],
             [32, "#ffa000"], [64, "#ff0000"], [128, "#ff00ff"], [200, "#ffffff"]
         ],
-        fedSmooth: false,      // linear texture interpolation (false shows cell boundaries)
+        // FED frames are cropped to the area with data and upsampled (bilinear interpolation of values) before they are
+        // colorized, which gives smooth color boundaries. The factor is reduced if the image would exceed fedMaxImageSize
+        // pixels (or the GPU max texture size)
+        fedUpsample: 2,
+        fedMaxImageSize: 4096,
 
         flashFadeMin: 10,      // flashes fade out and are removed after this many minutes
         flashRefreshSec: 10,   // interval for updating flash age display

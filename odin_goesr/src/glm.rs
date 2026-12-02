@@ -54,6 +54,11 @@ pub const GLM_MAX_PIXEL_RATIO: f64 = 1.75;
 /// default FED grid cell size [deg] (~2km in latitude, comparable to the 2km ABI fixed grid used by NOAA)
 pub const DEFAULT_FED_CELL_DEG: f64 = 0.02;
 
+/// default Gaussian smoothing sigma [km] of published FED frames
+pub const DEFAULT_FED_SMOOTH_KM: f64 = 2.5;
+
+const KM_PER_DEG: f64 = 111.195;
+
 const EARTH_RADIUS_KM: f64 = 6371.0;
 const GEO_HEIGHT_KM: f64 = 35786.0;
 
@@ -374,7 +379,7 @@ impl FedGrid {
     // returns true if any cell was incremented
     fn add_event (&mut self, lat: f64, lon: f64, sub_lon: f64, nadir_km: f64, serial: u32)->bool {
         let size_km = glm_pixel_size_km( lat, lon, sub_lon, nadir_km);
-        let dlat = 0.5 * size_km / 111.195;
+        let dlat = 0.5 * size_km / KM_PER_DEG;
         let dlon = dlat / lat.to_radians().cos().max(0.01);
 
         // cells whose center is inside of the footprint square
@@ -434,6 +439,124 @@ impl FedGrid {
     pub fn to_u8 (&self)->Vec<u8> {
         self.counts.iter().map( |c| (*c).min(255) as u8).collect()
     }
+
+    /// the Gaussian smoothed counts (rounded and clipped to 255, row 0 is north). This is used for display purposes
+    /// to remove the blocky appearance of the GLM pixel footprints. `sigma_km` <= 0 returns the unsmoothed counts.
+    /// Only the area around non-zero cells is processed
+    pub fn to_smoothed_u8 (&self, sigma_km: f64)->Vec<u8> {
+        self.to_smoothed_u8_with( sigma_km, |v| v.round().min(255.0) as u8)
+    }
+
+    /// the Gaussian smoothed counts encoded with [`fed_sqrt_encode`], which has sub-flash resolution for low counts.
+    /// This is the format of published FED frames (smoothed counts are interpolated by clients, and integer
+    /// quantization would show as steps at low color thresholds)
+    pub fn to_smoothed_sqrt_u8 (&self, sigma_km: f64)->Vec<u8> {
+        self.to_smoothed_u8_with( sigma_km, fed_sqrt_encode)
+    }
+
+    /// Gaussian smoothed counts with explicit encoding of (smoothed) count values into u8 (0.0 has to map to 0)
+    pub fn to_smoothed_u8_with (&self, sigma_km: f64, encode: impl Fn(f32)->u8)->Vec<u8> {
+        if !(sigma_km > 0.0) { return self.counts.iter().map( |c| encode( *c as f32)).collect() }
+
+        let (w, h) = (self.width, self.height);
+        let mut out = vec![0u8; w * h];
+
+        // bounds of non-zero cells
+        let (mut r0, mut r1, mut c0, mut c1) = (usize::MAX, 0, usize::MAX, 0);
+        for r in 0..h {
+            let row = &self.counts[r*w..(r+1)*w];
+            if let Some(a) = row.iter().position( |c| *c > 0) {
+                let b = row.iter().rposition( |c| *c > 0).unwrap();
+                r0 = r0.min(r); r1 = r; c0 = c0.min(a); c1 = c1.max(b);
+            }
+        }
+        if r0 == usize::MAX { return out } // no data
+
+        let sigma_lat = sigma_km / KM_PER_DEG / self.cell_deg; // [cells]
+        let row_lat = |r: usize| self.north - (r as f64 + 0.5) * self.cell_deg;
+        let cos_lat = |r: usize| row_lat(r).to_radians().cos().max(0.01);
+
+        // horizontal pass over the rows with data (longitude sigma depends on row latitude)
+        let rx_max = (r0..=r1).map( |r| gaussian_radius( sigma_lat / cos_lat(r))).max().unwrap_or(1);
+        let ca = c0.saturating_sub( rx_max);
+        let cb = (c1 + rx_max).min( w - 1);
+        let tw = cb - ca + 1;
+        let th = r1 - r0 + 1;
+        let mut tmp = vec![0f32; tw * th];
+
+        for r in r0..=r1 {
+            let src = &self.counts[r*w..(r+1)*w];
+            if src[c0..=c1].iter().all( |c| *c == 0) { continue }
+            let k = gaussian_kernel( sigma_lat / cos_lat(r));
+            let rk = (k.len() / 2) as isize;
+            let dst = &mut tmp[(r-r0)*tw..(r-r0+1)*tw];
+            for c in c0..=c1 {
+                let v = src[c];
+                if v == 0 { continue }
+                let v = v as f32;
+                for (i, kv) in k.iter().enumerate() {
+                    let cc = c as isize + i as isize - rk;
+                    if cc >= ca as isize && cc <= cb as isize { dst[cc as usize - ca] += v * kv; }
+                }
+            }
+        }
+
+        // vertical pass into the output rows (fixed latitude sigma)
+        let k = gaussian_kernel( sigma_lat);
+        let rk = k.len() / 2;
+        let ra = r0.saturating_sub( rk);
+        let rb = (r1 + rk).min( h - 1);
+        let mut acc = vec![0f32; tw];
+        for r in ra..=rb {
+            acc.fill(0.0);
+            for (i, kv) in k.iter().enumerate() {
+                let rs = r as isize + i as isize - rk as isize;
+                if rs < r0 as isize || rs > r1 as isize { continue }
+                let src = &tmp[(rs as usize - r0)*tw..(rs as usize - r0 + 1)*tw];
+                for (a, s) in acc.iter_mut().zip( src) { *a += s * kv; }
+            }
+            let dst = &mut out[r*w + ca..r*w + cb + 1];
+            for (d, a) in dst.iter_mut().zip( &acc) { *d = encode( *a); }
+        }
+
+        out
+    }
+}
+
+/// encoding name of [`fed_sqrt_encode`] pixel values in published FED frames
+pub const FED_ENCODING_SQRT16: &str = "sqrt16";
+
+/// scale factor of the square root encoding of FED counts in published frames
+pub const FED_SQRT_SCALE: f32 = 16.0;
+
+/// smoothed counts below this value are encoded as 0 (they are well below meaningful color thresholds and the smoothing
+/// tails would otherwise significantly increase the PNG size)
+pub const FED_MIN_ENCODED_COUNT: f32 = 0.25;
+
+/// encode a (smoothed) FED count as `round(16 * sqrt(count))`, clipped to 255. This has a resolution of 1/16 flash
+/// around 1 flash and covers counts up to ~254. Clients decode with `count = (v / 16)²`. Counts below
+/// [`FED_MIN_ENCODED_COUNT`] are encoded as 0
+pub fn fed_sqrt_encode (count: f32)->u8 {
+    if count < FED_MIN_ENCODED_COUNT { return 0 }
+    (FED_SQRT_SCALE * count.max(0.0).sqrt()).round().min(255.0) as u8
+}
+
+/// inverse of [`fed_sqrt_encode`]
+pub fn fed_sqrt_decode (v: u8)->f32 {
+    let x = v as f32 / FED_SQRT_SCALE;
+    x * x
+}
+
+fn gaussian_radius (sigma: f64)->usize { (3.0 * sigma).ceil().max(1.0) as usize }
+
+/// normalized 1D Gaussian kernel with 3 sigma radius
+fn gaussian_kernel (sigma: f64)->Vec<f32> {
+    let r = gaussian_radius( sigma) as isize;
+    let s = sigma.max(1e-3);
+    let mut k: Vec<f32> = (-r..=r).map( |i| (-0.5 * (i as f64 / s).powi(2)).exp() as f32).collect();
+    let sum: f32 = k.iter().sum();
+    k.iter_mut().for_each( |v| *v /= sum);
+    k
 }
 
 /// save 8bit greyscale cell values (row 0 is north) as PNG
@@ -503,6 +626,10 @@ pub struct GoesrGlmActorConfig {
     #[serde(default="default_nadir_pixel_km")]
     pub nadir_pixel_km: f64,
 
+    /// Gaussian smoothing (sigma) [km] of published FED frames to avoid blocky GLM pixel footprints (0: no smoothing)
+    #[serde(default="default_fed_smooth_km")]
+    pub fed_smooth_km: f64,
+
     /// interval at which we publish new FED frames
     #[serde(deserialize_with="deserialize_duration")]
     pub fed_update_interval: Duration,
@@ -520,12 +647,13 @@ pub struct GoesrGlmActorConfig {
 }
 
 fn default_nadir_pixel_km ()->f64 { GLM_NADIR_PIXEL_KM }
+fn default_fed_smooth_km ()->f64 { DEFAULT_FED_SMOOTH_KM }
 
 /* #endregion config */
 
 /* #region store *****************************************************************************************************/
 
-/// a published FED frame (PNG with 8bit flash counts per cell, row 0 is north)
+/// a published FED frame (PNG with 8bit encoded and smoothed flash counts per cell, row 0 is north)
 #[derive(Serialize,Debug,Clone)]
 #[serde(rename_all="camelCase")]
 pub struct GlmFedFrame {
@@ -535,7 +663,8 @@ pub struct GlmFedFrame {
     pub date: DateTime<Utc>, // end of accumulation window
     pub window: u64,         // accumulation window [sec]
     pub n_flashes: usize,
-    pub max_count: u16,      // max flashes per cell (can be > 255)
+    pub max_count: u16,      // max flashes per (unsmoothed) cell (can be > 255)
+    pub encoding: String,    // pixel value encoding: "sqrt16" (count = (v/16)²) or "linear" (count = v)
     pub bbox: [f64;4],       // west, south, east, north of the grid [deg]
     pub file: String,
     #[serde(skip)]
@@ -726,6 +855,7 @@ impl<I,U> GoesrGlmActor<I,U> where I: DataRefAction<GlmStore>, U: DataRefAction<
         let cfg = self.config.clone();
         if cfg.satellites.is_empty() { return Err( misc_error("no GLM satellites configured")) }
         if !(cfg.fed_cell_deg > 0.0) { return Err( misc_error( format!("invalid fed_cell_deg {}", cfg.fed_cell_deg))) }
+        if !(cfg.fed_smooth_km >= 0.0) { return Err( misc_error( format!("invalid fed_smooth_km {}", cfg.fed_smooth_km))) }
 
         // we don't persist published files - they are re-created from the init_duration S3 files
         let _ = std::fs::remove_dir_all( &self.file_dir);
@@ -770,7 +900,7 @@ impl<I,U> GoesrGlmActor<I,U> where I: DataRefAction<GlmStore>, U: DataRefAction<
         let st = &mut self.sats[sat];
         let Some(end) = st.files.back().map( |f| f.end) else { return };
         if st.last_frame == Some(end) { return } // nothing new
-        let Some(grid) = &mut self.grid else { return };
+        let Some(mut grid) = self.grid.take() else { return };
 
         let window_start = end - TimeDelta::from_std( cfg.fed_window).unwrap_or_default();
         grid.clear();
@@ -785,13 +915,25 @@ impl<I,U> GoesrGlmActor<I,U> where I: DataRefAction<GlmStore>, U: DataRefAction<
         let sat_name = sat_cfg.name();
         let file = fed_frame_file_name( &sat_name, &end);
         let path = self.file_dir.join( &file);
-        let (width, height, data) = (grid.width, grid.height, grid.to_u8());
         let frame = GlmFedFrame {
             sat_id: sat_cfg.sat_id, sat: sat_name, date: end, window: cfg.fed_window.as_secs(), n_flashes,
-            max_count: grid.max_count(), bbox: [grid.west, grid.south(), grid.east(), grid.north], file, path: path.clone()
+            max_count: grid.max_count(), encoding: FED_ENCODING_SQRT16.to_string(), bbox: [grid.west, grid.south(), grid.east(), grid.north], file, path: path.clone()
         };
 
-        let res = tokio::task::spawn_blocking( move || save_u8_png( &path, width, height, data)).await;
+        // smoothing and PNG encoding are compute intensive - move the grid into a blocking task and get it back
+        let sigma_km = cfg.fed_smooth_km;
+        let res = tokio::task::spawn_blocking( move || {
+            let data = grid.to_smoothed_sqrt_u8( sigma_km);
+            let res = save_u8_png( &path, grid.width, grid.height, data);
+            (grid, res)
+        }).await;
+        let res = match res {
+            Ok((grid, res)) => { self.grid = Some(grid); Ok(res) }
+            Err(e) => { // grid is lost, re-create
+                self.grid = Some( FedGrid::new( &cfg.bbox, cfg.fed_cell_deg));
+                Err(e)
+            }
+        };
         match res {
             Ok(Ok(())) => {
                 debug!("new GLM FED frame {}", frame.file);

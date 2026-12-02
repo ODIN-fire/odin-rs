@@ -55,7 +55,8 @@ The main functions (and general progressions) of this user domain data crate are
   `goesr_geoclr.ron`) and GLM lightning (`--glm <config>`, default `goesr_glm.ron`). `show_goesr_hotspots` only shows
   hotspots, `show_goesr_glm` only shows GLM lightning data
 - `read_goesr_glm` bin - reads GLM-L2-LCFA files, prints flash statistics (`--flashes` lists them) and saves the
-  accumulated FED grid as GeoTIFF (`--tif <path>`)
+  accumulated FED grid as GeoTIFF (`--tif <path>`) or as published (smoothed, sqrt encoded) PNG (`--png <path>`,
+  `--smooth-km <sigma>`)
 - `get_goesr_geoclr` bin - retrieves the products of the most recent (or `--at <time>`) complete scans needed for GeoColor,
   `--compare` lists the sizes of the latest scans for all sectors and sources
 - `render_goesr_geoclr` bin - renders GeoColor GeoTIFFs from retrieved products (native fixed grid, `--lat-lon` or
@@ -76,19 +77,15 @@ show up on S3 ~10-30 sec after their end time. They are read with the GDAL multi
 GLM does not observe ground strike points (it sees the cloud top and does not discriminate between intra-cloud and
 cloud-to-ground flashes). We therefore publish two products:
 
-- **Flash Extent Density** (FED) - the number of flashes whose footprint covers a grid cell within an accumulation window
-  (NOAA uses 1min and 5min windows on the 2km ABI fixed grid). We use a regular lat/lon grid (default 0.02°) within a
-  configured `bbox` and approximate the footprint of each event by a square GLM pixel (8km at nadir, growing with the
-  slant range and view angle, capped at 14km), i.e. we don't need the GLM pixel corner lookup tables used by NOAA. Each
-  flash increments each covered cell once
+- **Flash Extent Density** (FED) - the number of flashes that cover a grid cell within an accumulation window (see
+  [Flash Extent Density](#flash-extent-density-fed) below)
 - **flashes** - energy weighted flash centroids with time, optical radiant energy, area and duration
 
 The `GoesrGlmActor` (config `goesr_glm.ron`) has a download task per satellite that retrieves the files of the last
 `init_duration` and then polls every `poll_interval`. Files are read, filtered (`bbox`, `good_only` quality) and their
 sparse FED contribution is computed in a blocking task (~10ms per file). Every `fed_update_interval` (default 2min) the
-actor accumulates the contributions of the last `fed_window` (default 5min) and publishes a FED frame as 8bit greyscale
-PNG (counts clipped at 255, ~6-20kB for CONUS). Every `flash_update_interval` (default 1min) it publishes the new
-flashes as compact JSON (`[[time,lat,lon,energy_fJ,area_km2,duration_ms],..]`). It keeps `max_frames` frames per
+actor publishes a FED frame of the last `fed_window` (default 5min) as 8bit greyscale PNG (~6-55kB for CONUS). Every
+`flash_update_interval` (default 1min) it publishes the new flashes as compact JSON (`[[time,lat,lon,energy_fJ,area_km2,duration_ms],..]`). It keeps `max_frames` frames per
 satellite and flash batches for `flash_history`. Published files are stored in `<cache>/odin_goesr/glm/` (cleared on
 start) and served by the `GoesrService` as immutable files under `<app>/goesr/glm/<file>`.
 
@@ -105,11 +102,85 @@ let svc_list = svc_list.add( build_service!( => GoesrService::new( hotspot_sats)
 The "lightning" panel lists the satellites with "FED" and "flash" checkboxes (initial values from `fedSats` and
 `flashSats` in `odin_goesr_config.js`) and the FED frames of enabled satellites. At most one frame per satellite is
 displayed: the newest one ("follow latest") or - if a frame is selected - the frames of all enabled satellites that are
-closest to its time (lock step for loops). FED frames are colorized in the browser with the `fedColors` scale and shown
-as single image layer above the base map and GeoColor. Flashes are point primitives with size scaled by area, fill and
-outline colors by optical radiant energy or age (`flashFillBy`, `flashOutlineBy` with `flashEnergyColors` and
+closest to its time (lock step for loops). The "FED time" and "flashes" columns of the satellite list are updated
+from the notifications even if FED or flashes of a satellite are not displayed (showing the latest frame time and the
+number of announced flashes within the fade time). FED frames are shown as single image layer above the base map and
+GeoColor (see below). Flashes are point primitives with size scaled by area, fill and outline colors by optical radiant energy or age (`flashFillBy`, `flashOutlineBy` with `flashEnergyColors` and
 `flashAgeColors`), fading out and removed after `flashFadeMin`. FED opacity and flash fade time can be changed in the
 "display parameters" panel.
+
+### Flash Extent Density (FED)
+
+FED is the number of flashes that illuminated a given area within an accumulation time window (flashes per cell and window).
+A flash consists of many GLM events (pixels that detected an optical pulse), and FED counts each flash only once per
+cell, no matter how many of its events covered that cell. In contrast to flash *centroids* FED therefore shows the
+spatial extent of lightning activity, which is an area attribute: long horizontal flashes (e.g. in stratiform regions
+or anvils) cover large areas with low counts, whereas convective cores show up as compact areas with high counts. FED
+is mostly used to
+
+- identify and track the most active storm regions (FED cores are good indicators of strong updrafts)
+- follow storm evolution (rapid increases of FED indicate intensification)
+- show where lightning - and hence lightning caused fire ignitions - is likely to occur, as regional background
+  information for fire detection products
+
+FED does not show ground strike points. GLM observes optical emissions at the cloud top and cannot discriminate
+between intra-cloud and cloud-to-ground flashes, and its pixels are ~8km at nadir (~10km over CONUS, up to ~14km at
+the edge of the field of view). Precise ground strikes require ground based lightning detection networks.
+
+#### NOAA approach
+
+NOAA's operational GLM gridded products (FED, Minimum Flash Area, Total Optical Energy - see Bruning et al. 2019,
+*Meteorological imagery for the Geostationary Lightning Mapper*, JGR Atmospheres, and the `glmtools` package) are
+computed on the 2km ABI fixed grid (geostationary projection) in 1min intervals, which are accumulated into multi
+minute windows for display (e.g. the 5min FED loops on the STAR GOES image viewer). Event footprints are the exact
+GLM pixel polygons, obtained from pixel corner lookup tables on the lightning ellipsoid. The resulting cell values are
+displayed as is, i.e. they show the blocky shapes of the GLM pixels on the 2km grid.
+
+#### ODIN approach
+
+ODIN is a client-server architecture, i.e. we can make use of balancing import/pre-processing and rendering between
+different tiers. While we want to retain the area shapes of FED we also want to reduce the amount of required
+server computation and server-client bandwidth, plus allow the user to locally adapt the display (e.g. by adjusting
+FED opacity). We therefore chose a modified approach for approximate FED display as shown in the following diagram:
+
+<img class="mono" src="../img/glm-fed.svg" width="90%"/>
+
+Here are the main points of our approach:
+
+1. **footprints** - we use a regular lat/lon grid (`fed_cell_deg`, default 0.02° ~ 2km) within a configured `bbox`
+   and approximate the footprint of each event by a square GLM pixel centered at the event position. The pixel size
+   is computed from the nadir size (`nadir_pixel_km`, default 8km), the slant range and the view angle, capped at
+   1.75 times the nadir size (14km). This does not need the GLM pixel corner lookup tables
+2. **per file FED** - each 20sec GLM file is turned into a sparse list of non-zero cells. Each flash increments
+   each cell whose center is inside of the footprint of at least one of its events once. Since GLM files do not
+   overlap (each flash is reported once, in the file in which it ended) we can simply add file contributions
+3. **window accumulation** - every `fed_update_interval` (default 2min) the server adds the sparse contributions of
+   the files within the last `fed_window` (default 5min). Updates every 20sec are not required since
+   FED is statistical background information for regions, not temporally/spatially precise event information.
+4. **smoothing** - the accumulated grid is smoothed with a Gaussian kernel (`fed_smooth_km` sigma, default 2.5km,
+   longitude sigma adjusted for latitude) to remove the blocky appearance of the GLM pixel lattice. Smoothing (~6ms
+   for CONUS) is only applied around non-zero cells. It reduces peaks slightly (e.g. 182 to 147 flashes per cell in a
+   strong storm) but keeps the extent of active areas
+5. **encoding** - the smoothed values are stored as 8bit greyscale PNG with a square root encoding (`encoding:
+   "sqrt16"`, `count = (v/16)²`, values < 0.25 are 0, counts are clipped at ~254). This has a resolution of 1/16
+   flash around 1 flash, i.e. at the lowest color thresholds where linear 8bit encoding would show steps after
+   interpolation. FED frames are sparse and compress well (~6kB at night, ~55kB for an active CONUS afternoon)
+6. **notification** - the server only sends small websocket notices with the PNG file name, clients retrieve the
+   (immutable, cacheable) PNG only for satellites for which the user requested FED display
+7. **interpolation and colors** - the browser crops the PNG to the area with data, upsamples the encoded values by
+   `fedUpsample` (default 2, bilinear, limited by `fedMaxImageSize` and the GPU texture size), and only then maps
+   them to colors with the `fedColors` scale. Applying color thresholds to interpolated values gives smooth color
+   boundaries at ~1km display resolution without increasing the download size, which emulates a 2km FED cell
+   resolution while still indicating that FED is an area attribute
+
+The main differences to NOAA products are the approximated (square) pixel footprints, the lat/lon grid and the
+smoothing. Our FED values are therefore comparable but not identical to NOAA FED, and are intended for display
+(situational awareness), not for quantitative analysis.
+
+Our FED approach also serves as a general example of how to approximate significantly more expensive contour
+generation and display for sparse data sets (GeoJSON contours for typical storms could easily require 50-100x 
+more storage/bandwidth and cause compute/memory spikes). We might therefore refactor the code at some point to
+make it more generic.
 
 ## GeoColor
 

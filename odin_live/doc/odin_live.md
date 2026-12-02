@@ -21,7 +21,7 @@ More data sources will be added to `odin_live` as they become available. The cur
 - [`odin_fires`](../odin_fires/odin_fires.md) historical operational fire data
 - [`odin_wind`](../odin_wind/odin_wind.md) micro grid wind simulation and display with WindNinja
 - [`odin_nexrad`](../odin_nexrad/odin_nexrad.md) NEXRAD weather radar (reflectivity and overview contours)
-- [`odin_goesr](../odin_goesr/odin_goesr.md) geostationary satellite data products
+- [`odin_goesr](../odin_goesr/odin_goesr.md) geostationary satellite data products (hotspots, GeoColor, GLM lightning)
 - [`odin_orbital](../odin_orbital/odin_orbital.md) various orbiting satellite data products
 - [`odin_alertca`](../odin_alertca/odin_alertca.md) [AlertCalifornia](https://alertcalifornia.org/) web cameras
 - [`odin_n5`](../odin_n5/odin_n5.md) [N5Sensor](https://n5sensors.com/) fire sensors (requires to build with `n5` feature)
