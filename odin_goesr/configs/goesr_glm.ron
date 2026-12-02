@@ -1,0 +1,25 @@
+// GoesrGlmActorConfig - GOES-R GLM-L2-LCFA lightning flashes and Flash Extent Density (see odin_goesr::glm)
+// each satellite downloads 180 files per hour (20sec each, ~400kB per file, ~1.7GB/day). Nothing is stored except the
+// published FED frames (PNG) and flash batches (JSON), which clients only retrieve if they display them
+GoesrGlmActorConfig(
+    satellites: [
+        GlmSatConfig( sat_id: 51850, s3_region: "us-east-1", bucket: "noaa-goes18" ),
+        GlmSatConfig( sat_id: 60133, s3_region: "us-east-1", bucket: "noaa-goes19" ),
+    ],
+
+    // area of interest for flashes and FED grid (required - this determines the FED grid size)
+    bbox: GeoRect( west: -128.0, south: 22.0, east: -64.0, north: 52.0 ),
+
+    good_only: true,            // only use flashes with good quality flags
+    poll_interval: "20s",       // files cover 20sec and show up on S3 ~10-30sec after their end
+    init_duration: "10m",       // history retrieved on start
+
+    fed_window: "5m",           // FED accumulation window (NOAA uses 1min and 5min)
+    fed_cell_deg: 0.02,         // FED grid cell size (~2km). Note that clients use a single image texture (< 4096 pixels)
+    nadir_pixel_km: 8.0,        // GLM pixel size at nadir for event footprints (grows to ~14km at the edge)
+    fed_update_interval: "2m",  // publish interval of FED frames
+    max_frames: 15,             // FED frames kept per satellite (for loops)
+
+    flash_update_interval: "1m", // publish interval of flash batches
+    flash_history: "10m",        // how long flash batches are kept (should be >= client flash fade time)
+)

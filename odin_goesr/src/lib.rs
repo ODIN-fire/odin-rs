@@ -71,6 +71,8 @@ use geo::{GoesrBoundingBox, GoesrProjection, get_bounds};
 
 pub mod geo_clr;
 
+pub mod glm;
+
 define_load_config! {}
 define_load_asset! {}
 

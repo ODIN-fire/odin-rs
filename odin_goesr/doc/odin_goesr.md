@@ -40,16 +40,22 @@ The main functions (and general progressions) of this user domain data crate are
   - on-demand snapshot (requested per message, taking the whole current data as action input)
 - `geo_clr` retrieves ABI Cloud and Moisture Imagery products, renders GeoColor images from them and contains the
   `GoesrGeoClrActor` that does this periodically (see below)
-- `goesr_service` has the `GoesrService` (formerly `GoesrHotspotService`) for hotspots and optional GeoColor imagery,
-  including the GeoColor WMS (`GoesrGeoClrWms`) and the server actions of the `GoesrGeoClrActor`
+- `glm` reads GLM-L2-LCFA lightning data, computes Flash Extent Density (FED) grids and contains the `GoesrGlmActor`
+  that publishes FED frames and flash batches (see below)
+- `goesr_service` has the `GoesrService` (formerly `GoesrHotspotService`) for hotspots, optional GeoColor imagery and
+  optional GLM lightning data, including the GeoColor WMS (`GoesrGeoClrWms`) and the server actions of the
+  `GoesrGeoClrActor` and `GoesrGlmActor`
 - `errors` has the error type definition for the `odin_goesr` crate
 
 ## tool executables
 
 - `download_goesr_data` bin - this is both for testing the download schedule and for retrieving raw data during production
 - `read_goesr_hotspots` bin - this is a test and production tool to translate single downloaded files into the internal data format
-- `show_goesr` bin - stand-alone server with hotspots and GeoColor imagery (`--geoclr <config>`, default
-  `goesr_geoclr.ron`). `show_goesr_hotspots` only shows hotspots
+- `show_goesr` bin - stand-alone server with hotspots, GeoColor imagery (`--geoclr <config>`, default
+  `goesr_geoclr.ron`) and GLM lightning (`--glm <config>`, default `goesr_glm.ron`). `show_goesr_hotspots` only shows
+  hotspots, `show_goesr_glm` only shows GLM lightning data
+- `read_goesr_glm` bin - reads GLM-L2-LCFA files, prints flash statistics (`--flashes` lists them) and saves the
+  accumulated FED grid as GeoTIFF (`--tif <path>`)
 - `get_goesr_geoclr` bin - retrieves the products of the most recent (or `--at <time>`) complete scans needed for GeoColor,
   `--compare` lists the sizes of the latest scans for all sectors and sources
 - `render_goesr_geoclr` bin - renders GeoColor GeoTIFFs from retrieved products (native fixed grid, `--lat-lon` or
@@ -58,6 +64,52 @@ The main functions (and general progressions) of this user domain data crate are
 ## example executables
 
 - `goesr_actor` example - this shows how to instantiate and connect a [`GoesRHotspotImportActor`]
+
+## GLM lightning
+
+The Geostationary Lightning Mapper (GLM) `GLM-L2-LCFA` product is published as NetCDF-4 files of 20 sec each (~400kB,
+180 files per hour and satellite) under `GLM-L2-LCFA/<year>/<doy>/<hour>/` of the NOAA S3 buckets. Files are
+contiguous and do not overlap: a flash is only written (with all its groups and events) once it is complete, i.e. it is
+reported exactly once in the file in which it ended (events can precede the file start time by a few seconds). Files
+show up on S3 ~10-30 sec after their end time. They are read with the GDAL multidimensional API (also from memory).
+
+GLM does not observe ground strike points (it sees the cloud top and does not discriminate between intra-cloud and
+cloud-to-ground flashes). We therefore publish two products:
+
+- **Flash Extent Density** (FED) - the number of flashes whose footprint covers a grid cell within an accumulation window
+  (NOAA uses 1min and 5min windows on the 2km ABI fixed grid). We use a regular lat/lon grid (default 0.02°) within a
+  configured `bbox` and approximate the footprint of each event by a square GLM pixel (8km at nadir, growing with the
+  slant range and view angle, capped at 14km), i.e. we don't need the GLM pixel corner lookup tables used by NOAA. Each
+  flash increments each covered cell once
+- **flashes** - energy weighted flash centroids with time, optical radiant energy, area and duration
+
+The `GoesrGlmActor` (config `goesr_glm.ron`) has a download task per satellite that retrieves the files of the last
+`init_duration` and then polls every `poll_interval`. Files are read, filtered (`bbox`, `good_only` quality) and their
+sparse FED contribution is computed in a blocking task (~10ms per file). Every `fed_update_interval` (default 2min) the
+actor accumulates the contributions of the last `fed_window` (default 5min) and publishes a FED frame as 8bit greyscale
+PNG (counts clipped at 255, ~6-20kB for CONUS). Every `flash_update_interval` (default 1min) it publishes the new
+flashes as compact JSON (`[[time,lat,lon,energy_fJ,area_km2,duration_ms],..]`). It keeps `max_frames` frames per
+satellite and flash batches for `flash_history`. Published files are stored in `<cache>/odin_goesr/glm/` (cleared on
+start) and served by the `GoesrService` as immutable files under `<app>/goesr/glm/<file>`.
+
+To avoid pushing data to clients that don't display it, the websocket messages are only small notifications:
+`glmSnapshot` (satellites, all frames and batches), `glmFedFrame` and `glmFlashBatch` (added frame/batch and removed file
+names). Browsers retrieve the files only for satellites that have FED or flashes enabled in the "lightning" panel.
+Applications integrate it with
+
+```rust,ignore
+let glm = spawn_goesr_glm_actor( &mut actor_system, hserver.clone(), "glm", odin_goesr::load_config("goesr_glm.ron")?)?;
+let svc_list = svc_list.add( build_service!( => GoesrService::new( hotspot_sats).with_glm( glm)));
+```
+
+The "lightning" panel lists the satellites with "FED" and "flash" checkboxes (initial values from `fedSats` and
+`flashSats` in `odin_goesr_config.js`) and the FED frames of enabled satellites. At most one frame per satellite is
+displayed: the newest one ("follow latest") or - if a frame is selected - the frames of all enabled satellites that are
+closest to its time (lock step for loops). FED frames are colorized in the browser with the `fedColors` scale and shown
+as single image layer above the base map and GeoColor. Flashes are point primitives with size scaled by area, fill and
+outline colors by optical radiant energy or age (`flashFillBy`, `flashOutlineBy` with `flashEnergyColors` and
+`flashAgeColors`), fading out and removed after `flashFadeMin`. FED opacity and flash fade time can be changed in the
+"display parameters" panel.
 
 ## GeoColor
 

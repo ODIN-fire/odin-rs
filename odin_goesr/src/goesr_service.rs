@@ -31,6 +31,7 @@ use odin_gdal::wms_srv::{WmsLayer, WmsLayerConfig, WmsService, WmsStyleConfig};
 use crate::{
     load_asset, GoesrHotspotImportActorMsg, GoesrHotspotStore, ExecSnapshotAction,
     geo_clr::{GoesrGeoClrActor, GoesrGeoClrActorConfig, GoesrGeoClrActorMsg, ExecGeoClrSnapshotAction, GeoClrEntry, GeoClrStore, GeoClrUpdate},
+    glm::{GoesrGlmActor, GoesrGlmActorConfig, GoesrGlmActorMsg, ExecGlmSnapshotAction, GlmStore, GlmUpdate, default_glm_file_dir},
 };
 
 //--- aux types for creating JSON messages
@@ -146,19 +147,75 @@ pub struct GoesrGeoClr {
 
 /* #endregion GeoColor WMS */
 
+/* #region GLM lightning ********************************************************************************************/
+
+/// all published GLM FED frames and flash batches (the files are only retrieved by clients that display them)
+pub fn glm_snapshot_msg (store: &GlmStore)->String {
+    ws_msg_from_json( GoesrService::mod_path(), "glmSnapshot", &store.json_value().to_string())
+}
+
+/// a new FED frame or flash batch (and the files it replaced)
+pub fn glm_update_msg (update: &GlmUpdate)->String {
+    ws_msg_from_json( GoesrService::mod_path(), update.msg_type(), &update.json_value().to_string())
+}
+
+/// init_action of the GoesrGlmActor for SpaServer integration
+pub fn glm_server_init_action (hserver: ActorHandle<SpaServerMsg>, actor_id: &str)->impl DataRefAction<GlmStore> {
+    dataref_action!(
+        let sender_id: Arc<String> = Arc::new( actor_id.to_string()),
+        let hserver: ActorHandle<SpaServerMsg> = hserver => |_store: &GlmStore| {
+            Ok( hserver.try_send_msg( DataAvailable::new::<GlmStore>(sender_id) )? )
+        }
+    )
+}
+
+/// update_action of the GoesrGlmActor for SpaServer integration: broadcasts a (small) notification message
+pub fn glm_server_update_action (hserver: ActorHandle<SpaServerMsg>)->impl DataRefAction<GlmUpdate> {
+    dataref_action!(
+        let hserver: ActorHandle<SpaServerMsg> = hserver => |update: &GlmUpdate| {
+            let ws_msg = glm_update_msg( update);
+            Ok( hserver.try_send_msg( BroadcastWsMsg{ws_msg})? )
+        }
+    )
+}
+
+/// spawn a GoesrGlmActor that is integrated with the SpaServer, returning the GLM part of the GoesrService
+pub fn spawn_goesr_glm_actor (actor_system: &mut ActorSystem, hserver: ActorHandle<SpaServerMsg>, actor_id: &'static str,
+                              config: GoesrGlmActorConfig)->crate::Result<GoesrGlm> {
+    let file_dir = default_glm_file_dir();
+    let hactor = spawn_actor!( actor_system, actor_id, GoesrGlmActor::with_file_dir(
+        config, file_dir.clone(),
+        glm_server_init_action( hserver.clone(), actor_id),
+        glm_server_update_action( hserver)
+    ))?;
+    Ok( GoesrGlm { hactor, file_dir } )
+}
+
+/// the GLM part of the GoesrService
+pub struct GoesrGlm {
+    pub hactor: ActorHandle<GoesrGlmActorMsg>,
+    pub file_dir: PathBuf, // where the GoesrGlmActor publishes its files
+}
+
+/* #endregion GLM lightning */
+
 /* #region service ****************************************************************************************************/
 
-/// microservice for GOES-R data (hotspots and optional GeoColor imagery)
+/// microservice for GOES-R data (hotspots, optional GeoColor imagery and optional GLM lightning data)
 pub struct GoesrService {
     satellites: Vec<GoesrHotspotSat>,
     geoclr: Option<GoesrGeoClr>,
+    glm: Option<GoesrGlm>,
 }
 
 impl GoesrService {
-    pub fn new (satellites: Vec<GoesrHotspotSat>)-> Self { GoesrService{ satellites, geoclr: None } }
+    pub fn new (satellites: Vec<GoesrHotspotSat>)-> Self { GoesrService{ satellites, geoclr: None, glm: None } }
 
     /// add GeoColor time steps (the `wms` of `geoclr` has to be the one used by the GoesrGeoClrActor server actions)
     pub fn with_geoclr (mut self, geoclr: GoesrGeoClr)->Self { self.geoclr = Some(geoclr); self }
+
+    /// add GLM lightning data (FED frames and flashes)
+    pub fn with_glm (mut self, glm: GoesrGlm)->Self { self.glm = Some(glm); self }
 }
 
 #[async_trait]
@@ -183,6 +240,17 @@ impl SpaService for GoesrService {
                         async move { wms.handle_wms( &q, &headers, &uri).await }
                     }
                 }))
+            });
+        }
+
+        //--- published GLM files (immutable - each new frame/batch has a new file name)
+        if let Some(glm) = &self.glm {
+            let file_dir = glm.file_dir.clone();
+            spa.add_route( move |router, spa_server_state| {
+                let immutable = tower_http::set_header::SetResponseHeaderLayer::overriding(
+                    axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static( "public, max-age=31536000, immutable"));
+                let svc = tower::ServiceBuilder::new().layer( immutable).service( tower_http::services::ServeDir::new( file_dir));
+                router.nest_service( &format!("/{}/goesr/glm", spa_server_state.name.as_str()), svc)
             });
         }
 
@@ -215,6 +283,17 @@ impl SpaService for GoesrService {
                     Ok( hself.try_send_msg( BroadcastWsMsg{ws_msg})? )
                 });
                 geoclr.hactor.send_msg( ExecGeoClrSnapshotAction(action)).await?;
+            }
+            is_our_data = true;
+        }
+
+        if let Some(glm) = &self.glm && glm.hactor.id() == sender_id && data_type == type_name::<GlmStore>() {
+            if has_connections {
+                let action = dyn_dataref_action!( let hself: ActorHandle<SpaServerMsg> = hself.clone() => |store: &GlmStore| {
+                    let ws_msg = glm_snapshot_msg( store);
+                    Ok( hself.try_send_msg( BroadcastWsMsg{ws_msg})? )
+                });
+                glm.hactor.send_msg( ExecGlmSnapshotAction(action)).await?;
             }
             is_our_data = true;
         }
@@ -255,6 +334,18 @@ impl SpaService for GoesrService {
                     }
                 };
                 geoclr.hactor.send_msg( ExecGeoClrSnapshotAction(action)).await?;
+            }
+
+            if let Some(glm) = &self.glm {
+                let action = dyn_dataref_action!{
+                    let hself: ActorHandle<SpaServerMsg> = hself.clone(),
+                    let remote_addr: SocketAddr = remote_addr =>
+                    |store: &GlmStore| {
+                        let ws_msg = glm_snapshot_msg( store);
+                        Ok( hself.try_send_msg( SendWsMsg{remote_addr: *remote_addr, ws_msg})? )
+                    }
+                };
+                glm.hactor.send_msg( ExecGlmSnapshotAction(action)).await?;
             }
         }
 

@@ -90,6 +90,17 @@ var geoclrView = undefined;
 var geoclrText = undefined;
 var isUpdatingGeoClr = false; // ignore selection changes while we replace list items
 
+//--- GLM lightning (FED frames and flash batches published by the server as files, see odin_goesr::glm)
+var glmSats = [];             // { satId, name, showFed, showFlashes, frames[], batches[], shownFrame, fedLayer, points, flashes[], loaded:Set }
+var glmFrameView = undefined;
+var glmSatView = undefined;
+var glmText = undefined;
+var glmFollowLatest = config.glm.followLatest;
+var glmFedOpacity = config.glm.fedOpacity;
+var glmFlashFadeMin = config.glm.flashFadeMin;
+var isUpdatingGlm = false;
+var glmFedLut = buildFedLut( config.glm.fedColors);
+
 createIcon();
 createWindow();
 var dataSetView = initDataSetView();
@@ -97,6 +108,8 @@ var hotspotView = initHotspotView();
 var historyView = initHistoryView();
 var maskText = ui.getVarText("goesr.mask");
 initGeoClrView();
+initGlmViews();
+setInterval( updateGlmFlashes, (config.glm.flashRefreshSec || 10) * 1000);
 
 ui.setCheckBox("goesr.followLatest", followLatest);
 ui.setCheckBox("goesr.lockStep", lockStep);
@@ -132,6 +145,16 @@ function createWindow() {
             (geoclrView = ui.List("goesr.geoclr.entries", 5, selectGeoClrEntry)),
             ui.ListControls("goesr.geoclr.entries", null, null, null, null, clearGeoClrEntry),
         ),
+        ui.Panel("lightning", false)(
+            (glmSatView = ui.List("goesr.glm.sats", 3)),
+            ui.RowContainer()(
+                (glmText = ui.VarText(null, "goesr.glm.date", "10rem")),
+                ui.HorizontalSpacer(1),
+                ui.CheckBox("follow latest", toggleFollowLatestGlm, "goesr.glm.followLatest", glmFollowLatest),
+            ),
+            (glmFrameView = ui.List("goesr.glm.frames", 5, selectGlmFrame)),
+            ui.ListControls("goesr.glm.frames", null, null, null, null, clearGlmFrame),
+        ),
         ui.Panel("hotspots", true)(
             ui.RowContainer()(
                 ui.CheckBox("lock step", toggleGoesrLockStep, "goesr.lockStep"),
@@ -153,6 +176,8 @@ function createWindow() {
         ),
         ui.Panel("display parameters", false)(
             ui.Slider("geocolor opacity", "goesr.geoclr.opacity", geoClrOpacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: geoclrOpacity }),
+            ui.Slider("lightning FED opacity", "goesr.glm.opacity", glmFedOpacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: glmFedOpacity }),
+            ui.Slider("lightning flash fade [min]", "goesr.glm.fade", glmFlashFadeChanged, { min: 1, max: 30, step: 1, fmt: util.f_0, value: glmFlashFadeMin }),
             ui.Slider("hotspot max missing [min]", "goesr.maxMissing", setGoesrMaxMissing),
             ui.Slider("hotspot size [pix]", "goesr.pointSize", setGoesrPointSize),
         ),
@@ -633,6 +658,15 @@ function handleWsMessages(msgType, msg) {
         case "geoclrUpdate":
             handleGeoClrUpdate(msg);
             break;
+        case "glmSnapshot":
+            handleGlmSnapshot(msg);
+            break;
+        case "glmFedFrame":
+            handleGlmFedFrame(msg);
+            break;
+        case "glmFlashBatch":
+            handleGlmFlashBatch(msg);
+            break;
     }
 }
 
@@ -724,6 +758,10 @@ function showGoesr(cond) { // layer panel visibility
         sat.dataSource.show = cond;
     });
     if (geoclrLayer) geoclrLayer.show = cond; // the shown GeoColor time step stays selected
+    glmSats.forEach( s => {
+        if (s.fedLayer) s.fedLayer.show = cond;
+        if (s.points) s.points.show = cond;
+    });
     odinCesium.requestRender();
 }
 
@@ -974,3 +1012,410 @@ function geoClrOpacityChanged (event) {
 }
 
 /* #endregion GeoColor */
+
+/* #region GLM lightning *******************************************************************************************/
+
+// the server only broadcasts small notifications for new FED frames and flash batches. Their data files are only
+// retrieved for satellites that have FED or flashes enabled in the lightning panel. At most one FED frame per
+// satellite is displayed - either the newest one ("follow latest") or the frames closest to a selected frame time
+
+function initGlmViews() {
+    ui.setListItemDisplayColumns( glmSatView, ["fit", "header"], [
+        { name: "sat", width: "3rem", attrs: [], map: s => s.name },
+        { name: "FED", tip: "show flash extent density", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( s.showFed, toggleGlmFed) },
+        { name: "flash", tip: "show flashes", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( s.showFlashes, toggleGlmFlashes) },
+        ui.listItemSpacerColumn(0.5),
+        { name: "FED time", width: "8rem", attrs: ["fixed", "alignRight"], map: s => s.shownFrame ? util.toLocalMDHMString( s.shownFrame.date) : "-" },
+        { name: "flashes", tip: "displayed flashes", width: "4rem", attrs: ["fixed", "alignRight"], map: s => s.showFlashes ? s.flashes.length : "-" },
+    ]);
+
+    ui.setListItemDisplayColumns( glmFrameView, ["fit", "header"], [
+        { name: "show", tip: "show frame (resets 'follow latest' for older ones)", width: "2.5rem", attrs: [], map: f => ui.createCheckBox( isShownGlmFrame( f), toggleShowGlmFrame) },
+        { name: "sat", width: "3rem", attrs: [], map: f => f.sat },
+        { name: "window end", width: "8rem", attrs: ["fixed", "alignRight"], map: f => util.toLocalMDHMString( f.date) },
+        { name: "flashes", tip: "flashes in window", width: "4rem", attrs: ["fixed", "alignRight"], map: f => f.nFlashes },
+        { name: "max", tip: "max flashes per cell in window", width: "3rem", attrs: ["fixed", "alignRight"], map: f => f.maxCount },
+    ]);
+}
+
+function getGlmSat (satId, name) {
+    let s = glmSats.find( s => s.satId === satId);
+    if (!s && name) {
+        s = {
+            satId, name,
+            showFed: config.glm.fedSats.includes( name),
+            showFlashes: config.glm.flashSats.includes( name),
+            frames: [],          // FED frame notifications, newest first
+            batches: [],         // flash batch notifications, newest first
+            shownFrame: undefined,
+            fedLayer: undefined,
+            points: undefined,   // Cesium.PointPrimitiveCollection
+            flashes: [],         // { t, lat, lon, energy, area, dur, point }
+            loaded: new Set(),   // flash batch files we already retrieved
+        };
+        glmSats.push( s);
+        glmSats.sort( (a,b) => a.name.localeCompare( b.name));
+    }
+    return s;
+}
+
+function glmFileUrl (file) { return `${config.glm.url}/${file}`; }
+
+// { satellites: [{satId,name}], fedFrames: [frame..], flashBatches: [batch..] } (oldest first), sent for each (re-)connect
+function handleGlmSnapshot (msg) {
+    msg.satellites.forEach( si => getGlmSat( si.satId, si.name));
+    glmSats.forEach( s => { s.frames = []; s.batches = []; });
+    msg.fedFrames.forEach( f => { let s = getGlmSat( f.satId, f.sat); if (s) s.frames.unshift( f); });
+    msg.flashBatches.forEach( b => { let s = getGlmSat( b.satId, b.sat); if (s) s.batches.unshift( b); });
+
+    ui.setListItems( glmSatView, glmSats);
+    setGlmFrameItems();
+    glmSats.forEach( s => {
+        if (s.shownFrame && !s.frames.find( f => f.file === s.shownFrame.file)) showGlmFrame( s, undefined);
+        if (s.showFlashes) loadGlmFlashBatches( s);
+    });
+    if (glmFollowLatest) showLatestGlmFrames();
+}
+
+// { added: frame, removed: [file..] }
+function handleGlmFedFrame (msg) {
+    let s = getGlmSat( msg.added.satId, msg.added.sat);
+    if (!s) return;
+    s.frames = s.frames.filter( f => !msg.removed.includes( f.file) && f.file !== msg.added.file);
+    s.frames.unshift( msg.added);
+    if (s.shownFrame && msg.removed.includes( s.shownFrame.file)) showGlmFrame( s, undefined);
+
+    if (s.showFed) {
+        setGlmFrameItems();
+        if (glmFollowLatest) showLatestGlmFrames();
+    }
+}
+
+// { added: batch, removed: [file..] }
+function handleGlmFlashBatch (msg) {
+    let s = getGlmSat( msg.added.satId, msg.added.sat);
+    if (!s) return;
+    s.batches = s.batches.filter( b => !msg.removed.includes( b.file) && b.file !== msg.added.file);
+    s.batches.unshift( msg.added);
+    msg.removed.forEach( f => s.loaded.delete( f));
+    if (s.showFlashes) loadGlmFlashBatches( s);
+}
+
+//--- FED frames
+
+// all frames of satellites with enabled FED, newest first
+function setGlmFrameItems() {
+    let frames = glmSats.filter( s => s.showFed).flatMap( s => s.frames);
+    frames.sort( (a,b) => (b.date - a.date) || a.sat.localeCompare( b.sat));
+    let sel = ui.getSelectedListItem( glmFrameView);
+    isUpdatingGlm = true;
+    ui.setListItems( glmFrameView, frames);
+    let f = sel ? frames.find( f => f.file === sel.file) : undefined;
+    if (f) ui.setSelectedListItem( glmFrameView, f);
+    isUpdatingGlm = false;
+}
+
+function isShownGlmFrame (f) {
+    let s = getGlmSat( f.satId);
+    return s && s.shownFrame && s.shownFrame.file === f.file;
+}
+
+function showLatestGlmFrames() {
+    glmSats.forEach( s => showGlmFrame( s, s.showFed ? s.frames[0] : undefined));
+    updateGlmViews();
+}
+
+// show the frames of all enabled satellites that are closest to the given frame (lock step)
+function showGlmFramesAt (frame) {
+    glmSats.forEach( s => {
+        if (s.showFed) {
+            let best = undefined;
+            s.frames.forEach( f => { if (!best || Math.abs( f.date - frame.date) < Math.abs( best.date - frame.date)) best = f; });
+            showGlmFrame( s, best);
+        }
+    });
+    updateGlmViews();
+}
+
+function updateGlmViews() {
+    let shown = glmSats.map( s => s.shownFrame).filter( f => f);
+    let date = shown.length ? Math.max( ...shown.map( f => f.date)) : undefined;
+    ui.setVarText( glmText, date ? util.toLocalMDHMString( date) + (glmFollowLatest ? " (latest)" : "") : "-");
+    ui.updateListItems( glmFrameView);
+    ui.updateListItems( glmSatView);
+}
+
+function setFollowLatestGlm (cond) {
+    glmFollowLatest = cond;
+    ui.setCheckBox( "goesr.glm.followLatest", cond);
+}
+
+function toggleFollowLatestGlm (event) {
+    glmFollowLatest = ui.isCheckBoxSelected( event.target);
+    if (glmFollowLatest) showLatestGlmFrames(); else updateGlmViews();
+}
+
+function selectGlmFrame (event) {
+    if (isUpdatingGlm) return;
+    if (event.detail && event.detail.curSelection === event.detail.prevSelection) return;
+    let f = ui.getSelectedListItem( glmFrameView);
+    if (f) {
+        let s = getGlmSat( f.satId);
+        if (s && f !== s.frames[0]) setFollowLatestGlm( false);
+        showGlmFramesAt( f);
+    }
+}
+
+function clearGlmFrame() {
+    ui.clearSelectedListItem( glmFrameView);
+    setFollowLatestGlm( false);
+    glmSats.forEach( s => showGlmFrame( s, undefined));
+    updateGlmViews();
+}
+
+function toggleShowGlmFrame (event) {
+    let cb = ui.getCheckBox( event.target);
+    let f = cb ? ui.getListItemOfElement( cb) : undefined;
+    let s = f ? getGlmSat( f.satId) : undefined;
+    if (!s) return;
+    if (ui.isCheckBoxSelected( cb)) {
+        if (f !== s.frames[0]) setFollowLatestGlm( false);
+        showGlmFrame( s, f);
+    } else {
+        setFollowLatestGlm( false);
+        showGlmFrame( s, undefined);
+    }
+    updateGlmViews();
+}
+
+function toggleGlmFed (event) {
+    let cb = ui.getCheckBox( event.target);
+    let s = cb ? ui.getListItemOfElement( cb) : undefined;
+    if (!s) return;
+    s.showFed = ui.isCheckBoxSelected( cb);
+    setGlmFrameItems();
+    if (!s.showFed) showGlmFrame( s, undefined);
+    else if (glmFollowLatest) showGlmFrame( s, s.frames[0]);
+    else {
+        let ref = glmSats.map( o => o.shownFrame).find( f => f);
+        if (ref) showGlmFramesAt( ref); else showGlmFrame( s, s.frames[0]);
+    }
+    updateGlmViews();
+}
+
+// map 8bit flash counts to RGBA
+function buildFedLut (colors) {
+    let lut = new Uint8ClampedArray( 256 * 4); // 0 is transparent
+    let cs = colors.map( ([v,c]) => [v, Cesium.Color.fromCssColorString( c)]).sort( (a,b) => a[0] - b[0]);
+    for (let i = 1; i < 256; i++) {
+        let c = undefined;
+        cs.forEach( ([v,clr]) => { if (i >= v) c = clr; });
+        if (c) {
+            lut[i*4] = Math.round( c.red * 255);
+            lut[i*4+1] = Math.round( c.green * 255);
+            lut[i*4+2] = Math.round( c.blue * 255);
+            lut[i*4+3] = Math.round( c.alpha * 255);
+        }
+    }
+    return lut;
+}
+
+// retrieve the greyscale PNG of a frame and colorize it (cached as data URL for loops)
+async function getFedImageUrl (frame) {
+    if (frame._dataUrl) return frame._dataUrl;
+
+    let img = new Image();
+    img.src = glmFileUrl( frame.file);
+    await img.decode();
+
+    let canvas = document.createElement( "canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    let ctx = canvas.getContext( "2d", { willReadFrequently: true });
+    ctx.drawImage( img, 0, 0);
+    let imgData = ctx.getImageData( 0, 0, img.width, img.height);
+    let d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+        let j = d[i] * 4; // grey value (r == g == b)
+        d[i] = glmFedLut[j]; d[i+1] = glmFedLut[j+1]; d[i+2] = glmFedLut[j+2]; d[i+3] = glmFedLut[j+3];
+    }
+    ctx.putImageData( imgData, 0, 0);
+    frame._dataUrl = canvas.toDataURL( "image/png");
+    frame._width = img.width;
+    frame._height = img.height;
+    return frame._dataUrl;
+}
+
+// replace the displayed FED frame of a satellite
+function showGlmFrame (s, frame) {
+    if (s.shownFrame === frame) return;
+    s.shownFrame = frame;
+
+    if (!frame) {
+        if (s.fedLayer) { removeImageryLayer( s.fedLayer); s.fedLayer = undefined; }
+        return;
+    }
+
+    getFedImageUrl( frame).then( url => {
+        if (s.shownFrame !== frame) return; // replaced in the meantime
+        let [w, south, e, n] = frame.bbox;
+        let provider = new Cesium.SingleTileImageryProvider({
+            url,
+            rectangle: Cesium.Rectangle.fromDegrees( w, south, e, n),
+            tileWidth: frame._width,
+            tileHeight: frame._height,
+        });
+        let layer = new Cesium.ImageryLayer( provider, { alpha: glmFedOpacity, show: isGoesrVisible });
+        if (!config.glm.fedSmooth) layer.magnificationFilter = Cesium.TextureMagnificationFilter.NEAREST;
+
+        odinCesium.imageryReadyPromise.then( () => {
+            if (s.shownFrame !== frame) return;
+            let prev = s.fedLayer;
+            s.fedLayer = layer;
+            addFedLayer( layer);
+            if (prev) removeImageryLayer( prev);
+            odinCesium.requestRender();
+        });
+    }).catch( err => console.log( "failed to load GLM FED frame " + frame.file + ": " + err));
+}
+
+// FED layers go above the base map and GeoColor (but below overlays)
+function addFedLayer (layer) {
+    odinCesium.addImageryLayerAboveBase( layer);
+    let layers = odinCesium.viewer.imageryLayers;
+    let idx = layers.indexOf( layer);
+    glmSats.forEach( s => { if (s.fedLayer && s.fedLayer !== layer && layers.contains( s.fedLayer)) idx = Math.max( idx, layers.indexOf( s.fedLayer)); });
+    if (geoclrLayer && layers.contains( geoclrLayer)) idx = Math.max( idx, layers.indexOf( geoclrLayer));
+    if (idx > layers.indexOf( layer)) {
+        layers.remove( layer, false);
+        layers.add( layer, idx); // after removal this is the position above the highest one
+    }
+}
+
+function glmFedOpacityChanged (event) {
+    glmFedOpacity = ui.getSliderValue( event.target);
+    glmSats.forEach( s => { if (s.fedLayer) s.fedLayer.alpha = glmFedOpacity; });
+    odinCesium.requestRender();
+}
+
+//--- flashes
+
+function toggleGlmFlashes (event) {
+    let cb = ui.getCheckBox( event.target);
+    let s = cb ? ui.getListItemOfElement( cb) : undefined;
+    if (!s) return;
+    s.showFlashes = ui.isCheckBoxSelected( cb);
+    if (s.showFlashes) loadGlmFlashBatches( s); else clearGlmFlashes( s);
+    ui.updateListItems( glmSatView);
+}
+
+function glmNow() {
+    let now = ui.getClockEpochMillis( "time.utc");
+    return now ? now : Date.now();
+}
+
+// retrieve all batches of a satellite we don't have yet and that are not completely faded
+function loadGlmFlashBatches (s) {
+    let cutoff = glmNow() - glmFlashFadeMin * 60000;
+    s.batches.filter( b => b.date >= cutoff && !s.loaded.has( b.file)).forEach( b => {
+        s.loaded.add( b.file);
+        fetch( glmFileUrl( b.file))
+            .then( resp => { if (!resp.ok) throw new Error( resp.status); return resp.json(); })
+            .then( data => { if (s.showFlashes) addGlmFlashes( s, data.flashes); })
+            .catch( err => { s.loaded.delete( b.file); console.log( "failed to load GLM flash batch " + b.file + ": " + err); });
+    });
+}
+
+// flashes: [[time,lat,lon,energy,area,duration],..]
+function addGlmFlashes (s, flashes) {
+    if (!s.points) {
+        s.points = new Cesium.PointPrimitiveCollection();
+        s.points.show = isGoesrVisible;
+        odinCesium.addPrimitive( s.points);
+    }
+    let now = glmNow();
+    let fadeMs = glmFlashFadeMin * 60000;
+    flashes.forEach( ([t, lat, lon, energy, area, dur]) => {
+        if (now - t > fadeMs) return;
+        let f = { t, lat, lon, energy, area, dur };
+        f.point = s.points.add({
+            position: Cesium.Cartesian3.fromDegrees( lon, lat),
+            pixelSize: glmFlashSize( area),
+            outlineWidth: config.glm.flashOutlineWidth,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY, // GLM positions are not terrain heights
+        });
+        setGlmFlashColors( f, now);
+        s.flashes.push( f);
+    });
+    ui.updateListItems( glmSatView);
+    odinCesium.requestRender();
+}
+
+function glmFlashSize (area) {
+    let c = config.glm;
+    let r = Math.min( 1.0, Math.sqrt( Math.max( 0, area) / c.flashMaxAreaKm2));
+    return c.flashMinSize + (c.flashMaxSize - c.flashMinSize) * r;
+}
+
+function scaleColor (scale, v) {
+    let c = scale[0][1];
+    scale.forEach( ([t,clr]) => { if (v >= t) c = clr; });
+    return c;
+}
+
+const glmColorCache = new Map();
+function cssColor (css) {
+    let c = glmColorCache.get( css);
+    if (!c) { c = Cesium.Color.fromCssColorString( css); glmColorCache.set( css, c); }
+    return c;
+}
+
+function glmFlashColor (by, f, ageMin) {
+    if (by === "energy") return cssColor( scaleColor( config.glm.flashEnergyColors, f.energy));
+    if (by === "age") return cssColor( scaleColor( config.glm.flashAgeColors, ageMin));
+    return cssColor( config.glm.flashOutlineColor);
+}
+
+function setGlmFlashColors (f, now) {
+    let c = config.glm;
+    let ageMin = (now - f.t) / 60000;
+    let alpha = c.flashFadeAlpha ? Math.max( c.flashMinAlpha, 1.0 - ageMin / glmFlashFadeMin) : 1.0;
+    f.point.color = glmFlashColor( c.flashFillBy, f, ageMin).withAlpha( alpha);
+    f.point.outlineColor = glmFlashColor( c.flashOutlineBy, f, ageMin).withAlpha( alpha);
+}
+
+// periodic age update - remove faded flashes
+function updateGlmFlashes() {
+    let now = glmNow();
+    let fadeMs = glmFlashFadeMin * 60000;
+    let changed = false;
+    glmSats.forEach( s => {
+        if (s.flashes.length) {
+            s.flashes = s.flashes.filter( f => {
+                if (now - f.t > fadeMs) { s.points.remove( f.point); changed = true; return false; }
+                setGlmFlashColors( f, now);
+                return true;
+            });
+            changed = true;
+        }
+    });
+    if (changed) {
+        ui.updateListItems( glmSatView);
+        odinCesium.requestRender();
+    }
+}
+
+function clearGlmFlashes (s) {
+    if (s.points) s.points.removeAll();
+    s.flashes = [];
+    s.loaded.clear();
+    odinCesium.requestRender();
+}
+
+function glmFlashFadeChanged (event) {
+    glmFlashFadeMin = ui.getSliderValue( event.target);
+    glmSats.forEach( s => { if (s.showFlashes) loadGlmFlashBatches( s); }); // might need older batches now
+    updateGlmFlashes();
+}
+
+/* #endregion GLM lightning */
