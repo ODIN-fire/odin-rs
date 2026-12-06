@@ -422,12 +422,12 @@ function toggleShowImage(event) {
         let e = ui.getListItemOfElement(cb);
         if (e) {
             if (e.window) {
-                ui.removeWindow(e.window);
+                e.window.close();
                 e.window = null;
             } else {
                 setTimeout(() => { // otherwise the mouseUp will put the focus back on sentinelsView
                     let uri = "./sentinel-image/" + e.image.localFilename;
-                    let w = wnd.ImageWindow(
+                    let w = new wnd.ImageWindow(
                         imageTitle(e), null,
                         () => { ui.setCheckBox(cb, false) },
                         uri, "",
@@ -926,7 +926,7 @@ function selectImage(event) {
 
     if (e) {
         if (e.window) {
-            ui.raiseWindowToTop(e.window);
+            e.window.raise();
         }
     }
 }

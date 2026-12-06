@@ -317,6 +317,11 @@ export function registerUiClassInitializer(uiClass, f) {
     uiClassInitializers.set(uiClass, f);
 }
 
+// initialize ui components of (and within) an element that is added to an already initialized window
+export function initializeElement(e) {
+    initializeRecursive(e);
+}
+
 // note this only guarantees that elements added *after* the currently processed one get initialized
 let level = 0;
 function initializeRecursive(e) {

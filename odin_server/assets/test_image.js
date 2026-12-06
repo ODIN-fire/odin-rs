@@ -15,8 +15,8 @@
 import * as ui from "../odin_server/ui.js";
 import * as uiw from "../odin_server/ui_windows.js";
 
-//ImageWindow (title, id, closeAction, icon, imgUri, caption, minScale, maxScale, initScale, w, h)
-let w = uiw.ImageWindow( 
+//ImageWindow (title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep)
+let w = new uiw.ImageWindow(
     "Image Viewer",
     null, // "img1",
     ()=>{console.log("closed image viewer")},

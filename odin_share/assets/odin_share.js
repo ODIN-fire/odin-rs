@@ -44,6 +44,9 @@ var saveBtn = undefined;
 var localCb = undefined;
 var addRoleEntry = undefined;
 var msgEntry = undefined;
+var msgContent = undefined;      // TextArea for message content (display of selected or entry of new message)
+var msgContentPanel = undefined;
+var draftContent = "";           // content of message to send, saved while showing the content of a selected message
 var complChoice = undefined;
 var typeChoice = undefined;
 
@@ -133,14 +136,16 @@ class OdinShare extends main.Share {
 
     publishCmd (cmd) {
         for (let r of this._ownRoles.values()) {
-            if (r.isPublishing) {
+            if (this._sendsCmdsForOwnRole(r.role)) {
                 ws.sendWsMessage( MOD_PATH, "publishCmd", {role: r.role, cmd: JSON.stringify(cmd)});
             }
         }
     }
 
-    publishMsg (role,msg) {
+    // `content` is optional (multi-line) text that is shown when the message is selected
+    publishMsg (role, msg, content=undefined) {
         let publishMsg = {role, msg, date: Date.now()}; // FIXME - this should use a global simClock
+        if (content) publishMsg.content = content;
         if (this._ownRoles.get(role)) {
             ws.sendWsMessage( MOD_PATH, "publishMsg", publishMsg); // this sends it to subscribers
             handlePublishMsg( publishMsg); // we don't get this back as role owner
@@ -195,7 +200,7 @@ function createRoleWindow() {
                     ui.Button("∅", clearRoleSelection)
                 )
             ),
-            ui.HorizontalSpacer(1),
+            ui.HorizontalSpacer(0.7),
             ui.ColumnContainer()(
                 (extRoleList = ui.List("share.role.ext.list", 8)),
                 ui.RowContainer()(
@@ -205,33 +210,62 @@ function createRoleWindow() {
             )
         ),
         ui.ColumnContainer() (
-            (msgList = ui.List("share.role.msg.list", 8)),
+            (msgList = ui.List("share.role.msg.list", 8, selectMsg)),
             ui.RowContainer()(
                 ui.Button("clear all", clearMsgList),
+                ui.Button("∅", clearMsgSelection),
                 ui.HorizontalSpacer(1),
                 ui.Button("send", sendMsg),
-                (msgEntry = ui.TextInput(null, "share.role.msg.entry", "23rem", {placeHolder: "enter message text", changeAction: sendMsg}))
+                (msgEntry = ui.TextInput(null, "share.role.msg.entry", "25rem", {placeHolder: "enter message text", changeAction: sendMsg}))
             )
-        )
+        ),
+        // shows the content of the selected message, or the (optional) content of the message to send if none is selected
+        (msgContentPanel = ui.Panel("msg content", false)(
+            (msgContent = ui.TextArea("share.role.msg.content", "37rem", "8lh", {}))
+        ))
     );
 }
 
 function initOwnRoleList() {
     let view = ui.getList("share.role.own.list");
     if (view) {
+        // sending commands requires publishing: stop publishing also disables commands, enabling commands also publishes
         function togglePublish(event) {
             let cb = ui.getCheckBox(event.target);
             if (cb) {
                 let e = ui.getListItemOfElement(cb);
-                if (e)  share.publishRole( e.role,  ui.isCheckBoxSelected(cb));
+                if (e) {
+                    let isPublishing = ui.isCheckBoxSelected(cb);
+                    share.publishRole( e.role, isPublishing);
+                    if (!isPublishing && e.isCmdEnabled) {
+                        share.setRoleCmdEnabled( e.role, false);
+                        ui.updateListItem( view, e);
+                    }
+                }
+            }
+        }
+
+        function toggleCmd(event) {
+            let cb = ui.getCheckBox(event.target);
+            if (cb) {
+                let e = ui.getListItemOfElement(cb);
+                if (e) {
+                    let isCmdEnabled = ui.isCheckBoxSelected(cb);
+                    share.setRoleCmdEnabled( e.role, isCmdEnabled);
+                    if (isCmdEnabled && !e.isPublishing) {
+                        share.publishRole( e.role, true);
+                        ui.updateListItem( view, e);
+                    }
+                }
             }
         }
 
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "own role", tip: "", width: "9rem", attrs: ["alignLeft", "small"], map: e=>e.role },
+            { name: "own role", tip: "", width: "8.8rem", attrs: ["alignLeft"], map: e=>e.role },
             { name: "sub", tip: "number of external subscribers", width: "2.5rem", attrs: ["alignRight", "fixed"], map: e=> e.nSubscribers },
             ui.listItemSpacerColumn(),
-            { name: "pub", tip: "is this role publishing", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isPublishing, togglePublish) }
+            { name: "pub", tip: "is this role publishing (messages)", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isPublishing, togglePublish) },
+            { name: "cmd", tip: "does this role also send commands (e.g. view changes)", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isCmdEnabled, toggleCmd) }
         ]);
     }
     return view;
@@ -240,18 +274,42 @@ function initOwnRoleList() {
 function initExtRoleList() {
     let view = ui.getList("share.role.ext.list");
     if (view) {
+        // accepting commands requires a subscription: unsubscribing also disables commands, enabling commands also subscribes
         function toggleSubscription(event) {
             let cb = ui.getCheckBox(event.target);
             if (cb) {
                 let e = ui.getListItemOfElement(cb);
-                if (e) share.subscribeToExtRole( e.role, ui.isCheckBoxSelected(cb));
+                if (e) {
+                    let isSubscribed = ui.isCheckBoxSelected(cb);
+                    share.subscribeToExtRole( e.role, isSubscribed);
+                    if (!isSubscribed && e.isCmdEnabled) {
+                        share.setRoleCmdEnabled( e.role, false);
+                        ui.updateListItem( view, e);
+                    }
+                }
+            }
+        }
+
+        function toggleCmd(event) {
+            let cb = ui.getCheckBox(event.target);
+            if (cb) {
+                let e = ui.getListItemOfElement(cb);
+                if (e) {
+                    let isCmdEnabled = ui.isCheckBoxSelected(cb);
+                    share.setRoleCmdEnabled( e.role, isCmdEnabled);
+                    if (isCmdEnabled && !e.isSubscribed) {
+                        share.subscribeToExtRole( e.role, true);
+                        ui.updateListItem( view, e);
+                    }
+                }
             }
         }
 
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "ext role", tip: "", width: "9rem", attrs: ["alignLeft", "small"], map: e=>e.role },
+            { name: "ext role", tip: "", width: "8.8rem", attrs: ["alignLeft"], map: e=>e.role },
             { name: "pub", tip: "is role currently published", width: "2.5rem", attrs: [], map: e=> e.isPublishing ? '✓' : '' },
-            { name: "sub", tip: "are we subscribed to role", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isSubscribed, toggleSubscription) }
+            { name: "sub", tip: "are we subscribed to role (messages)", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isSubscribed, toggleSubscription) },
+            { name: "cmd", tip: "do we accept commands from this role (e.g. view changes)", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( e.isCmdEnabled, toggleCmd) }
         ]);
     }
     return view;
@@ -264,7 +322,8 @@ function initMsgList() {
             { name: "time", tip: "time of send", width: "5rem", attrs:["small", "fixed"], map: e=> util.toLocalTimeString(e.date) },
             { name: "role", tip: "role of msg sender", width: "4rem", attrs: ["alignLeft", "small"], map: e=>e.role },
             { name: "", tip:"", width: "1rem", attrs: [], map: e=> share._getOwnRole(e.role) ? '>' : '' },
-            { name: "message", tip: "message text", width: "22rem", attrs: [], map: e=>e.msg },
+            { name: "message", tip: "message text", width: "25rem", attrs: [], map: e=>e.msg },
+            { name: "", tip: "message has content (select to show)", width: "1rem", attrs: [], map: e=> e.content ? '≡' : '' },
         ]);
     }
     return view;
@@ -279,9 +338,9 @@ function addOwnRole (event) {
 
 
 function deleteRole(event) {
-    let role = share.selectedOwnRole();
-    if (role) {
-        share.releaseRole(role);
+    let roleEntry = ui.getSelectedListItem( ownRoleList); // { role, isPublishing, nSubscribers }
+    if (roleEntry) {
+        share.releaseRole( roleEntry.role); // list is updated when the server responds with 'rolesDropped'
     }
 }
 
@@ -296,9 +355,11 @@ function subscribeAll (event) {
     }
 }
 
+// note that "sub all" does not enable commands - this has to be done explicitly for each role
 function unsubscribeAll (event) {
     for (let e of share._extRoles.values()) {
         share.subscribeToExtRole(e.role, false);
+        share.setRoleCmdEnabled(e.role, false);
         ui.updateListItem(extRoleList, e);
     }
 }
@@ -306,15 +367,58 @@ function unsubscribeAll (event) {
 function sendMsg(event) {
     let selRoleEntry = ui.getSelectedListItem( ownRoleList);
     if (selRoleEntry && selRoleEntry.isPublishing) {
+        if (isShowingMsgContent()) ui.clearSelectedListItem( msgList); // this restores the draft content
+
         let msgText = ui.getFieldValue(msgEntry);
+        let content = ui.getTextAreaContent( msgContent);
+        if (!content || content.trim().length == 0) content = undefined;
+
         if (msgText && msgText.length > 0) {
-            share.publishMsg(selRoleEntry.role, msgText);
+            share.publishMsg(selRoleEntry.role, msgText, content);
             ui.setField( msgEntry, null);
+            ui.clearTextAreaContent( msgContent);
+            draftContent = "";
+        } else if (content) {
+            dialogs.alert("please enter message text for content");
         }
 
     } else {
         dialogs.alert("please select publishing role for message");
     }
+}
+
+// the msgContent TextArea is read-only while it shows the content of a selected message
+function isShowingMsgContent() {
+    return msgContent.readOnly;
+}
+
+function selectMsg(event) {
+    let msg = event.detail.curSelection;
+    if (msg) {
+        if (!isShowingMsgContent()) {
+            draftContent = ui.getTextAreaContent( msgContent) || "";
+            msgContent.readOnly = true;
+            msgContent.classList.add("readonly");
+        }
+        ui.setTextAreaContent( msgContent, msg.content || "");
+        if (msg.content) ui.expandPanel( msgContentPanel, true);
+
+    } else if (isShowingMsgContent()) { // back to entering content for the next message to send
+        msgContent.readOnly = false;
+        msgContent.classList.remove("readonly");
+        ui.setTextAreaContent( msgContent, draftContent);
+    }
+}
+
+function clearMsgSelection(event) {
+    ui.clearSelectedListItem( msgList);
+}
+
+// is the user currently entering a message to send
+function isComposingMsg() {
+    if (ui.getFieldValue(msgEntry)) return true;
+    let content = isShowingMsgContent() ? draftContent : ui.getTextAreaContent( msgContent);
+    return content && content.length > 0;
 }
 
 async function clearMsgList (event) {
@@ -1208,11 +1312,10 @@ function handleExtRolePublished(role, isPublishing) {
     }
 }
 
-// handle incoming publish cmd if we are subscribed to that role
+// handle incoming publish cmd if we are subscribed to that role and have explicitly enabled its commands
 function handlePublishCmd (publishedCmd) {
-    let cmd = JSON.parse(publishedCmd.cmd);
-    if (share._isSubscribedToExtRole( publishedCmd.role)) {
-        main.notifySyncHandlers( cmd);
+    if (share._acceptsCmdsFromExtRole( publishedCmd.role)) {
+        main.notifySyncHandlers( JSON.parse(publishedCmd.cmd));
     }
 }
 
@@ -1222,8 +1325,16 @@ function handlePublishMsg (publishedMsg){
     }
     messages.push( publishedMsg);
 
-    ui.setListItems( msgList, messages);
-    ui.selectLastListItem( msgList);
+    // don't auto-select (i.e. show content of) our own messages or new messages while the user is composing one
+    let isOwnMsg = share._getOwnRole( publishedMsg.role) != undefined;
+    let autoSelect = !isOwnMsg && (isShowingMsgContent() || !isComposingMsg());
+
+    ui.setListItems( msgList, messages); // this clears the selection
+    if (autoSelect) {
+        ui.selectLastListItem( msgList);
+    } else {
+        ui.getList( msgList).lastElementChild?.scrollIntoView({ block: "nearest" });
+    }
 }
 
 /* #endregion sebsocket messages */

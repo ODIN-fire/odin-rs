@@ -190,54 +190,14 @@ function createWindow() {
 function initDataSetView() {
     let view = ui.getList("goesr.dataSets");
     if (view) {
-        ui.setListItemDisplayColumns(
-            view,
-            ["fit", "header"],
-            [
-                {
-                    name: "sat",
-                    tip: "name of satellite",
-                    width: "3rem",
-                    attrs: [],
-                    map: (e) => e.sat.name,
-                },
-                {
-                    name: "good",
-                    tip: "number of good pixels",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.nGood,
-                },
-                {
-                    name: "high",
-                    tip: "number of high probability fire pixels",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.nHigh,
-                },
-                {
-                    name: "med",
-                    tip: "number of medium probability fire pixels",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.nMedium,
-                },
-                {
-                    name: "low",
-                    tip: "number of low probability fire pixels",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.nLow,
-                },
-                {
-                    name: "date",
-                    tip: "last report",
-                    width: "8rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => util.toLocalMDHMString(e.date),
-                },
-            ],
-        );
+        ui.setListItemDisplayColumns( view, ["fit", "header"], [
+            { name: "sat", tip: "name of satellite", width: "3rem", attrs: [], map: (e) => e.sat.name },
+            { name: "good", tip: "number of good pixels", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => e.nGood },
+            { name: "high", tip: "number of high probability fire pixels", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => e.nHigh },
+            { name: "med", tip: "number of medium probability fire pixels", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => e.nMedium },
+            { name: "low", tip: "number of low probability fire pixels", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => e.nLow },
+            { name: "date", tip: "last report", width: "8rem", attrs: ["fixed", "alignRight"], map: (e) => util.toLocalMDHMString(e.date) }
+        ]);
     }
     return view;
 }
@@ -245,39 +205,13 @@ function initDataSetView() {
 function initHotspotView() {
     let view = ui.getList("goesr.hotspots");
     if (view) {
-        ui.setListItemDisplayColumns(
-            view,
-            ["fit", "header"],
-            [
-                {
-                    name: "class",
-                    tip: "classification of fire pixel",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => hotspotClass(e),
-                },
-                ui.listItemSpacerColumn(),
-                {
-                    name: "sat",
-                    tip: "name of satellite",
-                    width: "4rem",
-                    attrs: [],
-                    map: (e) => satNames[e.satId],
-                },
-                {
-                    name: "lat",
-                    width: "6rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => util.f_4.format(e.position.lat),
-                },
-                {
-                    name: "lon",
-                    width: "6.5rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => util.f_4.format(e.position.lon),
-                },
-            ],
-        );
+        ui.setListItemDisplayColumns( view, ["fit", "header"], [
+            { name: "class", tip: "classification of fire pixel", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => hotspotClass(e) },
+            ui.listItemSpacerColumn(),
+            { name: "sat", tip: "name of satellite", width: "4rem", attrs: [], map: (e) => satNames[e.satId] },
+            { name: "lat", width: "6rem", attrs: ["fixed", "alignRight"], map: (e) => util.f_4.format(e.position.lat) },
+            { name: "lon", width: "6.5rem", attrs: ["fixed", "alignRight"], map: (e) => util.f_4.format(e.position.lon) }
+        ]);
     }
     return view;
 }
@@ -328,56 +262,14 @@ function hotspotClass(hs) {
 function initHistoryView() {
     let view = ui.getList("goesr.history");
     if (view) {
-        ui.setListItemDisplayColumns(
-            view,
-            ["fit", "header"],
-            [
-                {
-                    name: "dqf",
-                    tip: "pixel quality flag []",
-                    width: "2rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.dqf,
-                },
-                {
-                    name: "mask",
-                    tip: "fire pixel classification code",
-                    width: "3rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => e.mask,
-                },
-                {
-                    name: "bright",
-                    tip: "pixel brightness [K]",
-                    width: "4rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => (isNaN(e.temp) ? "-" : Math.round(e.temp)),
-                },
-                {
-                    name: "frp",
-                    tip: "fire radiative power [MW]",
-                    width: "4rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => (isNaN(e.frp) ? "-" : Math.round(e.frp)),
-                },
-                {
-                    name: "area",
-                    tip: "surface area [ac]",
-                    width: "4rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) =>
-                        isNaN(e.area)
-                            ? "-"
-                            : Math.round(util.squareMetersToAcres(e.area)),
-                },
-                {
-                    name: "time",
-                    width: "5rem",
-                    attrs: ["fixed", "alignRight"],
-                    map: (e) => util.toLocalHMTimeString(e.date),
-                },
-            ],
-        );
+        ui.setListItemDisplayColumns( view,["fit", "header"], [
+            { name: "dqf", tip: "pixel quality flag []", width: "2rem", attrs: ["fixed", "alignRight"], map: (e) => e.dqf },
+            { name: "mask", tip: "fire pixel classification code", width: "3rem", attrs: ["fixed", "alignRight"], map: (e) => e.mask },
+            { name: "bright", tip: "pixel brightness [K]", width: "4rem", attrs: ["fixed", "alignRight"], map: (e) => (isNaN(e.temp) ? "-" : Math.round(e.temp)) },
+            { name: "frp", tip: "fire radiative power [MW]", width: "4rem", attrs: ["fixed", "alignRight"], map: (e) => (isNaN(e.frp) ? "-" : Math.round(e.frp)) },
+            { name: "area", tip: "surface area [ac]", width: "4rem", attrs: ["fixed", "alignRight"], map: (e) => isNaN(e.area) ? "-" : Math.round(util.squareMetersToAcres(e.area)) },
+            { name: "time", width: "5rem", attrs: ["fixed", "alignRight"], map: (e) => util.toLocalHMTimeString(e.date) },
+        ]);
     }
     return view;
 }

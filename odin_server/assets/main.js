@@ -601,8 +601,11 @@ export class Share {
     _sharedItems = new Map(); // key -> SharedItem
 
     //--- ownership / sync
-    _ownRoles = new Map(); // roles of this user: Map ( role -> { role, isPublishing, nSubscribers } )
-    _extRoles = new Map();  // external roles: Map ( role -> { role, isPublishing, nSubscribers } )
+    // isCmdEnabled is a client-side opt-in for commands (in addition to messages): own roles only send commands if they
+    // are publishing and have isCmdEnabled set, commands from ext roles are only executed if we are subscribed and have
+    // isCmdEnabled set. This is to make sure users don't get surprised by remote commands (e.g. view changes)
+    _ownRoles = new Map(); // roles of this user: Map ( role -> { role, isPublishing, nSubscribers, isCmdEnabled } )
+    _extRoles = new Map();  // external roles: Map ( role -> { role, isPublishing, nSubscribers, isSubscribed, isCmdEnabled } )
 
     constructor() {}
 
@@ -708,6 +711,18 @@ export class Share {
         return (e && e.isSubscribed);
     }
 
+    // do we execute commands received from this ext role
+    _acceptsCmdsFromExtRole (role) {
+        let e = this._extRoles.get(role);
+        return (e && e.isSubscribed && e.isCmdEnabled);
+    }
+
+    // do we send commands for this own role
+    _sendsCmdsForOwnRole (role) {
+        let e = this._ownRoles.get(role);
+        return (e && e.isPublishing && e.isCmdEnabled);
+    }
+
     //--- the public getters (can be called from any module using shared items)
 
     getSharedItem (key) {
@@ -763,6 +778,16 @@ export class Share {
         if (e) {
             e.isSubscribed = isSubscribed;
         }
+    }
+
+    // enable/disable commands for an own role (sending) or ext role (accepting). Returns true if the role is known
+    setRoleCmdEnabled (role, isCmdEnabled) {
+        let e = this._ownRoles.get(role) || this._extRoles.get(role);
+        if (e) {
+            e.isCmdEnabled = isCmdEnabled;
+            return true;
+        }
+        return false;
     }
 
     publishCmd (cmd) {

@@ -3,6 +3,9 @@ import * as data from "../odin_server/ui_data.js";
 import * as ui from "../odin_server/ui.js";
 import * as dialogs from "../odin_server/ui_dialogs.js";
 import * as code from "../odin_server/ui_code_input.js";
+import * as wnd from "../odin_server/ui_windows.js";
+
+const TEST_IMAGE = "./asset/odin_server/fire.webp";
 
 const NML_TEXT=
 `! this is a sample namelist
@@ -42,6 +45,12 @@ let list1View = undefined;
 let choice = undefined;
 let codeArea = undefined;
 let slider = undefined;
+let viewPointWindow = undefined;
+let labelWindow = undefined;
+let labelRects = [ // relative image coordinates [0,1], top left / bottom right
+    { x0: 0.10, y0: 0.15, x1: 0.35, y1: 0.45, cls: 0 },
+    { x0: 0.55, y0: 0.30, x1: 0.80, y1: 0.70, cls: 1 }
+];
 
 createIcon();
 createWindow();
@@ -63,6 +72,12 @@ function createWindow() {
         (codeArea = code.CodeInput(null, "nml-highlight", "fortran-namelist", "30rem", "10lh")),
         //(codeArea = code.CodeInput(null, "json-highlight", "JSON", "30rem", "10lh"))
         (slider = ui.initSlider("alpha", "slider", sliderChanged, 0, 1, 0.1, util.f_2, 0.5))
+    ),
+    ui.Panel("image windows", true)(
+        ui.RowContainer()(
+            ui.Button("viewpoint", toggleViewPointWindow),
+            ui.Button("label", toggleLabelWindow)
+        )
     )
   )
 }
@@ -125,4 +140,42 @@ function editDate(event) {
 
 function sliderChanged(event) {
     console.log("slider changed", event);
+}
+
+//--- image windows
+
+function toggleViewPointWindow(event) {
+    if (viewPointWindow) {
+        viewPointWindow.close(); // this calls the closeAction, which resets viewPointWindow
+    } else {
+        viewPointWindow = new wnd.ViewPointImageWindow(
+            "ViewPoint Image", null,
+            () => { console.log("viewpoint window closed"); viewPointWindow = undefined; },
+            TEST_IMAGE, null, // no initial caption
+            800, 600,
+            event.clientX + 50, 50, //event.clientY + 10,
+            undefined, undefined, undefined, // default scale range
+            (pos) => console.log("viewpoint: ", pos)
+        );
+
+        setTimeout(() => {
+            viewPointWindow.setCaption("this is a magically appearing/disappearing caption"); // now you see me
+            setTimeout(() => viewPointWindow.setCaption(null), 3000); // now you don't
+        }, 3000);
+    }
+}
+
+function toggleLabelWindow(event) {
+    if (labelWindow) {
+        labelWindow.close();
+    } else {
+        labelWindow = new wnd.LabelImageWindow(
+            "Label Image", null,
+            () => { console.log("label window closed"); labelWindow = undefined; },
+            TEST_IMAGE, "drag handles/rects, add, del, clear, save",
+            labelRects,
+            (rects) => { labelRects = rects; console.log("saved rects: ", JSON.stringify(rects)); },
+            800, 600, event.clientX + 30, event.clientY + 30
+        );
+    }
 }

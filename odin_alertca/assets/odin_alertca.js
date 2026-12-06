@@ -458,7 +458,7 @@ function toggleShowImage(event) {
         let data = ui.getListItemOfElement(cb);
         if (data) {
             if (data.window) {
-                ui.removeWindow(data.window);
+                data.window.close();
                 data.window = null;
             } else {
                 if (isShowLatest()) setShowLatest(false); // explicit image selection disables "show latest" mode
@@ -466,7 +466,7 @@ function toggleShowImage(event) {
                 setTimeout(() => { // otherwise the mouseUp will put the focus back on dataView
                     let uri = "./alertca-data/" + data.image;
                     let ce = selectedCameraEntry;
-                    let w = wnd.ImageWindow(
+                    let w = new wnd.ViewPointImageWindow(
                         imageTitle(data), null,
                         () => { ui.setCheckBox(cb, false); clearViewTrack(); },
                         uri, "",
@@ -535,7 +535,7 @@ function showLatestImageWindow() {
             y = r.top;
         }
 
-        let w = wnd.ImageWindow(
+        let w = new wnd.ViewPointImageWindow(
             imageTitle(data), null,
             () => latestImageClosed(w),
             uri, "",
@@ -552,7 +552,7 @@ function closeLatestImage() {
     if (latestImage) {
         let w = latestImage.window;
         latestImage = undefined; // before we remove it so that latestImageClosed() knows this was not a user action
-        ui.removeWindow(w);
+        w.close();
         updateLatestFov();
     }
 }
@@ -574,7 +574,7 @@ function closeExplicitImages() {
             if (data.window) {
                 let w = data.window;
                 data.window = null;
-                ui.removeWindow(w);
+                w.close();
             }
         });
     }

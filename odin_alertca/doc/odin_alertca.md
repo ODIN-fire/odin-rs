@@ -129,7 +129,7 @@ the ray of a visible point below the horizon does not hit the terrain (too high 
 
 ## Viewpoint Tracking
 
-Image windows (`odin_server/ui_windows.js` `ImageWindow`) have a "track viewpoint" checkbox. If checked, the mouse
+Image windows (`odin_server/ui_windows.js` `ViewPointImageWindow`) have a "track viewpoint" checkbox. If checked, the mouse
 position over the image is shown with a vertical and a horizontal line and reported (relative to the image center) to
 `odin_alertca.js`, which renders:
 

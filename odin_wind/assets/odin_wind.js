@@ -200,11 +200,13 @@ class Forecast {
 
     status () { return this[selDisplay][selSource].status; }
 
-    renderChanged () {
-        // TODO - to be consistent we either we have to set sliders upon source/display selection or we have
-        // to update all source/display entries here
-
-        this[selDisplay][selSource].setRenderOpts( renderControls.renderOpts(selDisplay));
+    // apply the current render options to all showing fields of the given display type. Hidden fields get them
+    // when they are shown (see showWindField)
+    renderChanged (displayType) {
+        let renderOpts = renderControls.renderOpts(displayType);
+        for (let field of Object.values(this[displayType])) {
+            if (field.isShowing()) field.setRenderOpts( renderOpts);
+        }
     }
 
     isShowing() { return Object.is( this.status(), wf.WindFieldStatus.SHOWING); }
@@ -212,7 +214,10 @@ class Forecast {
     getResolution() { return Object.is( selSource, WindNinjaSource) ? this.mesh : 3000; }
 
     showWindField (showIt) {
-        this[selDisplay][selSource].setVisible( showIt);
+        let field = this[selDisplay][selSource];
+        // render options might have changed since the field was created or last shown
+        if (showIt && !field.isShowing()) field.setRenderOpts( renderControls.renderOpts(selDisplay));
+        field.setVisible( showIt);
     }
 
     // this keeps them loaded but sets primitives invisible
@@ -608,9 +613,12 @@ function selectWindSource (event) {
 /* #region render settings **********************************************************************************/
 
 // called by our renderControls when the user changed render options for the given display type
+// This applies to all showing fields, not just the selected forecast
 function windRenderChanged (displayType) {
-    if (selectedForecast && Object.is( selDisplay, displayType)) {
-        selectedForecast.renderChanged();
+    for (let region of forecastRegions.values()) {
+        for (let forecast of region.forecasts) {
+            forecast.renderChanged( displayType);
+        }
     }
 }
 

@@ -133,6 +133,19 @@ impl ShareService {
         serde_json::to_string(&a).unwrap() // save to unwrap as we are explicitly constructing the JsonValue
     }
 
+    /// the RoleEntry for `role` if it is owned by the connection with `remote_addr`. Requests for roles that
+    /// exist but are owned by another connection are logged and ignored
+    fn owned_role (&mut self, role: &str, remote_addr: &SocketAddr, op: &str) -> Option<&mut RoleEntry> {
+        match self.user_roles.get_mut(role) {
+            Some(e) if e.remote_addr == *remote_addr => Some(e),
+            Some(_) => {
+                warn!("rejected {op} of role '{role}' by non-owner {remote_addr}");
+                None
+            }
+            None => None
+        }
+    }
+
     async fn schema_handler (schema: Arc<String>) -> Response {
         if let Ok(data) = load_asset(schema.as_str()) {
             get_asset_response(schema.as_str(), data)
@@ -274,7 +287,7 @@ impl SpaService for ShareService {
                 }
                 "releaseRoles" => {
                     if let Ok(roles) = serde_json::from_str::<Vec<String>>( ws_msg_parts.payload) {
-                        let released_roles: Vec<String> = roles.iter().filter(|r| self.user_roles.contains_key(*r)).map(|r| r.clone()).collect();
+                        let released_roles: Vec<String> = roles.into_iter().filter(|r| self.owned_role(r, remote_addr, "release").is_some()).collect();
                         if !released_roles.is_empty() {
                             for role in &released_roles {
                                 self.user_roles.remove(role);
@@ -287,7 +300,7 @@ impl SpaService for ShareService {
                 }
                 "startPublishRole" => {
                     if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get_mut(&role) {
+                        if let Some(e) = self.owned_role(&role, remote_addr, "startPublish") {
                             e.is_publishing = true;
                             let ws_msg = WsMsg::json( ShareService::mod_path(), "startPublish", role)?;
                             hself.send_msg( SendAllOthersWsMsg{except_addr: *remote_addr, ws_msg}).await;
@@ -296,7 +309,7 @@ impl SpaService for ShareService {
                 }
                 "stopPublishRole" => {
                     if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get_mut(&role) {
+                        if let Some(e) = self.owned_role(&role, remote_addr, "stopPublish") {
                             e.is_publishing = false;
                             let ws_msg = WsMsg::json( ShareService::mod_path(), "stopPublish", role)?;
                             hself.send_msg( SendAllOthersWsMsg{except_addr: *remote_addr, ws_msg}).await;
@@ -305,14 +318,14 @@ impl SpaService for ShareService {
                 }
                 "publishCmd" => { // pass msg verbatim to all subscribers of the publishing role
                     if let Ok(publish_cmd) = serde_json::from_str::<PublishCmd>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get(&publish_cmd.role) {
+                        if let Some(e) = self.owned_role(&publish_cmd.role, remote_addr, "publishCmd") {
                             hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await;
                         }
                     }
                 }
                 "publishMsg" => { // pass to all subscribers
                     if let Ok(publish_msg) = serde_json::from_str::<PublishMsg>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get(&publish_msg.role) {
+                        if let Some(e) = self.owned_role(&publish_msg.role, remote_addr, "publishMsg") {
                             // TODO - we could log messages here
                             hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await;
                         }     
@@ -384,6 +397,8 @@ pub struct PublishCmd {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PublishMsg {
     pub role: String,
-    pub msg: String,
+    pub msg: String, // the (single line) message header
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>, // optional (multi-line) message content
 }
 

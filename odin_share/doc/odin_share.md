@@ -193,8 +193,21 @@ view selection remotely. Although such actions are confined to the browser sandb
 only takes place if the user explicitly allows it and specifies from whom such shared commands are accepted. This is based
 on the *role* concept - if not already taken a user can identify/register for a role and then - separately - choose to 
 publish under that role. Other users will automatically see new roles (with their publishing status) and then - through
-opt-in - subscribe to certain roles, at which point they will receive published commands from that role. A user can
+opt-in - subscribe to certain roles, at which point they will receive published messages from that role. A user can
 register for multiple roles.
+
+Roles carry two types of items: text messages and commands (such as view changes). Since commands have a direct effect on
+the receiving user's display they require a second, explicit opt-in on both ends. The role lists of the `odin_share` UI
+therefore have separate "cmd" checkboxes: an own role only sends commands if it is publishing *and* its "cmd" box is
+checked, commands from an external role are only executed if the user is subscribed *and* has checked its "cmd" box.
+Checking "cmd" implies publishing/subscribing, un-checking "pub"/"sub" also clears "cmd". Command opt-ins are never
+enabled by default or by "sub all".
+
+Messages consist of a single line header that is shown in the message list, and optional multi-line content (marked
+with '≡' in the list). The "msg content" panel of the messages window serves both purposes: if a message is selected it
+shows its content (read-only), otherwise it is used to enter content for the next message to send. Clearing the message
+selection ("∅") restores the content that was entered before a message was selected. New messages are only selected
+automatically if the user is not composing a message.
 
 It is up to the JS modules of respective `SpaServices` which sync commands they support, both incoming through 
 
@@ -223,7 +236,9 @@ following functions:
 - `releaseRole (role)` - the converse (will fail if this is not an own role)
 - `publishRole (role, isPublishing)` - start/stop publishing under specified role 
 - `subscribeToExtRole (role, isSubscribed)` - start/end subscription to an external role
-- `publishCmd (cmd)` - send command to other users if there is a publishing own role and at least one remote subscriber
+- `setRoleCmdEnabled (role, isCmdEnabled)` - enable/disable sending (own role) or accepting (external role) commands
+- `publishCmd (cmd)` - send command to other users if there is a publishing own role with enabled commands and at least
+  one remote subscriber (which only executes it if it has enabled commands for this role)
 
 Only `publishCmd` is used by general JS modules, all other functions are just for speciality modules such as `odin_share.js`
 that implement remote sharing (normally through a dedicated UI).
