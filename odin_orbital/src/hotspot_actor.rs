@@ -45,6 +45,8 @@ use crate::{
     sentinel2::Sentinel2L1cMosaicSource,
     sentinel2_hotspots::{Sentinel2HotspotConfig, Sentinel2HotspotImporter},
     edge_hotspots::EdgeHotspotImporter,
+    cdse::{CdseClient, CdseConfig},
+    sentinel3_hotspots::{Sentinel3HotspotConfig, Sentinel3HotspotImporter},
     load_config, save_retrieved_hotspots_to, tle_store::SpaceTrackTleStore,
     CompletedOverpass, HotspotImporter, HotspotList, OrbitalSatelliteInfo, Overpass
 };
@@ -321,6 +323,7 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
     let sat_infos = OrbitalSatelliteInfo::from_filenames(sat_infos)?;
     let mut overpass_sats: Vec<OverpassSat> = Vec::with_capacity( sat_infos.len());
     let mut hotspot_sats: Vec<HotspotSat> = Vec::with_capacity( sat_infos.len());
+    let mut cdse: Option<Arc<CdseClient>> = None; // shared by all importers that use the Copernicus Data Space
 
     //--- the (multi-satellite) mosaic actor
     let mosaic: Option<OrbitalMosaic> = match mosaic_config {
@@ -369,6 +372,27 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
                     }
                     Err(e) => {
                         odin_common::report_config_error( format!("no {} hotspots: invalid or missing sentinel2_hotspots.ron config: {e}", sat_info.name));
+                        None
+                    }
+                }
+            }
+            "SLSTR" => { // Sentinel-3 - we import the NRT FRP product from the Copernicus Data Space
+                match load_config::<Sentinel3HotspotConfig>( "sentinel3_hotspots.ron") {
+                    Ok(config) => match get_cdse_client( &mut cdse) {
+                        Ok(client) => match Sentinel3HotspotImporter::new( config, sat_info.clone(), client) {
+                            Ok(importer) => Some( spawn_hotspot_actor( actor_system, &hserver, sat_info.clone(), importer)?),
+                            Err(e) => {
+                                odin_common::report_config_error( format!("no {} hotspots: invalid sentinel3_hotspots.ron config: {e}", sat_info.name));
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            odin_common::report_config_error( format!("no {} hotspots: invalid or missing cdse.ron config: {e}", sat_info.name));
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        odin_common::report_config_error( format!("no {} hotspots: invalid or missing sentinel3_hotspots.ron config: {e}", sat_info.name));
                         None
                     }
                 }
@@ -427,6 +451,14 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
     }
 
     Ok( OrbitalActors { overpass_sats, hotspot_sats, mosaic })
+}
+
+/// the shared CDSE client, created from `cdse.ron` when we first need it
+fn get_cdse_client (cdse: &mut Option<Arc<CdseClient>>)->Result<Arc<CdseClient>> {
+    if let Some(client) = cdse { return Ok( client.clone()) }
+    let client = Arc::new( CdseClient::new( load_config::<CdseConfig>( "cdse.ron")?)?);
+    *cdse = Some( client.clone());
+    Ok(client)
 }
 
 fn spawn_mosaic_actor<S: MosaicSource> (actor_system: &mut ActorSystem, hserver: &ActorHandle<SpaServerMsg>, actor_id: &str,

@@ -82,6 +82,9 @@ pub mod edge_hotspots;
 pub mod sentinel2_edge;
 pub mod mosaic_actor;
 pub mod mosaic_service;
+pub mod cdse;
+pub mod sentinel3;
+pub mod sentinel3_hotspots;
 
 define_load_config!{}
 define_load_asset!{}
@@ -269,6 +272,27 @@ pub async fn set_hotspot_heights (hotspots: &mut [Hotspot], dem: &odin_dem::DemS
         h.pos.round_to_decimals(0); // we don't need more than 1m
     }
     Ok(())
+}
+
+/// compute the (ellipsoid surface) footprint vertices (WS,ES,EN,WN before rotation) of a hotspot pixel at ECEF position `p`.
+/// `track` and `scan` are the along-track and cross-scan dimensions of the pixel in meters,
+/// `alpha` is the outgoing bearing from the hotspot to its closest ground track point
+pub fn compute_footprint (p: &Cartesian3, track: f64, scan: f64, alpha: f64)->[Cartesian3;4] {
+    let (u, u_east, u_north) = p.en_units();
+
+    let dw = u_east * track / 2.0;
+    let dh = u_north * scan / 2.0;
+
+    let mut vertices: [Cartesian3;4] = [
+        p - dw - dh, // WS
+        p + dw - dh, // ES
+        p + dw + dh, // EN
+        p - dw + dh, // WN
+    ];
+
+    Cartesian3::rotate_all(&u, alpha, &mut vertices);
+    Cartesian3::round_all( &mut vertices, 0);
+    vertices
 }
 
 /// set the `cluster` size of all hotspots with footprints <= [`MAX_CLUSTER_PIXEL_SIZE`]. Clusters are connected

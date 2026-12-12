@@ -1,0 +1,21 @@
+// satellite info for Copernicus Sentinel-3C / SLSTR (hotspots from the NRT FRP product, see sentinel3_hotspots.ron)
+
+OrbitalSatelliteInfo (
+    sat_id: 100690,
+    name: "S3C",
+
+    instrument: "SLSTR",
+    max_scan_angle: 39.6, // nadir view swath ~1420km
+    avg_height: 814500, // just to give a ballpark number ()
+    avg_swath_width: 710000, // in meters (single side)
+    avg_orbit_duration: Duration( secs: 6059, nanos: 0),
+
+    time_step: Duration( secs: 2, nanos: 0), // time step for calculating orbits
+
+    back_days: 3,    // initial historical data to retrieve
+    forward_days: 1, // for which we compute upcoming overpasses
+
+    max_completed: 12, // maximum number of completed overpasses/data sets to keep (SLSTR detects day and night)
+    max_upcoming: 4, // maximum number of upcoming overpasses to compute
+    max_tles: 16
+)

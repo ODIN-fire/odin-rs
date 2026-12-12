@@ -56,7 +56,11 @@ use crate::{load_asset, asset_uri, self_crate, get_asset_response, spawn_server_
 use crate::auth::{self, ServerAuth, ConnUser, MsgAcl, RoleSet, Revalidation, is_authorized};
 use crate::errors::{connect_error, init_error, op_failed, OdinServerError, OdinServerResult};
 
+use tokio::time::timeout;
+
 const HEARTBEAT_TIMER_ID: i64 = 1;
+const MAX_MISSED_PINGS: i64 = 3; // close connections that did not respond within this many heartbeat intervals
+const PING_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5); // don't block the server on stalled connections
 
 
 /// the trait that abstracts a single page application service, which normally represents a visualization
@@ -537,21 +541,25 @@ impl SpaServer {
         let name = raddr.to_string();
         let (mut ws_sender, mut ws_receiver) = ws.split();
 
+        let last_recv = WsConnection::new_last_recv();
         let ws_receiver_task = {
             let hself = hself.clone();
             let remote_addr = remote_addr.clone();
+            let last_recv = last_recv.clone();
 
             spawn( &name, async move {
                 while let Some(Ok(msg)) = ws_receiver.next().await {
-                    match msg.into_text() {
-                        Ok(msg) => {
+                    WsConnection::touch( &last_recv); // any message (including pongs) shows the connection is alive
+                    match msg {
+                        Message::Text(msg) => {
                             if !msg.is_empty() {
                                 hself.send_msg( DispatchIncomingWsMsg{remote_addr,ws_msg: msg.to_string()}).await;
                             }
                         }
-                        Err(e) => println!("ignoring binary message")
+                        Message::Close(_) => break,
+                        Message::Ping(_) | Message::Pong(_) => {} // pings are answered by axum
+                        Message::Binary(_) => println!("ignoring binary message")
                     }
-
                 }
                 hself.send_msg( RemoveWsConnection{remote_addr}).await;
             })?
@@ -559,7 +567,7 @@ impl SpaServer {
 
         let user_name = user.as_ref().map( |u| format!(" user '{}'", u.name)).unwrap_or_default();
         let out_acl = if user.is_some() { self.out_acl.clone() } else { None };
-        let conn = WsConnection { remote_addr, ws_sender, ws_receiver_task, user, out_acl };
+        let conn = WsConnection { remote_addr, ws_sender, ws_receiver_task, user, out_acl, last_recv };
         self.connections.insert( raddr, conn);
         println!("connection added: {remote_addr:?}{user_name} ({})", self.connections.len());
 
@@ -591,12 +599,38 @@ impl SpaServer {
         }
 
         if !self.connections.is_empty() {
-            let msg = Message::text( format!("__ping__ {}", epoch_millis())); // note this is not JSON
+            let now = epoch_millis();
+            let msg = Message::text( format!("__ping__ {now}")); // client side latency measurement (note this is not JSON)
+            let ping = Message::Ping( Bytes::new()); // protocol level ping - browsers automatically respond with a pong
 
+            // connections that silently dropped (no close from the client, e.g. network loss or sleeping laptops) do not
+            // end the receiver stream until the TCP connection times out, which can take a long time. Services that keep
+            // per-connection state (e.g. subscriptions) rely on `remove_connection` calls, hence we close connections
+            // that did not respond to MAX_MISSED_PINGS heartbeats or that we can't send to (within a timeout)
+            let max_silence = self.config.heartbeat_interval.map( |d| d.as_millis() as i64 * MAX_MISSED_PINGS).unwrap_or( i64::MAX);
+            let mut dropped: Vec<SocketAddr> = Vec::new();
             for conn in self.connections.values_mut() {
-                if let Err(e) = conn.ws_sender.send(msg.clone()).await {
-                    error!("failed to send ping to {:?}: {}", conn.remote_addr, e);
+                if now - conn.last_recv_millis() > max_silence {
+                    warn!("no response from {:?} for {}sec", conn.remote_addr, (now - conn.last_recv_millis()) / 1000);
+                    dropped.push( conn.remote_addr);
+                    continue
                 }
+
+                let sent = timeout( PING_SEND_TIMEOUT, async {
+                    conn.ws_sender.feed( msg.clone()).await?;
+                    conn.ws_sender.feed( ping.clone()).await?;
+                    conn.ws_sender.flush().await
+                }).await;
+                match sent {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { error!("failed to send ping to {:?}: {}", conn.remote_addr, e); dropped.push( conn.remote_addr); }
+                    Err(_) => { error!("ping send to {:?} timed out", conn.remote_addr); dropped.push( conn.remote_addr); }
+                }
+            }
+
+            for remote_addr in dropped {
+                println!("closing connection {remote_addr:?} (ping failed)");
+                self.close_connection( hself.clone(), remote_addr).await?;
             }
         }
         Ok(())
@@ -795,6 +829,33 @@ impl SpaServer {
         Ok(())
     }
 
+    /// send each message of the batch to its group of remote addresses. Messages to the same connection are fed and
+    /// then flushed once per connection (in batch order)
+    async fn send_ws_msg_batch (&mut self, batch: Vec<(Vec<SocketAddr>,String)>)->OdinServerResult<()> {
+        let mut fed: Vec<SocketAddr> = Vec::new();
+        for (addr_group, m) in batch {
+            let required = self.required_for( &m);
+            let ws_msg = Message::text(m);
+            for remote_addr in &addr_group {
+                if let Some(conn) = self.connections.get_mut( remote_addr) {
+                    if !conn.is_authorized_for( required) { continue }
+                    match conn.ws_sender.feed( ws_msg.clone()).await {
+                        Ok(()) => if !fed.contains( remote_addr) { fed.push( *remote_addr) },
+                        Err(e) => error!("failed to send ws message to {:?}: {}", conn.remote_addr, e)
+                    }
+                }
+            }
+        }
+        for remote_addr in &fed {
+            if let Some(conn) = self.connections.get_mut( remote_addr) {
+                if let Err(e) = conn.ws_sender.flush().await {
+                    error!("failed to flush ws messages to {:?}: {}", conn.remote_addr, e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// send a ws message to `remote_addr`
     async fn send_ws_msg (&mut self, remote_addr: SocketAddr, m: String)->OdinServerResult<()> {
         let required = self.required_for( &m);
@@ -877,6 +938,23 @@ pub struct SendGroupWsMsg {
     pub ws_msg: String,
 }
 
+/// send a batch of websocket messages, each one to its own group of remote addresses. This is the N:M version of
+/// [`SendGroupWsMsg`] for data that is distributed per connection (e.g. subscriptions), where each message is only
+/// serialized once and groups can overlap. Sending a single batch message per update cycle (instead of one actor
+/// message per data item) keeps the load on the server mailbox independent of the number of changed items.
+/// Addresses of closed connections are ignored
+#[derive(Debug,Clone,Default)]
+pub struct SendWsMsgBatch {
+    pub batch: Vec<(Vec<SocketAddr>,String)>, // (receivers, ws_msg) pairs
+}
+
+impl SendWsMsgBatch {
+    pub fn new ()->Self { SendWsMsgBatch{ batch: Vec::new() } }
+    pub fn push (&mut self, addr_group: Vec<SocketAddr>, ws_msg: String) { self.batch.push( (addr_group, ws_msg)) }
+    pub fn is_empty (&self)->bool { self.batch.is_empty() }
+    pub fn len (&self)->usize { self.batch.len() }
+}
+
 /// send websocket msg to `remote_addr``
 #[derive(Debug,Clone)]
 pub struct SendWsMsg {
@@ -895,7 +973,7 @@ pub struct CloseSessionConnections {
 }
 
 define_actor_msg_set! { pub SpaServerMsg =
-     AddWsConnection | DataAvailable | DispatchIncomingWsMsg | BroadcastWsMsg | SendAllOthersWsMsg | SendGroupWsMsg | SendWsMsg | RemoveWsConnection | Open |
+     AddWsConnection | DataAvailable | DispatchIncomingWsMsg | BroadcastWsMsg | SendAllOthersWsMsg | SendGroupWsMsg | SendWsMsgBatch | SendWsMsg | RemoveWsConnection | Open |
      CloseSessionConnections
 }
 
@@ -953,6 +1031,11 @@ impl_actor! { match actor_msg for Actor<SpaServer,SpaServerMsg> as
     SendGroupWsMsg => cont! {
         if let Err(e) = self.send_group_ws_msg( actor_msg.addr_group, actor_msg.ws_msg).await {
             error!("failed to send ws message: {e:?}");
+        }
+    }
+    SendWsMsgBatch => cont! {
+        if let Err(e) = self.send_ws_msg_batch( actor_msg.batch).await {
+            error!("failed to send ws message batch: {e:?}");
         }
     }
     SendWsMsg => cont! {

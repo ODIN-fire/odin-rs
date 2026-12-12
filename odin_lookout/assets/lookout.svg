@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="32.0px"
+   height="32.0px"
+   viewBox="0 0 32.0 32.0"
+   version="1.1"
+   id="SVGRoot"
+   sodipodi:docname="lookout.svg"
+   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
+   inkscape:export-filename="camera-sym.png"
+   inkscape:export-xdpi="156"
+   inkscape:export-ydpi="156"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview4367"
+     pagecolor="#ffffff"
+     bordercolor="#666666"
+     borderopacity="1.0"
+     inkscape:pageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:document-units="px"
+     showgrid="true"
+     inkscape:zoom="23.89446"
+     inkscape:cx="14.857"
+     inkscape:cy="15.631238"
+     inkscape:window-width="1928"
+     inkscape:window-height="1226"
+     inkscape:window-x="965"
+     inkscape:window-y="284"
+     inkscape:window-maximized="0"
+     inkscape:current-layer="layer1"
+     inkscape:showpageshadow="2"
+     inkscape:deskcolor="#d1d1d1">
+    <inkscape:grid
+       type="xygrid"
+       id="grid4430"
+       originx="0"
+       originy="0"
+       spacingy="1"
+       spacingx="1"
+       units="px" />
+  </sodipodi:namedview>
+  <defs
+     id="defs4362" />
+  <g
+     inkscape:label="Layer 1"
+     inkscape:groupmode="layer"
+     id="layer1">
+    <rect
+       style="fill:none;stroke-width:2.12596;stroke:none"
+       id="rect4649"
+       width="32"
+       height="32"
+       x="0"
+       y="0" />
+    <g
+       id="g2"
+       transform="matrix(1.5789097,0,0,1.5789097,-9.2625552,-9.2625552)">
+      <g
+         id="g1">
+        <ellipse
+           style="fill:#666666;stroke:#ececec;stroke-width:0.844949;stroke-opacity:1"
+           id="path3"
+           cx="16"
+           cy="16"
+           rx="5.4792666"
+           ry="5.3544788" />
+      </g>
+      <ellipse
+         style="fill:#666666;fill-opacity:1;stroke:#e6e6e6;stroke-width:0.884;stroke-dasharray:none;stroke-opacity:1"
+         id="path2"
+         cx="16"
+         cy="16"
+         rx="2.070873"
+         ry="2.0237098" />
+    </g>
+    <path
+       id="path4"
+       style="fill:#666666;stroke:#ececec;stroke-width:1.015;stroke-linecap:butt;stroke-linejoin:round;stroke-dasharray:none"
+       inkscape:transform-center-x="-7.1185343"
+       inkscape:transform-center-y="-3.9491824"
+       d="M 26.54038,15.049508 C 26.76447,11.223496 24.659524,7.9505448 20.799803,6.6121538 l 10.022806,-0.280215 z"
+       sodipodi:nodetypes="cccc" />
+  </g>
+</svg>

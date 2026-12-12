@@ -110,12 +110,15 @@ impl WindServer {
             let name = remote_addr.to_string();
             let (mut ws_sender, mut ws_receiver) = ws.split();
 
+            let last_recv = WsConnection::new_last_recv();
             let ws_receiver_task = {
                 let hself = hself.clone();
                 let remote_addr = remote_addr.clone();
+                let last_recv = last_recv.clone();
 
                 spawn( &name, async move {
                     while let Some(Ok(msg)) = ws_receiver.next().await {
+                        WsConnection::touch( &last_recv);
                         match msg.into_text() {
                             Ok(msg) => {
                                 if !msg.is_empty() {
@@ -133,7 +136,7 @@ impl WindServer {
             };
 
             info!("connected to client {}", remote_addr);
-            self.connections.insert( remote_addr.clone(), WsConnection{ remote_addr, ws_sender, ws_receiver_task, user: None, out_acl: None });
+            self.connections.insert( remote_addr.clone(), WsConnection{ remote_addr, ws_sender, ws_receiver_task, user: None, out_acl: None, last_recv });
         }
 
         Ok(())

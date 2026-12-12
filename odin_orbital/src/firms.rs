@@ -35,7 +35,7 @@ use odin_common::{
 use odin_dem::DemSource;
 use odin_macro::public_struct;
 use crate::{errors::{op_failed, OdinOrbitalError, Result}, HotspotList, OrbitalSatelliteInfo};
-use crate::{Hotspot, HotspotConfidence, HotspotImporter, overpass::Overpass, CompletedOverpass};
+use crate::{Hotspot, HotspotConfidence, HotspotImporter, overpass::Overpass, CompletedOverpass, compute_footprint};
 
 /// config of how/when to access hotspot data for supported satellites from FIRMS 
 #[derive(Debug,Serialize,Deserialize,Clone)]
@@ -475,28 +475,6 @@ pub fn read_hotspots<R> (reader: impl io::Read, cops: &mut VecDeque<CompletedOve
 
     Ok((changed_overpasses,last_date))
 }        
-
-
-
-/// scan and track are cross-scan and along-track dimentions of hotspot in meters
-/// alpha is the outgoing bearing from the hotspot to its closest ground track point
-fn compute_footprint( p: &Cartesian3, track: f64, scan: f64, alpha: f64)->[Cartesian3;4] {
-    let (u, u_east, u_north) = p.en_units();
-
-    let dw = u_east * track / 2.0;
-    let dh = u_north * scan / 2.0;
-
-    let mut vertices: [Cartesian3;4] = [
-        p - dw - dh, // WS
-        p + dw - dh, // ES
-        p + dw + dh, // EN
-        p - dw + dh, // WN
-    ];
-
-    Cartesian3::rotate_all(&u, alpha, &mut vertices);
-    Cartesian3::round_all( &mut vertices, 0);
-    vertices
-}
 
 
 

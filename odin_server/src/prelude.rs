@@ -14,7 +14,7 @@
 pub use crate::{
     self_crate, asset_uri, proxy_uri, build_service, get_asset_response, compressable_file_response, file_response,
     spa::{SpaServer, SpaServerMsg, SpaServerState, SpaComponents, SpaService, WsConnection, SpaServiceList, DataAvailable,
-        SendWsMsg, SendGroupWsMsg, SendAllOthersWsMsg, BroadcastWsMsg, WsMsgReaction, open
+        SendWsMsg, SendGroupWsMsg, SendWsMsgBatch, SendAllOthersWsMsg, BroadcastWsMsg, WsMsgReaction, open
     },
     delta_edge::{DeltaEdgeServer, DeltaEdgeServerMsg, DeltaEdgeStore, DeltaEdgeConfig, DeltaEdgeClient, UpdatePartition, SetNextPartition,
         PartitionUpdate, PartitionSpec, PartitionState, EdgeItem, Progress, EdgePollResult, EdgePartitionData

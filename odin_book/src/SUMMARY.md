@@ -52,6 +52,7 @@
 - [5. Application Domain Crates](app_crates.md)
     - [odin_adsb](odin_adsb/odin_adsb.md)
     - [odin_alertca](odin_alertca/odin_alertca.md)
+    - [odin_lookout](odin_lookout/odin_lookout.md)
     - [odin_fires](odin_fires/odin_fires.md)
     - [odin_bushfire](odin_bushfire/odin_bushfire.md)
     - [odin_geolayer](odin_geolayer/odin_geolayer.md)
@@ -72,6 +73,7 @@
 - [6. ODIN Example Applications](examples.md)
     - [odin_live](odin_live/odin_live.md)
     - [odin_live_aus](odin_live_aus/odin_live_aus.md)
+    - [odin_live_fire](odin_live_fire/odin_live_fire.md)
 
 - [7. ODIN Tool Crates](tool-crates.md)
     - [mkslides](mkslides/mkslides.md)

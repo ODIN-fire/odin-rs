@@ -196,9 +196,9 @@ function createWindow() {
     return ui.Window("Orbiting Satellites", "orbital", "./asset/odin_orbital/polar-sat-icon.svg")(
         ui.LayerPanel("orbital"),
         ui.Panel("area", false)(
-            (sharedAreasView = ui.TreeList("orbital.areas", 10, "30rem", setAreaFromSelection)),
+            (sharedAreasView = ui.TreeList("orbital.areas", 8, "28rem", setAreaFromSelection)),
+            ui.TextInput("area","orbital.bounds", "20rem", { placeHolder: "enter lat,lon bounds (WSEN order)", changeAction: setAreaFromInput, isFixed: true }),
             ui.RowContainer()(
-              ui.TextInput("area","orbital.bounds", "20rem", { placeHolder: "enter lat,lon bounds (WSEN order)", changeAction: setAreaFromInput, isFixed: true }),
               ui.Button("pick", pickArea),
               ui.Button("clear", clearArea),
               ui.Button( "zoom", zoomToArea)
@@ -206,43 +206,38 @@ function createWindow() {
             (areaInfoText = ui.VarText("", "orbital.bounds-info"))
         ),
         ui.Panel("satellite overpasses:", true)(
-            ui.List("orbital.satellites", 5, selectOrbitalSatellite),
-
+            ui.List("orbital.satellites", 7, selectOrbitalSatellite),
             ui.RowContainer("start")(
-                ui.RowContainer(null,null,"upcoming overpasses")(
-                    ui.List("orbital.upcoming", 5)
-                ),
-                ui.HorizontalSpacer(0.3),
-                ui.RowContainer(null,null,"completed overpasses")(
-                    ui.List("orbital.past", 5, selectCompleted)
-                )
+                ui.Label("upcoming"),
+                ui.List("orbital.upcoming", 4)
             ),
-            ui.RowContainer()(
-                ui.CheckBox("sel sat", toggleSelSatOnly, "orbital.sel_sat"),
-                ui.CheckBox("area", toggleAreaHotspotsOnly, "orbital.area_hs_only"),
-                ui.CheckBox("follow", toggleFollowLatest, "orbital.follow_latest"),
-                ui.CheckBox("history", toggleShowHistory, "orbital.show_history"),
-                ui.HorizontalSpacer(0.5),
-                (clusterChoice = ui.Choice("cluster", "orbital.cluster", selectMinClusterSize, "3.3rem")),
-                ui.HorizontalSpacer(0.5),
-                ui.ListControls("orbital.past",null,null,null,null,clearOrbits)
+            ui.RowContainer("start")(
+                ui.ColumnContainer("start")(
+                    ui.Label("completed"),
+                    ui.CheckBox("sel sat", toggleSelSatOnly, "orbital.sel_sat"),
+                    ui.CheckBox("area", toggleAreaHotspotsOnly, "orbital.area_hs_only"),
+                    ui.CheckBox("follow", toggleFollowLatest, "orbital.follow_latest"),
+                    ui.CheckBox("history", toggleShowHistory, "orbital.show_history")
+                ),
+                ui.ColumnContainer()(
+                    ui.List("orbital.past", 6, selectCompleted),
+                    ui.RowContainer()(
+                        (clusterChoice = ui.Choice("cluster", "orbital.cluster", selectMinClusterSize, "3.3rem")),
+                        ui.HorizontalSpacer(2),
+                        ui.ListControls("orbital.past",null,null,null,null,clearOrbits)
+                    )
+                )
             )
         ),
         ui.Panel("hotspots", false)(
             ui.List("orbital.hotspots", 10, null, null, null, zoomToHotspot)
         ),
         ui.Panel("display parameters", false)(
-            ui.RowContainer()(
-                ui.ColumnContainer("align_right")(
-                    ui.Slider("max age [d]", "orbital.history", setOrbitalHistory),
-                    ui.Slider("bright [K]", "orbital.bright", setOrbitalBrightThreshold),
-                    ui.Slider("frp [MW]", "orbital.frp", setOrbitalFrpThreshold)
-                ),
-                ui.ColumnContainer("align_right")(
-                    ui.Slider("size [pix]", "orbital.pixsize", setOrbitalPixelSize),
-                    ui.Slider("outline [pix]", "orbital.outline", setOrbitalOutlineWidth)
-                )
-            )
+            ui.Slider("max age [d]", "orbital.history", setOrbitalHistory),
+            ui.Slider("bright [K]", "orbital.bright", setOrbitalBrightThreshold),
+            ui.Slider("frp [MW]", "orbital.frp", setOrbitalFrpThreshold),
+            ui.Slider("size [pix]", "orbital.pixsize", setOrbitalPixelSize),
+            ui.Slider("outline [pix]", "orbital.outline", setOrbitalOutlineWidth)
         )
     );
 }
@@ -253,8 +248,7 @@ function initSatelliteView() {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
             { name: "show", tip: "show/hide satellite", width: "3rem", attrs: [], map: e => ui.createCheckBox(e.show, toggleShowSatellite) },
             { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => e.satName },
-            { name: "swt", tip: "half swath width [km]", width: "4rem", attrs:["fixed", "alignRight"], map: e => util.f_0.format(e.avgSwathWidth / 1000.0) },
-            { name: "rev", tip: "orbital period [min]", width: "3rem", attrs:["fixed", "alignRight"], map: e => util.f_0.format(e.avgOrbitDuration) },
+            { name: "swt", tip: "half swath width [km]", width: "4rem", attrs:["fixed", "alignRight"], map: e => Math.round(e.avgSwathWidth / 1000.0) },
             { name: "next", tip: "next upcoming overpass (local)", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.next) },
             { name: "last", tip: "most recent overpass (local)", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.prev) }
 
@@ -269,6 +263,7 @@ function initUpcomingView() {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
             { name: "swt", tip: "show swath/ground track", width: "2rem", attrs: [], map: e => ui.createCheckBox(e.showSwath, toggleShowSwath) },
             { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => satName(e.satId) },
+            ui.listItemSpacerColumn(8),
             { name: "date", tip: "overpass end date", width: "7rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.end) }        ]);
     }
     return view;
@@ -306,9 +301,9 @@ function initAreasView() {
     let view = ui.getList("orbital.areas");
     if (view) {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "west", tip: "longitude", width:  "6rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.west,3)},
+            { name: "west", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.west,3)},
             { name: "south", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.south,3)},
-            { name: "east", tip: "longitude", width:  "6rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.east,3)},
+            { name: "east", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.east,3)},
             { name: "north", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.north,3)},
         ]);
     }

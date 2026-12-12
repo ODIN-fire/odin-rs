@@ -116,7 +116,8 @@ run_actor_system!( actor_system => {
     let data = odin_orbital::load_config( "firms-aus.ron")?;
     let orbital_sat_configs = vec![
         "noaa-21_viirs.ron", "noaa-20_viirs.ron", "snpp_viirs.ron",
-        "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron", // those don't have hotspot data yet
+        "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron",
+        "sentinel-3a_slstr.ron", "sentinel-3b_slstr.ron",
     ];
     let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, None, &orbital_sat_configs)?; // no mosaics yet
     let svc_list = orbital_actors.add_services( svc_list);

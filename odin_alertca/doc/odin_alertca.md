@@ -1,5 +1,9 @@
 # odin_alertca
 
+> **Note**: `odin_alertca` is going to be replaced by [`odin_lookout`](../odin_lookout/odin_lookout.md), which uses the
+> larger ALERTWest network (including the AlertCalifornia PTZ cameras), supports multiple camera providers and types, and
+> on-demand user subscriptions and viewsheds.
+
 The `odin_alertca` app domain crate imports images from configured [AlertCalifornia.org](https://alertcalifornia.org/) cameras.
 AlertCalifornia is a ucsd.edu program that makes more than 1000 live camera feeds (mostly from utility providers) available for
 wildfire detection.

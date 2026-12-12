@@ -296,6 +296,57 @@ executes a `DataAction` that is stored in one of its fields which is set from th
 action that creates a JSON message from the updated data and sends it as a `BroadcastWsMsg` message to the `SpaServer`. The
 server then distributes the JSON message over the websockets of all of its current connections.
 
+### Per-Connection Data Distribution
+
+Broadcasting is the default since it is simple and efficient, but some services have to distribute data per connection,
+e.g. if users explicitly subscribe to data items (see [`odin_lookout`](../odin_lookout/odin_lookout.md#subscriptions)).
+The `SpaServer` supports the following targeted send messages:
+
+| message            | receivers |
+|--------------------|-----------|
+| `SendWsMsg`        | one connection (`remote_addr`) |
+| `SendAllOthersWsMsg` | all connections except one (e.g. the originator of a shared item) |
+| `SendGroupWsMsg`   | one group of connections (`addr_group`) for one message |
+| `SendWsMsgBatch`   | N:M - a batch of `(addr_group, ws_msg)` pairs, each message to its own group |
+
+`SendWsMsgBatch` is meant for *DataActors* that produce a set of changed items per update cycle, each with its own
+(overlapping) set of subscribers. Sending one `SendGroupWsMsg` per item would put one message per changed item into
+the server mailbox for each cycle. With a batch the *DataActor* serializes each item only once and the mailbox load
+does not depend on the number of changed items:
+
+```rust
+let mut batch = SendWsMsgBatch::new();
+for item in changed_items {
+    let receivers: Vec<SocketAddr> = subscribers_of( &item);
+    if !receivers.is_empty() { batch.push( receivers, item_ws_msg( &item)); }
+}
+hserver.try_send_msg( batch)?;
+```
+
+The server feeds all messages of a batch to their connections (in batch order) and then flushes each connection once.
+Role based filtering of outgoing messages (see [Authentication and Authorization](#authentication-and-authorization))
+is applied per message, and addresses of connections that were closed in the meantime are ignored.
+
+Who owns the subscription state is up to the application. In `odin_lookout` it is the *DataActor*, which needs it
+anyway to decide what to retrieve, while the `SpaService` only forwards subscription requests and connection removals
+(`SpaService::remove_connection(..)`) to it.
+
+### Connection Liveness
+
+Services that keep per-connection state rely on `SpaService::remove_connection(..)` calls to clean it up. This is
+called when the websocket receiver stream of a connection ends, which happens immediately if the browser closes the
+connection (e.g. the tab is closed). Connections can also drop silently though (network loss, sleeping laptops), in
+which case the TCP connection might not time out for a long time.
+
+If the server config has a `heartbeat_interval` the server therefore
+
+- sends a protocol level websocket `Ping` with each heartbeat (in addition to the text `__ping__` message that clients
+  use for latency measurement). Browsers answer pings automatically (RFC 6455), even for background tabs
+- records the time of the last message received on each connection (including `Pong` frames) in `WsConnection::last_recv`
+- closes connections that have not sent anything for 3 heartbeat intervals, or whose ping could not be sent within 5s
+  (which also prevents stalled connections from blocking the server actor). Closing calls `remove_connection(..)` of all
+  services
+
 
 ## Instantiating the Web Application Actor System
 

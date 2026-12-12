@@ -1,0 +1,1226 @@
+[
+ {
+  "name": "Axis-MtChaul",
+  "source": "Mt_Chual",
+  "site": {
+   "id": "2154",
+   "description": null,
+   "latitude": "37.119350",
+   "longitude": "-121.834267",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:48Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:48Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2154/2026/12/09/Mt_Chual_1796853048_3514.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:48Z",
+   "pan": "292.83",
+   "tilt": "-8.78",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:48Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:48Z",
+   "line": "37.119350,-121.834267 37.124975,-121.850958"
+  }
+ },
+ {
+  "name": "Axis-MtRodoni1",
+  "source": "Mt_Rodoni_1",
+  "site": {
+   "id": "2188",
+   "description": null,
+   "latitude": "37.218102",
+   "longitude": "-122.032600",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:23Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:23Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2188/2026/12/09/Mt_Rodoni_1_1796853023_5914.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:23Z",
+   "pan": "35.04",
+   "tilt": "-6.21",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:23Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:23Z",
+   "line": "37.218102,-122.032600 37.229974,-122.022188"
+  }
+ },
+ {
+  "name": "Axis-BarnabeEast",
+  "source": "Barnabe_Peak_East",
+  "site": {
+   "id": "1809",
+   "description": null,
+   "latitude": "38.026779",
+   "longitude": "-122.716362",
+   "altitude": null,
+   "county": "Marin",
+   "state": "CA",
+   "time": "2026-12-09T21:50:41Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:41Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1809/2026/12/09/Barnabe_Peak_East_1796853041_3874.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:41Z",
+   "pan": "89.98",
+   "tilt": "-2.54",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:41Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:41Z",
+   "line": "38.026779,-122.716362 38.026783,-122.698032"
+  }
+ },
+ {
+  "name": "Axis-Henrietta",
+  "source": "Henrietta_Peak_1",
+  "site": {
+   "id": "2015",
+   "description": null,
+   "latitude": "36.903400",
+   "longitude": "-121.230103",
+   "altitude": null,
+   "county": "SanBenito",
+   "state": "CA",
+   "time": "2026-12-09T21:50:41Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:41Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2015/2026/12/09/Henrietta_Peak_1_1796853041_2629.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:41Z",
+   "pan": "254.51",
+   "tilt": "-1.68",
+   "zoom": "1969"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:41Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:41Z",
+   "line": "36.903400,-121.230103 36.899525,-121.247503"
+  }
+ },
+ {
+  "name": "Axis-MontebelloPreserve",
+  "source": "Montebello_Preserve",
+  "site": {
+   "id": "2136",
+   "description": null,
+   "latitude": "37.324726",
+   "longitude": "-122.167801",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:44Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:44Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2136/2026/12/09/Montebello_Preserve_1796853044_3765.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:44Z",
+   "pan": "216.31",
+   "tilt": "-2.25",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:44Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:44Z",
+   "line": "37.324726,-122.167801 37.313040,-122.178551"
+  }
+ },
+ {
+  "name": "Axis-MtBurdellSouth1",
+  "source": "Mt_Burdell_South",
+  "site": {
+   "id": "2668",
+   "description": null,
+   "latitude": "38.145003",
+   "longitude": "-122.594031",
+   "altitude": null,
+   "county": "Marin",
+   "state": "CA",
+   "time": "2026-12-09T21:50:41Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:41Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2668/2026/12/09/Mt_Burdell_South_1796853041_7275.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:41Z",
+   "pan": "270.57",
+   "tilt": "-1.86",
+   "zoom": "3"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:41Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:41Z",
+   "line": "38.145003,-122.594031 38.145145,-122.612389"
+  }
+ },
+ {
+  "name": "Axis-SunolRidge1",
+  "source": "Sunol_Ridge",
+  "site": {
+   "id": "2600",
+   "description": null,
+   "latitude": "37.620219",
+   "longitude": "-121.922154",
+   "altitude": null,
+   "county": "Alameda",
+   "state": "CA",
+   "time": "2026-12-09T21:50:39Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:39Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2600/2026/12/09/Sunol_Ridge_1796853039_8274.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:39Z",
+   "pan": "77.78",
+   "tilt": "-1.89",
+   "zoom": "1802"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:39Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:39Z",
+   "line": "37.620219,-121.922154 37.623287,-121.904337"
+  }
+ },
+ {
+  "name": "Axis-SkylineCollege",
+  "source": "Skyline_College",
+  "site": {
+   "id": "2394",
+   "description": null,
+   "latitude": "37.628502",
+   "longitude": "-122.469704",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:49Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:49Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2394/2026/12/09/Skyline_College_1796853049_9206.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:49Z",
+   "pan": "224.91",
+   "tilt": "-1.80",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:49Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:49Z",
+   "line": "37.628502,-122.469704 37.618232,-122.482573"
+  }
+ },
+ {
+  "name": "Axis-CarolDrive2",
+  "source": "Carol_Drive_Santa_Clara_2",
+  "site": {
+   "id": "1882",
+   "description": null,
+   "latitude": "37.287498",
+   "longitude": "-121.865799",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:44Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:44Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1882/2026/12/09/Carol_Drive_Santa_Clara_2_1796853044_1073.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:44Z",
+   "pan": "357.43",
+   "tilt": "-12.65",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:44Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:44Z",
+   "line": "37.287498,-121.865799 37.301984,-121.866614"
+  }
+ },
+ {
+  "name": "Axis-MtRodoni2",
+  "source": "Mt_Rodoni_2",
+  "site": {
+   "id": "2189",
+   "description": null,
+   "latitude": "37.218102",
+   "longitude": "-122.032600",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-11-01T07:11:49Z"
+  },
+  "image": {
+   "time": "2026-11-01T07:11:49Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2189/2026/11/01/Mt_Rodoni_2_1793517109_6100.jpg"
+  },
+  "position": {
+   "time": "2026-11-01T07:11:49Z",
+   "pan": "129.06",
+   "tilt": "-7.20",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-11-01T07:11:49Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-11-01T07:11:49Z",
+   "line": "37.218102,-122.032600 37.208964,-122.018522"
+  }
+ },
+ {
+  "name": "Axis-RedwoodCity1",
+  "source": "Redwood_City_1",
+  "site": {
+   "id": "11097",
+   "description": null,
+   "latitude": "37.488216",
+   "longitude": "-122.230957",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:36Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:36Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/11097/2026/12/09/Redwood_City_1_1796853036_8130.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:36Z",
+   "pan": "214.63",
+   "tilt": "-0.51",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:36Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:36Z",
+   "line": "37.488216,-122.230957 37.476284,-122.241296"
+  }
+ },
+ {
+  "name": "Axis-RockyRidge1",
+  "source": "Rocky_Ridge_1",
+  "site": {
+   "id": "2329",
+   "description": null,
+   "latitude": "37.815887",
+   "longitude": "-122.062332",
+   "altitude": null,
+   "county": "ContraCosta",
+   "state": "CA",
+   "time": "2026-12-09T21:50:37Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:37Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2329/2026/12/09/Rocky_Ridge_1_1796853037_5329.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:37Z",
+   "pan": "81.73",
+   "tilt": "-4.51",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:37Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:37Z",
+   "line": "37.815887,-122.062332 37.817971,-122.044244"
+  }
+ },
+ {
+  "name": "Axis-BrionesTabletop",
+  "source": "Briones_Tabletop",
+  "site": {
+   "id": "1855",
+   "description": null,
+   "latitude": "37.932339",
+   "longitude": "-122.123383",
+   "altitude": null,
+   "county": "ContraCosta",
+   "state": "CA",
+   "time": "2026-12-09T21:50:48Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:48Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1855/2026/12/09/Briones_Tabletop_1796853048_5524.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:48Z",
+   "pan": "41.41",
+   "tilt": "-6.18",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:48Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:48Z",
+   "line": "37.932339,-122.123383 37.943213,-122.111273"
+  }
+ },
+ {
+  "name": "Axis-JasperRidge",
+  "source": "Jasper_Ridge_Bio_Presv",
+  "site": {
+   "id": "2039",
+   "description": null,
+   "latitude": "37.405281",
+   "longitude": "-122.239601",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:39Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:39Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2039/2026/12/09/Jasper_Ridge_Bio_Presv_1796853039_1868.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:39Z",
+   "pan": "186.22",
+   "tilt": "0.80",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:39Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:39Z",
+   "line": "37.405281,-122.239601 37.390866,-122.241570"
+  }
+ },
+ {
+  "name": "Axis-Watsonville1",
+  "source": "Watsonville_1",
+  "site": {
+   "id": "4713",
+   "description": null,
+   "latitude": "36.908399",
+   "longitude": "-121.755682",
+   "altitude": null,
+   "county": "SantaCruz",
+   "state": "CA",
+   "time": "2026-12-09T21:50:46Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:46Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/4713/2026/12/09/Watsonville_1_1796853046_6377.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:46Z",
+   "pan": "19.99",
+   "tilt": "-0.01",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:46Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:46Z",
+   "line": "36.908399,-121.755682 36.922027,-121.749508"
+  }
+ },
+ {
+  "name": "Axis-SanBrunoMtn1",
+  "source": "San_Bruno_Mountain",
+  "site": {
+   "id": "4706",
+   "description": null,
+   "latitude": "37.687371",
+   "longitude": "-122.435452",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:46Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:46Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/4706/2026/12/09/San_Bruno_Mountain_1796853046_7245.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:46Z",
+   "pan": "125.19",
+   "tilt": "-2.97",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:46Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:46Z",
+   "line": "37.687371,-122.435452 37.679014,-122.420542"
+  }
+ },
+ {
+  "name": "Axis-Brookdale",
+  "source": "Brookdale",
+  "site": {
+   "id": "1859",
+   "description": null,
+   "latitude": "37.113949",
+   "longitude": "-122.104172",
+   "altitude": null,
+   "county": "SantaCruz",
+   "state": "CA",
+   "time": "2026-12-09T21:50:47Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:47Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1859/2026/12/09/Brookdale_1796853047_1339.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:47Z",
+   "pan": "234.50",
+   "tilt": "3.18",
+   "zoom": "835"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:47Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:47Z",
+   "line": "37.113949,-122.104172 37.105527,-122.118911"
+  }
+ },
+ {
+  "name": "Axis-WiedemannHill",
+  "source": "Wiedemann_Hill",
+  "site": {
+   "id": "2502",
+   "description": null,
+   "latitude": "37.738091",
+   "longitude": "-121.994751",
+   "altitude": null,
+   "county": "Alameda",
+   "state": "CA",
+   "time": "2026-12-09T21:50:37Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:37Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2502/2026/12/09/Wiedemann_Hill_1796853037_5749.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:37Z",
+   "pan": "188.68",
+   "tilt": "-6.53",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:37Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:37Z",
+   "line": "37.738091,-121.994751 37.723757,-121.997506"
+  }
+ },
+ {
+  "name": "Axis-MtDiabloWest",
+  "source": "Mt_Diablo_West",
+  "site": {
+   "id": "2158",
+   "description": null,
+   "latitude": "37.881699",
+   "longitude": "-121.919083",
+   "altitude": null,
+   "county": "ContraCosta",
+   "state": "CA",
+   "time": "2026-11-20T22:21:45Z"
+  },
+  "image": {
+   "time": "2026-11-20T22:21:45Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2158/2026/11/20/Mt_Diablo_West_1795213305_7844.jpg"
+  },
+  "position": {
+   "time": "2026-11-20T22:21:45Z",
+   "pan": "118.55",
+   "tilt": "-5.28",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-11-20T22:21:45Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-11-20T22:21:45Z",
+   "line": "37.881699,-121.919083 37.874768,-121.903015"
+  }
+ },
+ {
+  "name": "Axis-PressonHill1",
+  "source": "Presson_Hill_1",
+  "site": {
+   "id": "2277",
+   "description": null,
+   "latitude": "37.166565",
+   "longitude": "-121.926453",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:36Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:36Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2277/2026/12/09/Presson_Hill_1_1796853036_5633.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:36Z",
+   "pan": "245.62",
+   "tilt": "2.18",
+   "zoom": "3000"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:36Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:36Z",
+   "line": "37.166565,-121.926453 37.160578,-121.942955"
+  }
+ },
+ {
+  "name": "Axis-Burdell",
+  "source": "Mt_Burdell_1",
+  "site": {
+   "id": "2153",
+   "description": null,
+   "latitude": "38.149868",
+   "longitude": "-122.593246",
+   "altitude": null,
+   "county": "Marin",
+   "state": "CA",
+   "time": "2026-12-09T19:47:03Z"
+  },
+  "image": {
+   "time": "2026-12-09T19:47:03Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2153/2026/12/09/Mt_Burdell_1_1796845623_5034.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T19:47:03Z",
+   "pan": "342.85",
+   "tilt": "-2.14",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T19:47:03Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T19:47:03Z",
+   "line": "38.149868,-122.593246 38.163722,-122.598662"
+  }
+ },
+ {
+  "name": "Axis-Henrietta2",
+  "source": "Henrietta_Peak_2",
+  "site": {
+   "id": "2016",
+   "description": null,
+   "latitude": "36.903400",
+   "longitude": "-121.230103",
+   "altitude": null,
+   "county": "SanBenito",
+   "state": "CA",
+   "time": "2026-12-09T21:50:38Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:38Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2016/2026/12/09/Henrietta_Peak_2_1796853038_7855.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:38Z",
+   "pan": "16.10",
+   "tilt": "-3.43",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:38Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:38Z",
+   "line": "36.903400,-121.230103 36.917333,-121.225095"
+  }
+ },
+ {
+  "name": "Axis-FoothillsPark",
+  "source": "Foothills_Park",
+  "site": {
+   "id": "1978",
+   "description": null,
+   "latitude": "37.366447",
+   "longitude": "-122.173805",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:42Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:42Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1978/2026/12/09/Foothills_Park_1796853042_9069.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:42Z",
+   "pan": "226.89",
+   "tilt": "-3.77",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:42Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:42Z",
+   "line": "37.366447,-122.173805 37.356536,-122.187066"
+  }
+ },
+ {
+  "name": "Axis-MtHamiltonSCC2",
+  "source": "Mt_Hamilton_SCC_2",
+  "site": {
+   "id": "2166",
+   "description": null,
+   "latitude": "37.341301",
+   "longitude": "-121.642899",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:45Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:45Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2166/2026/12/09/Mt_Hamilton_SCC_2_1796853045_9228.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:45Z",
+   "pan": "261.42",
+   "tilt": "-2.10",
+   "zoom": "2818"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:45Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:45Z",
+   "line": "37.341301,-121.642899 37.339136,-121.660857"
+  }
+ },
+ {
+  "name": "Axis-CSMScience36",
+  "source": "Coll_of_San_Mateo_Bldg36",
+  "site": {
+   "id": "1900",
+   "description": null,
+   "latitude": "37.537663",
+   "longitude": "-122.337219",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:39Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:39Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1900/2026/12/09/Coll_of_San_Mateo_Bldg36_1796853039_1550.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:39Z",
+   "pan": "280.67",
+   "tilt": "-1.45",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:39Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:39Z",
+   "line": "37.537663,-122.337219 37.540346,-122.355114"
+  }
+ },
+ {
+  "name": "Axis-PillarPoint",
+  "source": "Pillar_Point",
+  "site": {
+   "id": "2252",
+   "description": null,
+   "latitude": "37.501495",
+   "longitude": "-122.483154",
+   "altitude": null,
+   "county": "SanMateo",
+   "state": "CA",
+   "time": "2026-12-09T21:50:39Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:39Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2252/2026/12/09/Pillar_Point_1796853039_3697.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:39Z",
+   "pan": "68.29",
+   "tilt": "6.41",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:39Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:39Z",
+   "line": "37.501495,-122.483154 37.506858,-122.466243"
+  }
+ },
+ {
+  "name": "Axis-MiliasRanch2",
+  "source": "Milias_Ranch_2",
+  "site": {
+   "id": "2659",
+   "description": null,
+   "latitude": "37.048428",
+   "longitude": "-121.487860",
+   "altitude": null,
+   "county": "SantaClara",
+   "state": "CA",
+   "time": "2026-12-09T21:50:44Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:44Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2659/2026/12/09/Milias_Ranch_2_1796853044_3904.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:44Z",
+   "pan": "309.24",
+   "tilt": "-0.50",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:44Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:44Z",
+   "line": "37.048428,-121.487860 37.057600,-121.501874"
+  }
+ },
+ {
+  "name": "Axis-EvoraRoad1",
+  "source": "Evora_Road",
+  "site": {
+   "id": "2592",
+   "description": null,
+   "latitude": "38.021195",
+   "longitude": "-121.987778",
+   "altitude": null,
+   "county": "ContraCosta",
+   "state": "CA",
+   "time": "2026-12-09T21:50:36Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:36Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2592/2026/12/09/Evora_Road_1796853036_1645.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:36Z",
+   "pan": "88.19",
+   "tilt": "-11.99",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:36Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:36Z",
+   "line": "38.021195,-121.987778 38.021652,-121.969459"
+  }
+ },
+ {
+  "name": "Big_Rock_Ridge",
+  "source": "Big_Rock_Ridge",
+  "site": {
+   "id": "1829",
+   "description": null,
+   "latitude": "38.059288",
+   "longitude": "-122.604385",
+   "altitude": null,
+   "county": "Marin",
+   "state": "CA",
+   "time": "2025-08-15T17:41:28Z"
+  },
+  "image": {
+   "time": "2025-08-15T17:41:28Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1829/2025/08/15/Big_Rock_Ridge_1755279688_7457.jpg"
+  },
+  "position": {
+   "time": "2025-08-15T17:41:28Z",
+   "pan": "353.77",
+   "tilt": "0.41",
+   "zoom": "1"
+  },
+  "parameters": {
+   "time": "2025-08-15T17:41:28Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2025-08-15T17:41:28Z",
+   "line": "38.059288,-122.604385 38.073701,-122.606376"
+  }
+ },
+ {
+  "name": "Axis-TamEast",
+  "source": "Mt_Tamalpais_East",
+  "site": {
+   "id": "2192",
+   "description": null,
+   "latitude": "37.927662",
+   "longitude": "-122.578384",
+   "altitude": null,
+   "county": "Marin",
+   "state": "CA",
+   "time": "2026-12-09T21:50:37Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:37Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2192/2026/12/09/Mt_Tamalpais_East_1796853037_3819.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:37Z",
+   "pan": "162.87",
+   "tilt": "-4.75",
+   "zoom": "107"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:37Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:37Z",
+   "line": "37.927662,-122.578384 37.913806,-122.572993"
+  }
+ },
+ {
+  "name": "Warehouse_test",
+  "source": "Warehouse_test",
+  "site": {
+   "id": "2664",
+   "description": null,
+   "latitude": "39.802430",
+   "longitude": "-121.852160",
+   "altitude": null,
+   "county": "Butte",
+   "state": "CA",
+   "time": null
+  },
+  "image": {
+   "time": null,
+   "url": null
+  },
+  "position": {
+   "time": null,
+   "pan": null,
+   "tilt": null,
+   "zoom": null
+  },
+  "parameters": {
+   "time": null,
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": null,
+   "line": "39.802430,-121.852160 39.816925,-121.852160"
+  }
+ },
+ {
+  "name": "Dyer_8_Thermal",
+  "source": "Dyer_8_Thermal",
+  "site": {
+   "id": "1002",
+   "description": null,
+   "latitude": "40.239021",
+   "longitude": "-121.032791",
+   "altitude": null,
+   "county": "Lassen",
+   "state": "CA",
+   "time": null
+  },
+  "image": {
+   "time": null,
+   "url": null
+  },
+  "position": {
+   "time": null,
+   "pan": null,
+   "tilt": null,
+   "zoom": null
+  },
+  "parameters": {
+   "time": null,
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": null,
+   "line": "40.239021,-121.032791 40.253514,-121.032791"
+  }
+ },
+ {
+  "name": "Axis-Rockpile2",
+  "source": "Rockpile_2",
+  "site": {
+   "id": "11025",
+   "description": null,
+   "latitude": "38.718899",
+   "longitude": "-123.053902",
+   "altitude": null,
+   "county": "Sonoma",
+   "state": "CA",
+   "time": "2026-12-09T21:50:49Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:49Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/11025/2026/12/09/Rockpile_2_1796853049_3803.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:49Z",
+   "pan": "196.01",
+   "tilt": "1.58",
+   "zoom": "3000"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:49Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:49Z",
+   "line": "38.718899,-123.053902 38.704964,-123.059004"
+  }
+ },
+ {
+  "name": "Axis-Ponderosa",
+  "source": "Ponderosa",
+  "site": {
+   "id": "2268",
+   "description": null,
+   "latitude": "37.824326",
+   "longitude": "-120.183594",
+   "altitude": null,
+   "county": "Tuolumne",
+   "state": "CA",
+   "time": "2026-12-09T21:50:49Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:49Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/2268/2026/12/09/Ponderosa_1796853049_9616.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:49Z",
+   "pan": "332.90",
+   "tilt": "2.08",
+   "zoom": "3000"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:49Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6075-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:49Z",
+   "line": "37.824326,-120.183594 37.837233,-120.191923"
+  }
+ },
+ {
+  "name": "Axis-ShastaLake2",
+  "source": "Shasta_Lake_2",
+  "site": {
+   "id": "1683",
+   "description": null,
+   "latitude": "40.657211",
+   "longitude": "-122.414551",
+   "altitude": null,
+   "county": "Shasta",
+   "state": "CA",
+   "time": "2026-12-09T21:50:47Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:47Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1683/2026/12/09/Shasta_Lake_2_1796853047_4960.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:47Z",
+   "pan": "115.20",
+   "tilt": "-0.39",
+   "zoom": "3000"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:47Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:47Z",
+   "line": "40.657211,-122.414551 40.651039,-122.397334"
+  }
+ },
+ {
+  "name": "Axis-Cohasset",
+  "source": "Cohasset_Hill_1",
+  "site": {
+   "id": "1896",
+   "description": null,
+   "latitude": "39.958332",
+   "longitude": "-121.714600",
+   "altitude": null,
+   "county": "Butte",
+   "state": "CA",
+   "time": "2026-12-09T21:50:37Z"
+  },
+  "image": {
+   "time": "2026-12-09T21:50:37Z",
+   "url": "https://img.cdn.prod.alertwest.com/data/img/1896/2026/12/09/Cohasset_Hill_1_1796853037_4663.jpg"
+  },
+  "position": {
+   "time": "2026-12-09T21:50:37Z",
+   "pan": "118.71",
+   "tilt": "0.38",
+   "zoom": "1601"
+  },
+  "parameters": {
+   "time": "2026-12-09T21:50:37Z",
+   "Properties.System.SerialNumber": null,
+   "Brand.Brand": "Axis",
+   "Brand.ProdNbr": "Q6055-E"
+  },
+  "view": {
+   "time": "2026-12-09T21:50:37Z",
+   "line": "39.958332,-121.714600 39.951368,-121.698082"
+  }
+ }
+]

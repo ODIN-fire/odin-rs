@@ -674,6 +674,79 @@ $> detect_s2_fires [--bbox w,s,e,n] [-t <tile>,..] [-j <jobs>] [--no-cdse] [--cl
 processes all tiles of an overpass and reports screening statistics, download volume per band and the detected fire
 pixels (optionally as GeoJSON).
 
+## Sentinel-3 Active Fires
+
+The three [Sentinel-3](https://sentiwiki.copernicus.eu/web/s3-mission) satellites (S3A NORAD 41335, S3B 43437, S3C
+100690) carry the SLSTR instrument, which has dedicated thermal channels (S7 3.7µm MWIR, F1 fire channel with high
+saturation temperature, S8/S9 TIR) and a ~1400km swath. In contrast to Sentinel-2 this supports night time fire
+detection, and three satellites (plus their 1:30/10:30 local time orbits) add revisits between the VIIRS/MODIS and
+Sentinel-2 overpasses.
+
+We don't detect fires ourselves but import the near-real-time Fire Radiative Power product (`SL_2_FRP___`, produced by
+EUMETSAT, timeliness `NR`) that contains lists of fire pixels per ~3min granule:
+
+| file                       | resolution | content                                                                  |
+|----------------------------|------------|--------------------------------------------------------------------------|
+| `FRP_MWIR1km_standard.nc`  | 1km        | day and night MWIR detections with FRP, confidence class, brightness temperature and a classification (vegetation fire, on/offshore gas flare, volcanic, industrial, solar panel) |
+| `FRP_SWIR500m.nc`          | 500m       | (mostly night time) SWIR detections of hot fires with FRP, no classification but a South Atlantic Anomaly (SAA) confidence |
+
+### Data Source (`cdse`, `sentinel3`)
+
+Products are searched in the [Copernicus Data Space Ecosystem](https://dataspace.copernicus.eu) (CDSE) OData catalog
+(anonymous) and downloaded per file (only the selected `.nc` files, ~0.5MB per granule instead of the full ~10MB
+product), which requires a (free) CDSE account. The generic `cdse` module provides a `CdseClient` that handles paged
+catalog queries and authorized downloads (Keycloak access/refresh token management, retries on 401/429/5xx). It is
+configured by `ODIN_ROOT/configs/odin_orbital/cdse.ron`:
+
+```rust
+CdseConfig(
+    credentials: CdseCredentials( identity: "<your CDSE user>", password: "<your CDSE password>" ),
+    //catalog_url: "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
+    //download_url: "https://download.dataspace.copernicus.eu/odata/v1/Products",
+    //token_url: "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token",
+    //client_id: "cdse-public",
+    max_attempts: 3,
+)
+```
+
+The `sentinel3` module is product type independent (`get_overpass_granules(..)` finds the granules of a product type
+and timeliness that intersect an overpass, de-duplicated by sensing start), so that it can be reused for future OLCI
+true color mosaics (`OL_1_EFR___`).
+
+Measured latencies (sensing end to catalog publication) for S3A/S3B over CONUS range from 51 to 146min with a median
+of ~115min. As of Dec 2026 S3C is still in commissioning and has no public products - its overpasses are computed but
+stay empty (no hotspot list is published for overpasses without granules).
+
+### `Sentinel3HotspotImporter`
+
+Sentinel-3 satellites (instrument `SLSTR`, see `sentinel-3{a,b,c}_slstr.ron`) get an `OrbitalHotspotActor` with a
+`Sentinel3HotspotImporter`, configured by `sentinel3_hotspots.ron` (if this or `cdse.ron` is missing the satellite has
+no hotspots, which is reported on the console):
+
+- each overpass (day and night) is polled `initial_delay` (1h) after its end, then every `poll_interval` (15m) until
+  all granules covering the overpass are processed or `max_poll_duration` (6h) is exceeded. New granules are
+  downloaded concurrently (`max_jobs`) and the accumulated hotspot list of the overpass is re-published
+- `detections` selects `Mwir1km` and/or `Swir500m`
+- MWIR pixels with `excluded_classes` (default gas flares, industrial and solar panels) are dropped. Since SWIR pixels
+  are not classified, SWIR pixels close to excluded MWIR pixels are dropped too, as are SWIR pixels with an SAA
+  confidence above `max_saa_confidence`
+- hotspots are restricted to the overpass time window and the optional `bbox`, footprints are computed from the
+  effective along/across track pixel sizes. MWIR confidence classes map to low/medium/high, SWIR detections are medium
+- an optional `dem` provides terrain heights for hotspot positions
+
+Note that SWIR detections of gas flares that are not detected (and classified) in MWIR - e.g. in the Permian Basin -
+are not filtered.
+
+### Tool
+
+```shell
+$> get_s3_hotspots [-s S3A|S3B|S3C] [--hours <n> | --start <time> [--end <time>]] [--bbox w,s,e,n | -r <region.ron>]
+                   [-l] [-a] [-o <dir>]
+```
+
+lists the FRP granules of a time window (with publication latency statistics), downloads them (optionally storing the
+files in `output_dir`) and prints the filtered (or with `--all` unfiltered) fire pixels.
+
 ## True Color Mosaics
 
 `odin_orbital` can build true color mosaics of high resolution (10-30m) satellite overpasses, starting with

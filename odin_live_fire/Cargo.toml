@@ -1,0 +1,37 @@
+[package]
+name = "odin_live_fire"
+version = "0.5.0"
+edition = "2024"
+
+build = "../build_resources.rs"
+
+[dependencies]
+# our ODIN crates
+odin_build = { workspace = true }
+odin_common = { workspace = true }
+odin_action = { workspace = true }
+odin_actor = { workspace = true }
+odin_macro = { workspace = true }
+odin_server = { workspace = true }
+odin_share = { workspace = true }
+odin_scrub = { workspace = true }
+odin_openmeteo = { workspace = true }
+odin_landfire = { workspace = true }
+odin_nfdrs = { workspace = true }
+odin_elmfire = { workspace = true }
+odin_alertca = { workspace = true }
+
+tokio = { workspace = true }
+anyhow = { workspace = true }
+
+[build-dependencies]
+odin_build = { workspace = true }
+
+[features]
+tokio_console = ["odin_actor/tokio_console"]
+
+# user authentication methods (default is none, i.e. public access). Other auth settings (roles, rp_id etc.) are taken
+# from the 'auth' section of spa_server.ron if present
+auth-pw = ["odin_server/auth"]
+auth-totp = ["odin_server/auth"]
+auth-passkey = ["odin_server/auth"]

@@ -1,0 +1,81 @@
+// example LookoutConfig with pre-subscribed ALERTWest cameras in the SF Bay Area (same cameras as odin_alertca/configs/sf_bay_area.ron)
+LookoutConfig(
+    sources: [
+        AlertWest( AlertWestConfig(
+            update_interval: "30s",        // PTZ camera state polling (firecams/v0/cameras, ~170kB)
+            catalog_interval: "10m",       // full catalog polling (getCameraDataByLoc, ~700kB)
+            static_update_interval: "2m",  // catalog polling if static cameras are subscribed (their images are only in the catalog)
+            include_static: true,          // include static (DOT, FAA, HPWREN..) cameras in catalog
+            max_jobs: 4,                   // max concurrent image downloads
+        )),
+    ],
+
+    // pre-subscribed cameras: retrieved even without connections and subscribed for every new connection. Entries are either
+    // plain keys ("<source>/<id>", or "<id>" for the default_source) or (key: "..", height_above_ground: <m>, tilt_offset: <deg>)
+    // structs with local camera attributes (both optional)
+    cameras: [
+        "2077",  // Limekiln Canyon
+        "2277",  // Presson Hill 1
+        "2278",  // Presson Hill 2
+        (key: "2154", height_above_ground: 8.0),  // Mt Chual
+        (key: "2082", height_above_ground: 14.0), // Loma Prieta
+        "2188",  // Mt Rodoni 1
+        "2150",  // Mt Bielawski
+        "15908", // Almaden 1
+        "15909", // Almaden 2
+        "1844",  // Bonny Doon
+        "1949",  // Eagle Rock Lookout 1
+        "1950",  // Eagle Rock Lookout 2
+        "1891",  // Chalk Mtn Lookout
+        "1885",  // Castanea Ridge
+        "1924",  // Cupertino Hills
+        "1835",  // Black Mtn Santa Clara 1
+        "16616", // Black Mtn Santa Clara 2
+        "2136",  // Montebello Preserve
+        "1978",  // Foothills Park
+        "2039",  // Jasper Ridge Bio Presv
+        "1784",  // Allen Peak
+        "2461",  // Tunitas
+        "2019",  // Higgins Canyon
+        "2654",  // Scotts Valley
+        "1859",  // Brookdale
+        "2183",  // Mt Madonna
+        "2025",  // Holiday Lake 1
+        "2026",  // Holiday Lake 2
+        "2729",  // Starr Canyon 1
+        "2728",  // Starr Canyon 2
+        "2165",  // Mt Hamilton SCC 1
+        "2166",  // Mt Hamilton SCC 2
+        "2167",  // Mt Hamilton SCC 3
+        "2658",  // Milias Ranch 1
+        "2659",  // Milias Ranch 2
+        "2235",  // Pacheco Peak 1
+        "2236",  // Pacheco Peak 2
+    ],
+
+    // local attributes of cameras that are not pre-subscribed (same format as `cameras`)
+    camera_attrs: [],
+
+    default_source: "alert_west",
+    default_height_above_ground: 10.0, // [m] for cameras without configured height_above_ground
+    fov_dist: 15000.0,                 // [m] display distance of camera fields of view
+
+    max_history: 10,          // number of camera states we keep per active camera
+    max_subscriptions: 50,    // per connection (subscriptions trigger image downloads)
+    max_catalog_items: 5000,  // max number of cameras per catalog query (closest to bbox center)
+
+    // DEM for server side viewpoint tracking and viewsheds. Can also be Server("http://<serve_dem-host>:9019")
+    dem: Some(File("$ODIN_ROOT/data/odin_dem/3dep13-conus-u16/3dep13-conus-u16.vrt")),
+
+    // on-demand viewshed computation (for subscribed cameras)
+    viewshed: ViewshedConfig(
+        max_dist: 40000.0,      // [m]
+        res: 30.0,              // [m] DEM grid resolution
+        target_height: 0.0,     // [m] height of visible targets above ground
+        min_patch: 50,          // min number of grid cells for visible/invisible patches
+        simplify: 30.0,         // [m] polygon simplification tolerance
+        max_jobs: 1,            // max concurrent computations (cold DEM extraction can take several GB)
+        move_threshold: 250.0,  // [m] mobile cameras: min distance moved before re-computation
+        min_interval: "60s",    // mobile cameras: min time between computations
+    ),
+)

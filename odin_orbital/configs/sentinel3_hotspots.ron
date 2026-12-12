@@ -1,0 +1,22 @@
+// Sentinel3HotspotConfig - active fires from the Sentinel-3 SLSTR near-real-time FRP product (see odin_orbital::sentinel3_hotspots)
+// requires CDSE credentials in cdse.ron. Granules are ~3min, a CONUS overpass has ~5-8 granules with ~0.5MB downloads each
+Sentinel3HotspotConfig(
+    // optional area of interest - if not set we import all hotspots of granules that intersect the overpass swath
+    bbox: None,                 // e.g. Some( GeoRect( west: -125.0, south: 32.0, east: -114.0, north: 42.5))
+
+    initial_delay: "1h",        // NRT FRP granules are published ~50-150min (median ~2h) after sensing
+    poll_interval: "15m",
+    max_poll_duration: "6h",    // after overpass end - older overpasses are only processed once (e.g. on startup)
+
+    max_jobs: 4,                // concurrent granule downloads
+
+    detections: [ Mwir1km, Swir500m ], // 1km MWIR (day and night) and 500m SWIR detections
+
+    // MWIR hotspot classes we ignore: vegetation_fire, onshore_gas_flare, offshore_gas_flare, volcanic, industrial, solar_panel
+    excluded_classes: [ "onshore_gas_flare", "offshore_gas_flare", "industrial", "solar_panel" ],
+
+    max_saa_confidence: 50.0,   // SWIR detections with a higher South Atlantic Anomaly confidence [%] are radiation artifacts
+
+    // terrain heights for hotspot positions - without it hotspot points are on the ellipsoid and show parallax with terrain
+    //dem: Some( Server("http://your_dem_server")), // or Some( File("your-dem-vrt-path"))
+)

@@ -14,7 +14,7 @@
 
 #![allow(unused)]
 
-use std::{sync::Arc,result::Result,error::Error, time::Duration, net::SocketAddr};
+use std::{sync::{Arc,atomic::{AtomicI64,Ordering}},result::Result,error::Error, time::Duration, net::SocketAddr};
 use serde::{Serialize,Deserialize};
 use futures_util::{sink::SinkExt, stream::{StreamExt, SplitSink, SplitStream}};
 use tokio::{select,net::TcpStream,io::{AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt}, time::{sleep,Sleep}, task::JoinHandle};
@@ -40,9 +40,21 @@ pub struct WsConnection {
     pub ws_receiver_task: JoinHandle<()>, // the task that (async) reads from the websocket
     pub user: Option<Arc<ConnUser>>, // authenticated user (None if the server does not use authentication)
     pub out_acl: Option<Arc<MsgAcl>>, // role requirements for outgoing messages (None if there are none)
+    pub last_recv: Arc<AtomicI64>, // epoch millis of last message (including pong) received - updated by ws_receiver_task
 }
 
 impl WsConnection {
+    /// a new `last_recv` timestamp handle (initialized to now) that is shared between the connection and its receiver task
+    pub fn new_last_recv ()->Arc<AtomicI64> { Arc::new( AtomicI64::new( crate::datetime::epoch_millis())) }
+
+    /// record that we received something on this connection (call from receiver tasks with the shared `last_recv`)
+    #[inline]
+    pub fn touch (last_recv: &AtomicI64) { last_recv.store( crate::datetime::epoch_millis(), Ordering::Relaxed); }
+
+    /// epoch millis of the last message received through this connection (including pongs)
+    #[inline]
+    pub fn last_recv_millis (&self)->i64 { self.last_recv.load( Ordering::Relaxed) }
+
     /// send a websocket message if the user of this connection is authorized for it (see [`Self::may_receive`]).
     /// Messages for which the user is not authorized are silently dropped (this is not an error).
     /// Note this should not be used if we send multiple messages to the same connection (use feed() or send_all() in this case)

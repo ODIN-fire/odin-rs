@@ -271,6 +271,9 @@ export const viewerReadyPromise = new Promise( async (resolve,reject) => {
         }
     });
 
+    // this has to be registered after the Viewer's own onTick handler (which sets the selection indicator position)
+    viewer.clock.onTick.addEventListener( anchorSelectionIndicator);
+
     let dataSource = new Cesium.CustomDataSource("positions");
     addDataSource(dataSource);
 
@@ -283,6 +286,86 @@ export const viewerReadyPromise = new Promise( async (resolve,reject) => {
     console.log("odin_cesium viewer initialized");
     resolve(viewer);
 });
+
+/* #region selection indicator anchoring */
+
+// Cesium positions the selection indicator at the center of the combined bounding spheres of all graphics of the
+// selected entity. If an entity on the ground mixes clamped graphics (billboards, labels) with unclamped ones (points
+// at their nominal height, which is often 0 or a reported altitude), or if it is a terrain draped polygon/polyline
+// (bounding sphere on the ellipsoid), that center is not on the terrain surface and the indicator wanders off the
+// visible entity whenever the view changes (parallax). We re-anchor the indicator on the terrain for such entities.
+// Note this only uses the globe terrain (no 3D tiles)
+
+const scratchIndicatorCarto = new Cesium.Cartographic();
+const scratchIndicatorPos = new Cesium.Cartesian3();
+
+function isClampedHeightReference (hr) {
+    return hr !== undefined && hr !== Cesium.HeightReference.NONE && (hr === Cesium.HeightReference.CLAMP_TO_GROUND || hr === Cesium.HeightReference.CLAMP_TO_TERRAIN
+        || hr === Cesium.HeightReference.CLAMP_TO_3D_TILE);
+}
+
+function isRelativeHeightReference (hr) {
+    return hr !== undefined && hr !== Cesium.HeightReference.NONE && (hr === Cesium.HeightReference.RELATIVE_TO_GROUND || hr === Cesium.HeightReference.RELATIVE_TO_TERRAIN
+        || hr === Cesium.HeightReference.RELATIVE_TO_3D_TILE);
+}
+
+function propertyValue (prop, time) {
+    return (prop !== undefined && prop !== null) ? Cesium.Property.getValueOrUndefined( prop, time) : undefined;
+}
+
+// the height reference of the first ground referenced billboard, label or point of entity e (or undefined)
+function groundHeightReference (e, time) {
+    for (const g of [e.billboard, e.label, e.point]) {
+        if (g && propertyValue( g.show, time) !== false) {
+            let hr = propertyValue( g.heightReference, time);
+            if (isClampedHeightReference(hr) || isRelativeHeightReference(hr)) return hr;
+        }
+    }
+    return undefined;
+}
+
+// terrain draped polygon or polyline without own height
+function isDrapedShape (e, time) {
+    if (e.polygon) {
+        return propertyValue( e.polygon.height, time) === undefined && propertyValue( e.polygon.extrudedHeight, time) === undefined
+            && !propertyValue( e.polygon.perPositionHeight, time);
+    }
+    if (e.polyline) return propertyValue( e.polyline.clampToGround, time) === true;
+    return false;
+}
+
+function anchorSelectionIndicator (clock) {
+    let e = viewer.selectedEntity;
+    let vm = viewer.selectionIndicator ? viewer.selectionIndicator.viewModel : undefined;
+    if (!e || !vm || !vm.showSelection || !vm.position) return;
+
+    let time = clock.currentTime;
+    let hr = groundHeightReference( e, time);
+    let refPos = undefined;
+    let dh = 0;
+
+    if (hr !== undefined) { // anchor at the (clamped) entity position
+        refPos = propertyValue( e.position, time);
+        if (refPos && isRelativeHeightReference(hr)) {
+            dh = Cesium.Cartographic.fromCartesian( refPos, Cesium.Ellipsoid.WGS84, scratchIndicatorCarto).height;
+        }
+    } else if (isDrapedShape( e, time)) { // project the bounding sphere center onto the terrain
+        refPos = vm.position;
+    }
+    if (!refPos) return;
+
+    let carto = Cesium.Cartographic.fromCartesian( refPos, Cesium.Ellipsoid.WGS84, scratchIndicatorCarto);
+    if (!carto) return;
+    let h = viewer.scene.globe.getHeight( carto);
+    if (h === undefined) return; // terrain not loaded yet - keep Cesium's position
+
+    carto.height = h + dh;
+    let pos = Cesium.Cartographic.toCartesian( carto, Cesium.Ellipsoid.WGS84, scratchIndicatorPos);
+    vm.position = Cesium.Cartesian3.clone( pos, vm.position);
+    vm.update();
+}
+
+/* #endregion selection indicator anchoring */
 
 // make sure we don't postInitialize before this is resolved
 // this seems to fail on Safari (despite claiming that postInitPromises have been resolved)

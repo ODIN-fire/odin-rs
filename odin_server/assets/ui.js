@@ -3849,8 +3849,19 @@ export function getTreeList (o) {
 function selectAndShow(e, ie) {
     if (ie) {
         setSelectedItemElement(e, ie);
-        ie.scrollIntoView({behavior: "smooth", block: "center"});
+        scrollIntoListView(e, ie);
     }
+}
+
+// scroll the list (and only the list) so that the item element is centered. Element.scrollIntoView() would also scroll
+// all scrollable ancestors - including the document if the list is (partially) outside of the viewport (e.g. in the
+// lower part of a window that is taller than the browser window), which shifts the whole page including the globe
+function scrollIntoListView(listBox, ie) {
+    let lr = listBox.getBoundingClientRect();
+    if (lr.height == 0) return; // list is collapsed or hidden
+    let ir = ie.getBoundingClientRect();
+    let delta = (ir.top + ir.height/2) - (lr.top + lr.height/2);
+    if (Math.abs(delta) > 1) listBox.scrollBy({ top: delta, behavior: "smooth" });
 }
 
 export function setSelectedListItem(o, item) {

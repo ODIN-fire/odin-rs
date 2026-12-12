@@ -22,6 +22,7 @@ members = [
   "odin_adsb",
   "odin_n5",
   "odin_alertca",
+  "odin_lookout",
   "odin_onnx",
   "odin_fires",
   "odin_himawari",
@@ -38,6 +39,7 @@ members = [
 
   "odin_live",
   "odin_live_aus",
+  "odin_live_fire",
 
   "gpshub",
   "mkslides",
@@ -96,7 +98,7 @@ base64 = { version = "0.22" }
 # dependency on 0.12.12 by the latest http-cache-reqwest release (0.16.0) so we have to resort
 # to github import until this is resolved
 
-reqwest = { version = "0.13", features = ["json", "stream", "query"] }
+reqwest = { version = "0.13", features = ["json", "stream", "query", "gzip"] }
 reqwest-middleware = { version = "0.5" }
 http-cache-reqwest = { git = "https://github.com/06chaynes/http-cache", features = ["manager-cacache"] }
 

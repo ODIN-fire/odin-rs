@@ -42,9 +42,8 @@ use crate::{
 };
 
 pub use crate::copernicus::get_swath_tiles_with_margin;
-
-/// public CDSE OData catalog (no credentials required)
-pub const CDSE_ODATA_URL: &str = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products";
+pub use crate::cdse::CDSE_ODATA_URL;
+use crate::cdse::odata_polygon;
 
 pub const AWS_L1C_BUCKET: &str = "sentinel-s2-l1c";
 pub const AWS_L1C_REGION: &str = "eu-central-1";
@@ -372,11 +371,6 @@ struct ODataResponse {
 #[serde(rename_all="PascalCase")]
 struct ODataProduct {
     name: String,
-}
-
-/// a lon/lat bbox [west,south,east,north] as OData geography polygon
-fn odata_polygon (b: &[f64;4])->String {
-    format!("geography'SRID=4326;POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))'", w=b[0], s=b[1], e=b[2], n=b[3])
 }
 
 /// get the (sorted) tile ids of all L1C products of `overpass` from the public CDSE catalog. If `bbox` is set it is

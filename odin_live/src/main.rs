@@ -144,7 +144,8 @@ run_actor_system!( actor_system => {
     let orbital_sat_configs = vec![
         "noaa-21_viirs.ron", "noaa-20_viirs.ron",
         "landsat-8_oli.ron", "landsat-9_oli.ron",
-        "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron", // those don't have hotspot data yet
+        "sentinel-2a_msi.ron", "sentinel-2b_msi.ron", "sentinel-2c_msi.ron",
+        "sentinel-3a_slstr.ron", "sentinel-3b_slstr.ron",
         //"otc-1.ron", "otc-2.ron", "otc-3.ron", "otc-4.ron", "otc-5.ron", "otc-6.ron", "otc-7.ron", "otc-8.ron",
     ];
     let mosaic_config = odin_orbital::load_config( "sentinel2_mosaic.ron")?; // true color mosaics for Sentinel-2 overpasses

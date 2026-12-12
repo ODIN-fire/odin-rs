@@ -3,7 +3,7 @@ body {
     width: 100%;
     height: 100%;
     margin: 0;
-    overflow: hidden;
+    overflow: clip; /* not 'hidden', which still allows programmatic scrolling (scrollIntoView, focus) that shifts the globe */
 }
 
 .icon_box {
