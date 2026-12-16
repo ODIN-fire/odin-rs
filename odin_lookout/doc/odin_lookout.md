@@ -1,11 +1,54 @@
 # odin_lookout
 
-`odin_lookout` imports and displays fire lookout cameras. It is a generalization of (and eventually the replacement for)
-[`odin_alertca`](../odin_alertca/odin_alertca.md) and differs from it in four main design decisions:
+`odin_lookout` imports, monitors and displays still images from wildfire related camera networks, most notably from the 
+vast collection of [AlertWest.org](https://www.alertwest.org/) cameras. 
+
+Ultimately the crate is more than just a multi-source importer and visualizer - its server part will include running 
+AI models on the imported images to detect incidents (e.g. early smoke patterns), which can then automatically trigger
+simulators such as [`odin_elmfire`](../odin_elmfire/odin_elmfire.md) and alert users. It doesn't stop there. We also
+intend to use `odin_lookout` to help with AI dataset collection, i.e. label and store respective images to iteratively
+train AI models. To that end the crate does not only implement a visual layer but also includes tools to create, label
+and select such datasets. While `odin_lookout` can be used as a stand-alone visual interface to heterogenous camera
+networks we envision it as part of a larger, automated processing pipeline:
+
+```
+   heterogeneous camera networks
+   ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+   │ ALERTWest    │ │ DOT, FAA     │ │ UAS, mobile  │ ...
+   │ PTZ cameras  │ │ static cams  │ │ cameras      │
+   └──────┬───────┘ └──────┬───────┘ └──────┬───────┘
+          │ images, camera state (location, orientation, FOV)
+ ┏━━━━━━━━┿━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓   other ODIN crates
+ ┃  ┌─────▼────────────────▼────────────────▼──────┐                            ┃
+ ┃  │ source specific connectors                   │                            ┃   ┌───────────────────┐
+ ┃  └──────────────────────┬───────────────────────┘                            ┃┌─►│ simulators        │
+ ┃  ┌──────────────────────▼───────────────────────┐ images ┌────────────────┐  ┃│  │ (odin_elmfire ..) │
+ ┃  │ camera store                                 ├───────►│ AI inference   │  ┃│  └───────────────────┘
+ ┃  │ (subscriptions, image history, viewsheds)    │        │ (incident      ├──╂┤  ┌───────────────────┐
+ ┃  └──────────────────────┬───────────────────────┘        │  detection)    │  ┃├─►│ incident model    │
+ ┃                         │                                └───────▲────────┘  ┃│  │ (odin_fires)      │
+ ┃  odin_lookout server    │                                        │ AI models ┃│  └───────────────────┘
+ ┃                         │                                        │           ┃│  ┌───────────────────┐
+ ┗━━━━━━━━━━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┿━━━━━━━━━━━┛└─►│ user alerts       │
+                           │                  ┌──────────────┐ ┌────┴───────────┐   └─────────┬─────────┘
+                           │                  │ labeled      ├►│ model training │             │
+                           │                  │ datasets     │ │ (offline)      │             │
+                           │                  └──────▲───────┘ └────────────────┘             │
+                           │ realtime imagery        │ labels, dataset selection              │ alerts
+ ──────────────────────────┼─────────────────────────┼────────────────────────────────────────┼─────── server
+                           │                         │                                        │        client
+ ┌─────────────────────────▼─────────────────────────┴────────────────────────────────────────▼──────┐
+ │ odin_lookout.js: camera selection, realtime imagery, viewpoints and viewsheds, incident display,  │
+ │                  interactive creation and refinement of AI training datasets (planned)            │
+ └───────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Technically, the `odin_lookout` crate is a generalization of (and stand-in replacement for) its 
+[`odin_alertca`](../odin_alertca/odin_alertca.md) predecessor, differing from it in four main design decisions:
 
 1. **multi-provider, multi-type cameras** - cameras come from data source specific *connectors* (initially
-   [ALERTWest](https://www.alertwest.org/), which includes the AlertCalifornia PTZ cameras) and can be PTZ, static or
-   mobile (airborne, ground) cameras
+   [ALERTWest](https://www.alertwest.org/)) and can be PTZ, static or mobile (airborne, ground) cameras. 
+   Yes - we also target still-image processing from drones in `odin_lookout` by means of dedicated (UAS-specific) connectors
 2. **on-demand, explicit user subscriptions with automatic cleanup** - instead of a fixed list of cameras that is
    broadcast to all users, each user (connection) subscribes to the cameras it wants to see, in addition to an optional
    configured list of pre-subscribed cameras
@@ -75,6 +118,12 @@ raw 1154 → 6.1x), which is comparable between camera types and providers. Came
 `zoom`. Computing FOVs from raw zoom values also means we don't need OCR of image overlays (as in `odin_alertca`) since the endpoint reports
 pan/tilt/zoom at the image time.
 
+Retrieved images are stored in `$ODIN_ROOT/cache/odin_lookout/alert_west/` under the same canonical names that
+`normalize_files` uses (see [Image Overlays and Normalized Image Files](#image-overlays-and-normalized-image-files)),
+e.g. `mtchaul__2026-12-09_135048__1__293.jpg`. The camera name is the lower case camera host name without `axis-`
+prefix (static cameras: catalog name without spaces), the date is the reported image time and the zoom is the
+calibrated magnification (which might differ by one from the overlay zoom factor due to rounding).
+
 Note that ALERTWest camera ids differ from AlertCalifornia ids (e.g. `mtchual-cam01` is `2154`). The example
 `configs/lookout.ron` contains the same SF Bay Area cameras as `odin_alertca/configs/sf_bay_area.ron`.
 
@@ -142,6 +191,10 @@ The client filters the result by name/key glob pattern, camera type and online s
 on the globe (as unrotated `<kind>-avail.png` symbols that can be selected) while the panel is enabled - only
 subscribed cameras are always shown (as `<kind>-sym.png` symbols rotated to the view direction).
 
+The "sub all" button below the list subscribes all listed (i.e. matching the filter) cameras. This is rejected as a
+whole if it would exceed `max_subscriptions`. "release all" releases the subscriptions of all listed cameras - other
+subscriptions are kept (use "release all" of the "subscribed cameras" panel to release all subscriptions).
+
 Symbols are replaced by points above a per-kind distance, and fixed cameras (mostly traffic and airport cameras)
 are not shown at all above 80km camera height. Images and `DistanceDisplayCondition`s are configured per camera kind
 in the `kinds` entry of `odin_lookout_config.js`.
@@ -180,6 +233,33 @@ cameras with fixed views where a 360° viewshed is of little value - and it woul
 
 Cameras outside of the DEM coverage (e.g. Hawaii with a CONUS DEM) get an `unavailable` status.
 
+Viewsheds of selected fixed cameras can be pre-computed with the `compute_vsh` tool, which stores them in the same
+`vsh/<source>/` files (using the `viewshed` parameters, `dem` and camera heights of the `LookoutConfig`), i.e. the
+server uses them instead of computing them on first request:
+
+```shell
+compute_vsh                                     # configured cameras (cameras and camera_attrs) of lookout.ron
+compute_vsh -k 1978,alert_west/2136 --force     # selected cameras, re-computing stored viewsheds
+compute_vsh --bbox -122.5,37.0,-121.5,37.5      # all PTZ cameras in bbox (--include-static adds static cameras)
+compute_vsh --list --bbox -122.5,37.0,-121.5,37.5 # only list selected cameras and their viewshed files
+```
+
+Camera positions are taken from the current source data (ALERTWest catalog and PTZ states), mobile cameras are
+skipped. `--dem` (`odin_dem` server URL or VRT file) overrides the configured DEM. Note that file names only encode
+position and height - stored viewsheds are not re-computed if the `viewshed` parameters change (use `--force`).
+
+The computation is implemented in `odin_gdal::viewshed`:
+
+1. a UTM DEM that covers `max_dist` around the camera is obtained through `odin_dem` (and cached, see above)
+2. `GDALViewshedGenerate()` computes the visibility raster (including earth curvature and refraction)
+3. visible and invisible patches with less than `min_patch` cells (default 50, i.e. 4.5ha at 30m) are merged into
+   their surroundings (`GDALSieveFilter()`) - this removes speckles that would only add polygons
+4. visible cells are polygonized (`GDALPolygonize()`), simplified with a `simplify` tolerance (default 30m) and
+   written as a single WGS84 MultiPolygon feature with 5 decimal coordinates
+
+With the defaults the SF Bay Area cameras have 90-2150 polygons per viewshed (up to 0.3MB per gzipped file). Note the
+viewshed only considers terrain - vegetation and buildings are not part of the DEM.
+
 ## Viewpoint Tracking
 
 Image windows support viewpoint tracking as in `odin_alertca`: the tracked image position is turned into a bearing
@@ -187,6 +267,78 @@ line from the camera and - for cameras that report their tilt - a terrain inters
 `pitch ± pitchUncertainty`, computed on the server (`lookout-rays`, requires `dem`) or in the browser (Cesium terrain).
 Fixed cameras use their configured `height_above_ground` above the DEM terrain as ray origin, mobile cameras their
 reported altitude.
+
+## Image Annotations
+
+Image windows are `AnnotationImageWindow`s (see `odin_server/assets/ui_windows.js`) that combine viewpoint tracking,
+label rectangles (e.g. bounding boxes of smoke columns), YAML attributes and a "save" button. The attributes input
+shows the configured template (`config.annotation.attributesTemplate`, default
+`odin_lookout/assets/annotation_template.yaml`) as grayed placeholder that is turned into input with Alt+Enter.
+
+Saving an annotation
+
+1. stores the label rectangles in YOLO format (`<class> <x-center> <y-center> <width> <height>`, relative coordinates)
+   as `<img-basename>.txt` and the attributes as `<img-basename>.yaml` alongside the image in the cache dir
+   (`POST lookout-annotation` with `{image, rects, attributes}`). Empty rectangle lists or attributes remove the
+   respective file. The new annotation status is broadcast to all connections (`annotation` message), and the
+   `labels`/`attributes` flags of camera data entries are shown in the "ann" column of the data list
+2. opens a `savePath` dialog (`odin_server/assets/ui_dialogs.js`) with the directory tree under
+   `$ODIN_ROOT/data/odin_lookout/datasets/` (served by `get-paths/odin_lookout::lookout_service::LookoutService/datasets`, see
+   `odin_server::add_get_paths_route`) and the canonical image name as default
+   filename. If not cancelled the image is copied together with its label and attribute files to the selected dataset
+   path (`POST lookout-dataset` with `{image, path}`), i.e. datasets always contain consistent image/label/attribute
+   triples. Cancelling keeps the annotation only in the cache
+
+Existing annotations are loaded when an image window is opened. In "show latest" mode the window is only re-used for a
+new image if it has no unsaved changes (`ImageWindow.isModified()`). Otherwise it becomes the explicit window of its
+image (so that the user can continue to edit it) and a new "show latest" window is shown below it. Windows with
+unsaved changes are also kept open when "show latest" is turned off or another camera is selected. Closing a window
+with unsaved changes (close button, unchecking its "show" checkbox or "clear") has to be confirmed.
+
+Note that the cache dir is subject to cache scrubbing (`odin_scrub`, e.g. started by `show_lookout`), i.e. cached images
+*and their annotation files* are deleted once they exceed the configured max age (by default 8h, see
+`odin_scrub/configs/scrub.ron`). Only images that have been copied
+to a dataset are kept permanently. This is intentional - the max age should be long enough to finish labeling and
+attribute entry of an image, annotations that are not copied to a dataset within that time are considered abandoned.
+If labeling sessions take longer the max age of the scrub config has to be increased accordingly. The first column of the data list is reserved for
+fire/smoke detection alerts (🔥, set by future inference models).
+
+## Image Overlays and Normalized Image Files
+
+ALERTWest (AlertCalifornia) PTZ images have a single line text overlay at the bottom, e.g.
+`axis-blackmtscc elev:2812' X:-54.88 Y:-1.78 Z:1.0 .ALERT OPS.. 2026/11/03 13:38:53.52` with camera name, elevation
+[ft], pan, tilt, zoom factor and local (Pacific Time) image date. The `overlay` module reads these values by means of
+OCR (`odin_image::ocr` with the PP-OCR models in `$ODIN_ROOT/data/odin_image/ocr`, enabled by the default `ocr`
+feature). The live connector does not need this since the ALERTWest endpoints report PTZ values (see above), but the
+overlay is the authoritative source to identify recorded images (screenshots, downloads). The `normalize_files` tool
+uses it to store images under canonical, unambiguous names that serve as the standard source for image labeling tools
+and AI datasets (e.g. `$ODIN_ROOT/data/odin_lookout/early_incidents`):
+
+```
+<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext>     e.g. oregonmt__2026-10-21_114657__3__37.jpg
+```
+
+The camera name is stored without the common `axis-` prefix, the date is in Pacific Time and zoom and azimuth (degrees)
+are rounded to integers.
+
+```shell
+normalize_files                                   # *.jpg|png|webp in current dir -> jpg in current dir
+normalize_files --format webp --quality 80 --delete in_dir out_dir
+normalize_files --recursive --format webp ~/datasets/unprocessed ~/datasets/normalized  # all immediate subdirs
+```
+
+With `--recursive` the input and output directories are root directories: images in each immediate subdirectory
+`<input_dir>/<subdir>` are stored in `<output_dir>/<subdir>` (subdirectories without images are ignored, the output
+directory is excluded if it is inside of the input directory). Output directories are created if they do not exist.
+
+`--format` is `jpg` (default), `png` or `webp`. `--quality` [1-100] applies to `jpg` (default 90) and `webp` (default
+85, quality 100 is lossless). Lossy WEBP is encoded through GDAL since the `image` crate only writes lossless WEBP. For
+1454x815 screenshots WEBP 85 is about half the size of JPG 90 (lossless WEBP is about 3.5x the JPG size). Note that
+converting JPG input to WEBP adds a second lossy compression. Input files that already have the output format are copied
+without re-encoding. `--delete` removes processed input files (inputs that are already normalized files in the output
+directory are never deleted). If an output file already exists and is newer than the input it is skipped. This also
+eliminates duplicates, e.g. several screenshots of the same frame. Stored paths are printed to stdout, skipped and
+failed files to stderr.
 
 ## Server Load Bounds
 
@@ -256,6 +408,7 @@ Remaining exposure:
 | server    | `cameras`        | `{date, bbox, total, cameras: [catalog info]}` |
 | server    | `catalogChanges` | `{date, added: [..], changed: [..], removed: [keys]}` |
 | server    | `viewshed`       | `{key, status, url?, reason?, date?}` |
+| server    | `annotation`     | `{date, image, labels, attributes}` - broadcast to all connections |
 | server    | `error`          | `{msg}` |
 
 ## Configuration
@@ -275,7 +428,12 @@ See `configs/lookout.ron` for a documented example. The main fields of `LookoutC
 ```shell
 $> show_lookout [-c <lookout.ron>]       # stand-alone web server (http://localhost:9009/lookout)
 $> get_alertwest [--bbox w,s,e,n] [-n <name>] [--ptz] [-c] [--images <dir>] [--max <n>]
+$> compute_vsh [-c <lookout.ron>] [-k <keys>] [--bbox w,s,e,n] [--include-static] [--force] [--list] [--dem <url|vrt>]
+$> normalize_files [--format jpg|png|webp] [--quality <n>] [--delete] [--recursive] [<input_dir>] [<output_dir>]
 ```
+
+`compute_vsh` pre-computes viewsheds (see [Viewsheds](#viewsheds)), `normalize_files` stores recorded images under
+canonical names (see [Image Overlays](#image-overlays-and-normalized-image-files)).
 
 `get_alertwest` lists (filtered) ALERTWest cameras with their current state, shows the zoom->FOV calibration (`-c`)
 and optionally retrieves the latest images.

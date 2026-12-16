@@ -15,8 +15,8 @@
  */
 
 //! an interactive fire simulation environment without the data import overhead of a full `odin_live`. It only provides
-//! LANDFIRE fuel and vegetation data, NFDRS fire danger rating, ELMFIRE fire spread simulations and AlertCalifornia
-//! web cameras
+//! LANDFIRE fuel and vegetation data, NFDRS fire danger rating, ELMFIRE fire spread simulations and
+//! ALERTWest web cameras
 
 use odin_build;
 use odin_scrub;
@@ -26,9 +26,9 @@ use odin_share::prelude::*;
 use odin_landfire::service::LandfireService;
 use odin_nfdrs::{self, NfdrsActor, NfdrsService};
 use odin_elmfire::{self, ElmfireService, actor::ElmfireActor};
-use odin_alertca::{self, actor::AlertCaActor, alertca_service::AlertCaService, live_connector::LiveAlertCaConnector};
+use odin_lookout::{self, actor::LookoutActor, lookout_service::LookoutService};
 use odin_openmeteo::{self, ids::ModelId};
-use odin_common::auth::{AuthConfig, AuthMethod};
+use odin_common::{auth::{AuthConfig, AuthMethod}, report_config_error};
 use odin_server::ServerConfig;
 
 run_actor_system!( actor_system => {
@@ -68,17 +68,19 @@ run_actor_system!( actor_system => {
     )?;
     let svc_list = svc_list.add( build_service!( let svc = ElmfireService::new( hfire) => svc));
 
-    //--- spawn AlertCaActor (web cameras)
-    let aca_id = "alertca";
-    let aca_config: odin_alertca::AlertCaConfig = odin_alertca::load_config("sf_bay_area.ron")?;
-    let aca_dem = aca_config.dem.clone(); // for server side viewpoint tracking
-    let haca = spawn_actor!( actor_system, aca_id, AlertCaActor::new(
-        aca_config,
-        LiveAlertCaConnector::new,
-        odin_alertca::actor::server_init_action( pre_server.to_actor_handle(), aca_id),
-        odin_alertca::actor::server_update_action( pre_server.to_actor_handle())
+    //--- spawn LookoutActor (web cameras)
+    let lookout_config: odin_lookout::LookoutConfig = odin_lookout::load_config("lookout.ron")?;
+    if let Some(dem) = &lookout_config.dem && let Err(e) = dem.check() {
+        report_config_error( format!("DEM {dem:?} of lookout.ron not usable (no viewsheds or server side view tracking): {e}"));
+    }
+    let lookout_dem = lookout_config.dem.clone(); // for server side viewpoint tracking and viewsheds
+    let lookout_connectors = odin_lookout::create_connectors( &lookout_config);
+    let hlookout = spawn_actor!( actor_system, "lookout", LookoutActor::new(
+        lookout_config,
+        lookout_connectors,
+        odin_lookout::actor::server_send_action( pre_server.to_actor_handle())
     ))?;
-    let svc_list = svc_list.add( build_service!( let dem = aca_dem.clone() => AlertCaService::new( haca, dem)));
+    let svc_list = svc_list.add( build_service!( let dem = lookout_dem.clone() => LookoutService::new( hlookout, dem)));
 
     //--- finally spawn the server actor
     let _hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(

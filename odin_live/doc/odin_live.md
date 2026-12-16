@@ -23,7 +23,7 @@ More data sources will be added to `odin_live` as they become available. The cur
 - [`odin_nexrad`](../odin_nexrad/odin_nexrad.md) NEXRAD weather radar (reflectivity and overview contours)
 - [`odin_goesr](../odin_goesr/odin_goesr.md) geostationary satellite data products (hotspots, GeoColor, GLM lightning)
 - [`odin_orbital](../odin_orbital/odin_orbital.md) various orbiting satellite data products
-- [`odin_alertca`](../odin_alertca/odin_alertca.md) [AlertCalifornia](https://alertcalifornia.org/) web cameras
+- [`odin_lookout`](../odin_lookout/odin_lookout.md) [ALERTWest](https://www.alertwest.org/) web cameras (on-demand subscriptions)
 - [`odin_n5`](../odin_n5/odin_n5.md) [N5Sensor](https://n5sensors.com/) fire sensors (requires to build with `n5` feature)
 - [`odin_sentinel`](../odin_sentinel/odin_sentinel.md) [Delphire](https://delphiretech.com/) Sentinel fire sensors (requires to build with `sentinel` feature)
 - [`odin_adsb`](../odin_adsb/odin_adsb.md) ADS-B import from connected SBS device (requires `adsb` feature)

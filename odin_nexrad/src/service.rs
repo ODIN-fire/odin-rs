@@ -15,12 +15,16 @@
  */
 
 //! the SpaService for NEXRAD products. Each product time step is a dynamic layer of our WMS endpoint (`nexrad/wms`),
-//! which also provides value lookup (GetFeatureInfo). Clients get the stations and their available time steps through
-//! websocket messages (`snapshot` and `update`)
+//! which also provides value lookup (GetFeatureInfo). Clients get the available stations through an `init` message and
+//! then subscribe to the stations they want (`subscribe`/`unsubscribe`), which are imported on demand by the
+//! NexradActor. Subscribed stations come with their time steps (`subscriptions`) and are updated through `update`
+//! messages. Mosaics of the connected groups of subscribed stations are announced with `regions` and `mosaic` messages
 
-use std::{any::type_name, collections::HashMap, net::SocketAddr, path::Path, sync::Arc};
+use std::{any::type_name, collections::{HashMap,HashSet}, net::SocketAddr, path::Path, sync::Arc};
 use axum::{http::{HeaderMap, StatusCode, Uri}, response::{IntoResponse, Response}, routing::get, extract::{Path as AxumPath, Query}};
 use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::json;
 
 use odin_actor::prelude::*;
 use odin_common::fs::EnvPathBuf;
@@ -29,11 +33,11 @@ use odin_cesium::ImgLayerService;
 use odin_gdal::{cmap::CmapEntry, wms_srv::{WmsLayer, WmsLayerConfig, WmsService, WmsStyleConfig}};
 
 use crate::{
-    load_asset, CACHE_DIR, NexradConfig, NexradEntry,
-    actor::{ExecSnapshotAction, NexradActorMsg},
+    load_asset, CACHE_DIR, NexradConfig, NexradEntry, Station,
+    actor::{AddConnection, NexradActorMsg, RemoveConnection, Subscribe, Unsubscribe},
     product::reflectivity_cmap,
-    store::{NexradStore, NexradUpdate},
-    mosaic::MosaicUpdate,
+    store::{NexradStore, NexradUpdate, station_json},
+    mosaic::{MosaicRegion, MosaicUpdate},
 };
 
 /* #region WMS layers *************************************************************************************************/
@@ -84,9 +88,39 @@ impl NexradWms {
 
 /* #region websocket messages *****************************************************************************************/
 
-/// products and all stations with their positions and available time steps (newest first)
-pub fn snapshot_msg (store: &NexradStore)->String {
-    ws_msg_from_json( NexradService::mod_path(), "snapshot", &store.json_value().to_string())
+/// sent to new connections: products, all available stations (without time steps), named regions and limits
+pub fn init_msg (config: &NexradConfig, catalog: &[Station], configured: &HashSet<String>, has_mosaic: bool)->String {
+    let products: Vec<serde_json::Value> = config.products.iter().map( |p| json!({ "name": p.name(), "title": p.title() })).collect();
+    let stations: Vec<serde_json::Value> = catalog.iter().map( |s| {
+        let mut v = station_json( s);
+        v["configured"] = json!( configured.contains( &s.id));
+        v
+    }).collect();
+    let mut configured: Vec<&String> = configured.iter().collect();
+    configured.sort();
+    let v = json!({
+        "products": products,
+        "stations": stations,
+        "configured": configured,
+        "regions": config.regions,
+        "defaultRegion": config.default_region,
+        "maxSubscriptions": config.max_subscriptions,
+        "maxLargeSubscriptions": if config.max_large_connections > 0 { config.max_large_subscriptions } else { config.max_subscriptions },
+        "mosaic": has_mosaic
+    });
+    ws_msg_from_json( NexradService::mod_path(), "init", &v.to_string())
+}
+
+/// reply to subscribe/unsubscribe requests: the time steps of the newly subscribed stations and the ids of all
+/// stations the connection is subscribed to afterwards
+pub fn subscriptions_msg (store: Option<&NexradStore>, added: &[String], all: &HashSet<String>)->String {
+    let stations: Vec<serde_json::Value> = store.map( |store| {
+        added.iter().filter_map( |id| store.station( id)).map( |se| se.json_value()).collect()
+    }).unwrap_or_default();
+    let mut all: Vec<&String> = all.iter().collect();
+    all.sort();
+    let v = json!({ "stations": stations, "all": all });
+    ws_msg_from_json( NexradService::mod_path(), "subscriptions", &v.to_string())
 }
 
 /// added and removed time steps of a station
@@ -94,19 +128,42 @@ pub fn update_msg (update: &NexradUpdate)->String {
     ws_msg_from_json( NexradService::mod_path(), "update", &update.json_value().to_string())
 }
 
-/// a new mosaic of a product and the dates of the ones it replaced
+/// the mosaic regions of a connection and their available mosaics (oldest first). Sent if the regions change
+pub fn regions_msg (regions: &[&MosaicRegion], store: Option<&NexradStore>)->String {
+    let regions: Vec<serde_json::Value> = regions.iter().map( |r| {
+        let mut v = r.json_value();
+        v["mosaics"] = store.map( |store| store.region_mosaics( &r.id).map( |m| m.json_value()).collect()).unwrap_or( json!([]));
+        v
+    }).collect();
+    ws_msg_from_json( NexradService::mod_path(), "regions", &json!({ "regions": regions }).to_string())
+}
+
+/// a new mosaic of a region product and the dates of the ones it replaced
 pub fn mosaic_msg (update: &MosaicUpdate)->String {
     ws_msg_from_json( NexradService::mod_path(), "mosaic", &update.json_value().to_string())
+}
+
+/// rejected requests (e.g. exceeded subscription limits)
+pub fn error_msg (msg: &str)->String {
+    ws_msg_from_json( NexradService::mod_path(), "error", &json!({ "msg": msg }).to_string())
 }
 
 /* #endregion websocket messages */
 
 /* #region service ****************************************************************************************************/
 
+/// the NexradService is a stateless forwarder - subscription state is kept in the NexradActor, which also needs it to
+/// decide which stations are imported
 pub struct NexradService {
     hactor: ActorHandle<NexradActorMsg>,
     wms: Arc<NexradWms>,
 }
+
+#[derive(Deserialize)]
+struct SubscribePayload { stations: Vec<String>, #[serde(default)] replace: bool }
+
+#[derive(Deserialize)]
+struct UnsubscribePayload { stations: Vec<String> }
 
 impl NexradService {
     /// `wms` has to be the same instance that is used by the server actions of the NexradActor (see
@@ -140,7 +197,7 @@ impl SpaService for NexradService {
             }))
         });
 
-        //--- overview mosaic GeoJSON files
+        //--- mosaic GeoJSON files
         spa.add_route( |router, spa_server_state| {
             router.route( &format!("/{}/nexrad/mosaic/{{file}}", spa_server_state.name.as_str()), get( mosaic_handler))
         });
@@ -148,35 +205,39 @@ impl SpaService for NexradService {
         Ok(())
     }
 
-    async fn data_available (&mut self, hself: &ActorHandle<SpaServerMsg>, has_connections: bool, sender_id: &str, data_type: &str) -> OdinServerResult<bool> {
-        let mut is_our_data = false;
-
-        if self.hactor.id() == sender_id && data_type == type_name::<NexradStore>() {
-            if has_connections {
-                let action = dyn_dataref_action!( let hself: ActorHandle<SpaServerMsg> = hself.clone() => |store: &NexradStore| {
-                    let ws_msg = snapshot_msg( store);
-                    Ok( hself.try_send_msg( BroadcastWsMsg{ws_msg})? )
-                });
-                self.hactor.send_msg( ExecSnapshotAction(action)).await?;
-            }
-            is_our_data = true;
-        }
-        Ok(is_our_data)
+    /// clients get their data through the actor (after they subscribed), i.e. there is nothing to broadcast here
+    async fn data_available (&mut self, _hself: &ActorHandle<SpaServerMsg>, _has_connections: bool, sender_id: &str, data_type: &str) -> OdinServerResult<bool> {
+        Ok( self.hactor.id() == sender_id && data_type == type_name::<NexradStore>() )
     }
 
-    async fn init_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
-        if is_data_available {
-            let action = dyn_dataref_action!{
-                let hself: ActorHandle<SpaServerMsg> = hself.clone(),
-                let remote_addr: SocketAddr = conn.remote_addr =>
-                |store: &NexradStore| {
-                    let ws_msg = snapshot_msg( store);
-                    Ok( hself.try_send_msg( SendWsMsg{remote_addr: *remote_addr, ws_msg})? )
-                }
-            };
-            self.hactor.send_msg( ExecSnapshotAction(action)).await?;
-        }
+    /// new connections get the station catalog from the actor, then send their subscriptions
+    async fn init_connection (&mut self, _hself: &ActorHandle<SpaServerMsg>, _is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
+        self.hactor.send_msg( AddConnection( conn.remote_addr)).await?;
         Ok(())
+    }
+
+    /// called for closed websockets and (via the heartbeat) silently dropped connections
+    async fn remove_connection (&mut self, _hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr) -> OdinServerResult<()> {
+        self.hactor.send_msg( RemoveConnection( *remote_addr)).await?;
+        Ok(())
+    }
+
+    async fn handle_ws_msg (&mut self, _hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr, ws_msg_parts: &WsMsgParts) -> OdinServerResult<WsMsgReaction> {
+        if ws_msg_parts.mod_path == Self::mod_path() {
+            let remote_addr = *remote_addr;
+            let payload = ws_msg_parts.payload;
+
+            match ws_msg_parts.msg_type {
+                "subscribe" => if let Ok(p) = serde_json::from_str::<SubscribePayload>( payload) {
+                    self.hactor.send_msg( Subscribe{ remote_addr, stations: p.stations, replace: p.replace }).await?;
+                }
+                "unsubscribe" => if let Ok(p) = serde_json::from_str::<UnsubscribePayload>( payload) {
+                    self.hactor.send_msg( Unsubscribe{ remote_addr, stations: p.stations }).await?;
+                }
+                other => println!("ignoring unknown nexrad message type: {other}")
+            }
+        }
+        Ok( WsMsgReaction::None )
     }
 }
 

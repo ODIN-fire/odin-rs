@@ -24,6 +24,10 @@
 //! Stations scan with different, weather dependent intervals (volume coverage patterns), i.e. update times have to
 //! be estimated from the S3 listings of each station (see [`VolumeTiming`]).
 //!
+//! Stations are WSR-88D (NEXRAD) or TDWR (Terminal Doppler Weather Radar) radars, which are both in Level II format.
+//! Since each imported station costs about 30MB/h of downloads (TDWR ~9MB/h) plus product computation, stations are
+//! only imported while they are pre-configured (`stations`) or subscribed by a client connection (see [`actor`]).
+//!
 //! This module contains the config, the data model and the S3 access functions
 
 #![allow(unused)]
@@ -71,8 +75,54 @@ pub struct NexradConfig {
     #[serde(default="default_region")]
     pub region: String,
 
-    /// ICAO ids of the stations we import (e.g. "KMUX")
+    /// ICAO ids of pre-subscribed stations (e.g. "KMUX"). These are always imported (i.e. have history) and are the
+    /// default subscriptions of clients if there is no `default_region`
     pub stations: Vec<String>,
+
+    /// ids of the stations clients can subscribe to. If not set all known stations (from the `nexrad` crate registry and
+    /// the optional `stations_csv`) are available
+    #[serde(default)]
+    pub available: Option<Vec<String>>,
+
+    /// include TDWR stations in the available stations (if `available` is not set)
+    #[serde(default="default_true")]
+    pub include_tdwr: bool,
+
+    /// named station sets clients can switch between (e.g. "norcal"). Selecting a region replaces the subscriptions of
+    /// a client with the stations of the region
+    #[serde(default)]
+    pub regions: Vec<RegionConfig>,
+
+    /// name of the region clients initially subscribe to (if they don't have stored subscriptions). If not set clients
+    /// subscribe to the pre-configured `stations`
+    #[serde(default)]
+    pub default_region: Option<String>,
+
+    /// max number of stations a connection can subscribe to
+    #[serde(default="default_max_subscriptions")]
+    pub max_subscriptions: usize,
+
+    /// max number of stations of a "large" subscription (e.g. CONUS), which exceeds `max_subscriptions` and is only
+    /// available for `max_large_connections` connections at a time
+    #[serde(default="default_max_large_subscriptions")]
+    pub max_large_subscriptions: usize,
+
+    /// max number of connections that can have large subscriptions at the same time (0 disables large subscriptions)
+    #[serde(default="default_max_large_connections")]
+    pub max_large_connections: usize,
+
+    /// max number of stations that are imported at the same time (pre-configured and subscribed)
+    #[serde(default="default_max_active_stations")]
+    pub max_active_stations: usize,
+
+    /// max number of volumes that are processed (downloaded, decoded and turned into products) at the same time
+    #[serde(default="default_max_jobs")]
+    pub max_jobs: usize,
+
+    /// how long the import of a station continues after its last subscriber is gone (to avoid re-imports for page
+    /// reloads and short disconnects). Its time steps are dropped afterwards
+    #[serde(default="default_linger", deserialize_with="deserialize_duration")]
+    pub linger: Duration,
 
     /// the products we compute from each volume
     #[serde(default="default_products")]
@@ -125,10 +175,25 @@ pub struct NexradConfig {
 }
 
 fn default_min_dbz()->f32 { 5.0 }
+fn default_true()->bool { true }
+fn default_max_subscriptions()->usize { 20 }
+fn default_max_large_subscriptions()->usize { 200 }
+fn default_max_large_connections()->usize { 1 }
+fn default_max_active_stations()->usize { 200 }
+fn default_max_jobs()->usize { 4 }
+fn default_linger()->Duration { Duration::from_secs( 15 * 60) }
+
 fn default_resolution_m()->f64 { 250.0 }
 fn default_bucket()->String { DEFAULT_BUCKET.to_string() }
 fn default_region()->String { DEFAULT_REGION.to_string() }
 fn default_products()->Vec<NexradProduct> { vec![ NexradProduct::BaseReflectivity, NexradProduct::CompositeReflectivity ] }
+
+/// a named set of stations clients can switch to
+#[derive(Debug,Clone,Deserialize,Serialize)]
+pub struct RegionConfig {
+    pub name: String,
+    pub stations: Vec<String>,
+}
 
 /// products computed from Level II volumes
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Serialize,Deserialize)]
@@ -186,28 +251,59 @@ pub fn code_to_dbz (code: u8)->Option<f32> {
 
 /* #region stations ***************************************************************************************************/
 
+/// the type of a radar station. Both are distributed in Level II format through the same bucket
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Serialize,Deserialize)]
+pub enum RadarKind {
+    /// NEXRAD WSR-88D (S-band, 0.5° super resolution radials, reflectivity up to 460km)
+    Wsr88d,
+    /// Terminal Doppler Weather Radar (C-band, near airports, 150m gates up to ~90km and a 1° long range sweep up to
+    /// ~420km). TDWR is subject to attenuation in heavy precipitation
+    Tdwr,
+}
+
+impl RadarKind {
+    /// max range \[km\] of reflectivity sweeps
+    pub fn max_range_km (&self)->f64 {
+        match self { RadarKind::Wsr88d => 460.0, RadarKind::Tdwr => 417.0 }
+    }
+
+    pub fn name (&self)->&'static str {
+        match self { RadarKind::Wsr88d => "nexrad", RadarKind::Tdwr => "tdwr" }
+    }
+}
+
 /// a radar station
 #[derive(Debug,Clone,PartialEq,Serialize)]
 pub struct Station {
     pub id: String,
     pub name: String,
+    pub kind: RadarKind,
     pub latitude: f64,
     pub longitude: f64,
     pub elevation_m: Option<f64>,
 }
 
-/// get station info, either from the `nexrad` crate site registry or from the given CSV records
+impl Station {
+    pub fn max_range_km (&self)->f64 { self.kind.max_range_km() }
+}
+
+/// get station info, either from the `nexrad` crate site registry (WSR-88D sites) or from the given CSV records (which
+/// include TDWR sites)
 pub fn get_station (id: &str, csv_stations: &[Station])->Option<Station> {
     if let Some(e) = nexrad::model::meta::registry::site_by_id( id) {
-        let name = match e.state { Some(state) => format!("{}, {}", e.city, state), None => e.city.to_string() };
-        Some( Station { id: e.id.to_string(), name, latitude: e.latitude, longitude: e.longitude, elevation_m: Some( e.site_elevation_meters as f64) })
+        Some( registry_station( e))
     } else {
         csv_stations.iter().find( |s| s.id == id).cloned()
     }
 }
 
+fn registry_station (e: &nexrad::model::meta::registry::SiteEntry)->Station {
+    let name = match e.state { Some(state) => format!("{}, {}", e.city, state), None => e.city.to_string() };
+    Station { id: e.id.to_string(), name, kind: RadarKind::Wsr88d, latitude: e.latitude, longitude: e.longitude, elevation_m: Some( e.site_elevation_meters as f64) }
+}
+
 /// read station records from a CSV file with `index,X,Y,OBJECTID,siteID,siteName,radarType,antennaElevation` columns
-/// (e.g. `$ODIN_ROOT/data/odin_nexrad/Weather_Radar_Stations.csv`)
+/// (e.g. `$ODIN_ROOT/data/odin_nexrad/Weather_Radar_Stations.csv`). `radarType` is `NEXRAD` or `TDWR`
 pub fn read_stations_csv (path: &Path)->Result<Vec<Station>> {
     let mut rdr = csv::Reader::from_path( path)?;
     let mut stations = Vec::new();
@@ -215,9 +311,11 @@ pub fn read_stations_csv (path: &Path)->Result<Vec<Station>> {
         let rec = rec?;
         let field = |i: usize| rec.get(i).unwrap_or("").trim();
         let (Ok(lon), Ok(lat)) = (field(1).parse::<f64>(), field(2).parse::<f64>()) else { continue };
+        let kind = if field(6).eq_ignore_ascii_case("TDWR") { RadarKind::Tdwr } else { RadarKind::Wsr88d };
         stations.push( Station {
             id: field(4).to_string(),
             name: field(5).to_string(),
+            kind,
             latitude: lat,
             longitude: lon,
             elevation_m: field(7).parse::<f64>().ok(),
@@ -226,17 +324,57 @@ pub fn read_stations_csv (path: &Path)->Result<Vec<Station>> {
     Ok(stations)
 }
 
-/// station infos for all configured stations (stations without known position are reported and skipped)
-pub fn configured_stations (config: &NexradConfig)->Vec<Station> {
-    let csv_stations: Vec<Station> = match &config.stations_csv {
-        Some(path) => read_stations_csv( &path.0).unwrap_or_else( |e| { eprintln!("failed to read station CSV {:?}: {e}", path.0); Vec::new() }),
+/// the station records of the configured `stations_csv` (if any). Errors are reported on the console
+pub fn csv_stations (config: &NexradConfig)->Vec<Station> {
+    match &config.stations_csv {
+        Some(path) => read_stations_csv( &path.0).unwrap_or_else( |e| {
+            odin_common::report_config_error( format!("failed to read NEXRAD station CSV {:?}: {e}", path.0));
+            Vec::new()
+        }),
         None => Vec::new()
-    };
-    config.stations.iter().filter_map( |id| {
-        let s = get_station( id, &csv_stations);
-        if s.is_none() { eprintln!("unknown NEXRAD station {id} - ignored") }
+    }
+}
+
+/// station infos for the given ids (stations without known position are reported and skipped)
+pub fn get_stations (ids: &[String], csv_stations: &[Station])->Vec<Station> {
+    ids.iter().filter_map( |id| {
+        let s = get_station( id, csv_stations);
+        if s.is_none() { odin_common::report_config_error( format!("unknown NEXRAD station {id} - ignored")) }
         s
     }).collect()
+}
+
+/// station infos for all pre-configured stations (stations without known position are reported and skipped)
+pub fn configured_stations (config: &NexradConfig)->Vec<Station> {
+    get_stations( &config.stations, &csv_stations( config))
+}
+
+/// the stations clients can subscribe to (sorted by id): the configured `available` stations or all known stations
+/// (registry and CSV, without TDWR if `include_tdwr` is not set). Pre-configured and region stations are always included
+pub fn available_stations (config: &NexradConfig)->Vec<Station> {
+    let csv = csv_stations( config);
+    let mut stations: Vec<Station> = match &config.available {
+        Some(ids) => get_stations( ids, &csv),
+        None => {
+            let mut list: Vec<Station> = nexrad::model::meta::registry::sites().iter().map( registry_station).collect();
+            for s in &csv {
+                if !list.iter().any( |x| x.id == s.id) && (config.include_tdwr || s.kind != RadarKind::Tdwr) { list.push( s.clone()) }
+            }
+            list
+        }
+    };
+    let extra = config.stations.iter().chain( config.regions.iter().flat_map( |r| r.stations.iter()));
+    for id in extra {
+        if !stations.iter().any( |s| s.id == *id) {
+            match get_station( id, &csv) {
+                Some(s) => stations.push( s),
+                None => odin_common::report_config_error( format!("unknown NEXRAD station {id} - ignored"))
+            }
+        }
+    }
+    stations.sort_by( |a,b| a.id.cmp( &b.id));
+    stations.dedup_by( |a,b| a.id == b.id);
+    stations
 }
 
 /* #endregion stations */

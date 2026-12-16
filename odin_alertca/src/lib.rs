@@ -32,7 +32,7 @@ use odin_common::{
 use odin_macro::{define_struct, public_struct};
 use odin_dem::{DemSource, RayHit, RayQuery};
 
-pub mod overlay;
+pub use odin_lookout::overlay; // moved to odin_lookout (same image overlays)
 pub mod errors;
 use errors::op_failed;
 pub type Result<T> = std::result::Result<T,errors::OdinAlertCaError>;

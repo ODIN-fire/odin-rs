@@ -276,7 +276,7 @@ var sharedAreasView = undefined;
 var showCatalogCb = undefined;
 
 var showLatestCb = undefined;
-var latestImage = undefined; // { ce, data, window } of the image window that is automatically shown in "show latest" mode
+var latestImage = undefined; // { ce, data, window, pending } of the image window that is automatically shown in "show latest" mode
 var showFovCb = undefined;
 var latestFovEntry = undefined;
 
@@ -337,13 +337,11 @@ function createWindow() {
             )
         ),
         ui.Panel("data", true)(
+            (dataView = ui.List( "lookout.data", 8, null, null, null, dataViewDoubleClicked)),
             ui.RowContainer("start")(
-                ui.ColumnContainer("start")(
-                    (showLatestCb = ui.CheckBox("show latest", toggleShowLatest, "lookout.showLatest", false)),
-                    (showFovCb = ui.CheckBox("show fov", toggleShowFovMode, "lookout.showFov", false))
-                ),
-                ui.HorizontalSpacer(0.5),
-                (dataView = ui.List( "lookout.data", 8))
+                (showLatestCb = ui.CheckBox("show latest", toggleShowLatest, "lookout.showLatest", false)),
+                ui.HorizontalSpacer(1),
+                (showFovCb = ui.CheckBox("show fov", toggleShowFovMode, "lookout.showFov", false))
             )
         ),
         ui.Panel("available cameras", false, "lookout.catalogPanel",
@@ -365,7 +363,12 @@ function createWindow() {
                 ui.CheckBox("online", catalogFilterChanged, "lookout.filter.online", false)
             ),
             (catalogView = ui.List("lookout.catalog", 10, selectCatalogInfo, null, null, zoomToCatalogInfo)),
-            (catalogInfoText = ui.VarText("", "lookout.catalog-info"))
+            ui.RowContainer()(
+                (catalogInfoText = ui.VarText("", "lookout.catalog-info")),
+                ui.HorizontalSpacer(0.5),
+                ui.Button("sub all", subscribeListed),
+                ui.Button("release all", unsubscribeListed)
+            )
         ),
         ui.Panel("layer parameters", false)(
             ui.RowContainer()(
@@ -585,13 +588,15 @@ function initDataView() {
     let view = ui.getList("lookout.data");
     if (view) {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "show", tip: "show image", width: "3rem", attrs: [], map: e => ui.createCheckBox(e.window, toggleShowImage) },
+            { name: "", tip: "fire/smoke detection", width: "1.5rem", attrs: [], map: e => e.alert ? config.annotation.alertSymbol : "" },
+            { name: "show", tip: "show image", width: "3rem", attrs: [], map: e => ui.createCheckBox(e.window || e.loading, toggleShowImage) },
             { name: "fov", tip: "show fov", width: "3rem", attrs: [], map: e => ui.createCheckBox(isFovShown(e), toggleShowFov) },
             ui.listItemSpacerColumn(0.5),
             { name: "dir", tip: "camera direction", width: "2.5rem", attrs: ["fixed", "alignRight"], map: e => util.f_0.format( e.azimut) },
             { name: "zoom", tip: "zoom factor (magnification, only for PTZ cameras)", width: "3rem", attrs: ["fixed", "alignRight"], map: e => (e.zoom !== undefined) ? util.f_1.format( e.zoom) : "-" },
             { name: "fov", tip: "horizontal field of view", width: "3rem", attrs: ["fixed", "alignRight"], map: e => e.fovAngle ? util.f_1.format( e.fovAngle) : "-" },
             ui.listItemSpacerColumn(0.5),
+            { name: "ann", tip: "annotations: label rectangles (◳) and/or attributes (✎)", width: "2.5rem", attrs: [], map: e => annotationColumn(e) },
             { name: "date", width: "9rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMSString(e.date) }
         ]);
     }
@@ -688,35 +693,58 @@ function imageUri (d) {
     return "./lookout-data/" + d.image;
 }
 
-function toggleShowImage(event) {
+async function toggleShowImage(event) {
     let cb = ui.getCheckBox(event.target);
     if (cb) {
         let d = ui.getListItemOfElement(cb);
         if (d) {
-            if (d.window) {
-                d.window.close();
-                d.window = null;
+            if (d.window) { // the close action resets d.window. Closing modified windows has to be confirmed
+                if (!(await d.window.close())) ui.updateListItems( dataView); // not closed - restore checkbox
+            } else if (d.loading) { // unchecked while loading annotations
+                d.loading = false;
+                ui.setCheckBox(cb, false);
             } else if (d.image) {
-                if (isShowLatest()) setShowLatest(false); // explicit image selection disables "show latest" mode
-
-                setTimeout(() => { // otherwise the mouseUp will put the focus back on dataView
-                    let ce = selectedCameraEntry;
-                    let w = new wnd.ViewPointImageWindow(
-                        imageTitle(ce, d), null,
-                        () => { ui.setCheckBox(cb, false); clearViewTrack(); },
-                        imageUri(d), "",
-                        config.imageWidth, config.imageHeight,
-                        event.clientX + 10, event.clientY + 10,
-                        undefined, undefined, undefined,
-                        (pos) => trackViewpoint( ce, d, pos)
-                    );
-                    d.window = w;
-                }, 0);
+                showImage( d, event.clientX + 10, event.clientY + 10);
             } else {
                 ui.setCheckBox(cb, false);
             }
         }
     }
+}
+
+// dataView double click is a shortcut for checking the "show" checkbox of the clicked item (or raising its window if already shown)
+function dataViewDoubleClicked(event) {
+    if (ui.getCheckBox(event.target)) return; // clicks on the checkbox itself are handled by toggleShowImage
+
+    let d = ui.getListItemOfElement(event.target);
+    if (d) {
+        if (d.window) {
+            d.window.raise();
+        } else if (d.image && !d.loading) {
+            showImage( d, event.clientX + 10, event.clientY + 10);
+            ui.updateListItems( dataView); // show loading state in checkbox
+        }
+    }
+}
+
+// open an AnnotationImageWindow for data item d (which has an image and no window yet)
+function showImage (d, x, y) {
+    if (isShowLatest()) setShowLatest(false); // explicit image selection disables "show latest" mode
+
+    let ce = selectedCameraEntry;
+    d.loading = true;
+    setTimeout( async () => { // otherwise the mouseUp will put the focus back on dataView
+        let ann = await loadAnnotations( d);
+        if (!d.loading) return; // unchecked while loading
+        d.loading = false;
+        let w = createImageWindow( ce, d, ann,
+            () => { d.window = null; ui.updateListItems( dataView); clearViewTrack(); }, // list items might have been re-created
+            x, y,
+            (pos) => trackViewpoint( ce, d, pos),
+            (data) => saveAnnotation( ce, d, data));
+        d.window = w;
+        ui.updateListItems( dataView); // list items might have been re-created while loading
+    }, 0);
 }
 
 function isShowLatest() {
@@ -732,7 +760,7 @@ function toggleShowLatest (event) {
     let cb = ui.getCheckBox(event.target);
     if (cb) {
         if (ui.isCheckBoxSelected(cb)) {
-            closeExplicitImages();
+            closeExplicitImages( true); // keep windows with unsaved changes
             showLatestImage();
         } else {
             closeLatestImage();
@@ -740,75 +768,263 @@ function toggleShowLatest (event) {
     }
 }
 
-function showLatestImage() {
-    showLatestImageWindow();
+async function showLatestImage() {
+    await showLatestImageWindow();
     updateLatestFov();
 }
 
-function showLatestImageWindow() {
+// show the latest image of the selected camera. The current "show latest" window is re-used if it has no unsaved
+// changes (labels, attributes), otherwise it is detached (becomes the explicit window of its image so that the user
+// can continue to edit it) and a new window is spawned below it
+async function showLatestImageWindow() {
     if (!isShowLatest() || !selectedCameraEntry) return;
 
-    let d = selectedCameraEntry.latestData();
+    let ce = selectedCameraEntry;
+    let d = ce.latestData();
     if (!d || !d.image) return;
-    if (latestImage && Object.is( latestImage.data, d)) return; // already showing
+    if (latestImage && (Object.is( latestImage.data, d) || Object.is( latestImage.pending, d))) return; // already showing/loading
+    if (latestImage && !latestImage.window) return; // window is still being created (it catches up once it is shown)
 
-    if (latestImage) {
-        latestImage.window.setImage( imageUri(d), imageTitle(selectedCameraEntry, d));
-        latestImage.ce = selectedCameraEntry;
-        latestImage.data = d;
+    let edited = undefined; // the detached window that is currently edited
+    if (latestImage && latestImage.window.isModified()) edited = detachLatestImage();
 
-    } else {
+    if (latestImage) { // re-use window
+        let li = latestImage;
+        li.pending = d;
+        let ann = await loadAnnotations( d);
+        if (!Object.is( latestImage, li) || !Object.is( li.pending, d)) return; // closed or superseded while loading
+        li.pending = undefined;
+
+        if (li.window.isModified()) { // user started to edit while we were loading
+            detachLatestImage();
+            return showLatestImageWindow();
+        }
+
+        let w = li.window;
+        w.setImage( imageUri(d), imageTitle(ce, d));
+        w.setRects( ann.rects);
+        w.setAttributes( ann.attributes);
+        li.ce = ce;
+        li.data = d;
+
+    } else { // spawn new window
         let x, y;
         let r = ui.getWindowRect("lookout");
         if (r) { x = r.right + 10; y = r.top; }
 
-        let w = new wnd.ViewPointImageWindow(
-            imageTitle(selectedCameraEntry, d), null,
-            () => latestImageClosed(w),
-            imageUri(d), "",
-            config.imageWidth, config.imageHeight,
-            x, y,
-            undefined, undefined, undefined,
-            (pos) => { if (latestImage) trackViewpoint( latestImage.ce, latestImage.data, pos); }
-        );
-        latestImage = { ce: selectedCameraEntry, data: d, window: w };
+        let li = { ce, data: undefined, window: undefined, pending: d }; // li.ce/data change when the window is re-used
+        latestImage = li;
+        let ann = await loadAnnotations( d);
+        if (!Object.is( latestImage, li)) return; // "show latest" turned off while loading
+
+        let w = createImageWindow( ce, d, ann, () => imageWindowClosed( li), x, y,
+            (pos) => trackViewpoint( li.ce, li.data, pos),
+            (data) => saveAnnotation( li.ce, li.data, data),
+            edited);
+        li.window = w;
+        li.data = d;
+        li.pending = undefined;
+
+        if (!Object.is( ce.latestData(), d)) showLatestImage(); // new data arrived while loading
     }
 }
 
+// the current "show latest" window has unsaved changes and should not be re-used or closed automatically - turn it
+// into the explicit window of its image. Returns the detached window
+function detachLatestImage() {
+    let li = latestImage;
+    latestImage = undefined;
+    li.detached = true; // li.ce/data don't change anymore
+    if (li.data) li.data.window = li.window;
+    ui.updateListItems( dataView);
+    return li.window;
+}
+
+// create an annotation image window for camera data `d` with loaded annotations `ann` ({rects, attributes}). If `below`
+// is set the new window is shown below it
+function createImageWindow (ce, d, ann, closeAction, x, y, trackAction, saveAction, below=undefined) {
+    let ca = config.annotation;
+    return new wnd.AnnotationImageWindow(
+        imageTitle(ce, d), null, closeAction, imageUri(d), "",
+        {
+            trackAction,
+            rects: ann.rects,
+            attributes: ann.attributes,
+            attributesPlaceholder: attributesTemplate,
+            attributesHeight: ca.attributesHeight,
+            saveAction,
+            showBelow: below
+        },
+        config.imageWidth, config.imageHeight, x, y
+    );
+}
+
+// close the "show latest" window unless it has unsaved changes, in which case it is detached (kept open)
 function closeLatestImage() {
     if (latestImage) {
         let w = latestImage.window;
-        latestImage = undefined;
-        w.close();
+        if (w && w.isModified()) {
+            detachLatestImage();
+        } else {
+            latestImage = undefined;
+            if (w) w.close(); // might still be loading
+        }
         updateLatestFov();
     }
 }
 
-function latestImageClosed (w) {
+// close action of windows that were created as "show latest" windows (they might have been detached since)
+function imageWindowClosed (li) {
     clearViewTrack();
-    if (latestImage && Object.is( latestImage.window, w)) {
+    if (li.data && Object.is( li.data.window, li.window)) li.data.window = null; // detached
+    if (Object.is( latestImage, li)) {
         latestImage = undefined;
         ui.setCheckBox( showLatestCb, false);
         updateLatestFov();
     }
+    ui.updateListItems( dataView);
 }
 
-function closeExplicitImages() {
+// close explicit image windows. If `keepModified` is set windows with unsaved changes stay open, otherwise closing them
+// has to be confirmed (one at a time). The close actions of the windows reset the respective `d.window`
+async function closeExplicitImages (keepModified=false) {
+    let windows = [];
     for (let ce of cameraEntries.values()) {
-        ce.data.forEach( (d) => {
-            if (d.window) {
-                let w = d.window;
-                d.window = null;
-                w.close();
-            }
-        });
+        ce.data.forEach( (d) => { if (d.window && !(keepModified && d.window.isModified())) windows.push( d.window); });
     }
+    for (let w of windows) await w.close();
     ui.updateListItems( dataView);
 }
 
 function imageTitle (ce, d) {
     if (ce) return `${ce.label} -- ${util.toLocalMDHMSString(d.date)} -- ${d.azimut}°`;
 }
+
+/* #region annotations ***********************************************************************************/
+
+// label rectangles of images are stored on the server alongside the (cached) image as <img-basename>.txt (YOLO format),
+// attributes as <img-basename>.yaml. Saving an annotation first stores it in the cache (which is broadcast to all
+// clients) and then lets the user copy the image together with its annotation files to a server side dataset
+
+var attributesTemplate = undefined; // placeholder text for attributes (loaded from config.annotation.attributesTemplate)
+loadAttributesTemplate();
+
+async function loadAttributesTemplate() {
+    let url = config.annotation.attributesTemplate;
+    if (url) {
+        try {
+            let response = await fetch( url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            attributesTemplate = await response.text();
+        } catch (e) {
+            console.warn(`cannot load attributes template ${url}: ${e}`);
+        }
+    }
+}
+
+function annotationColumn (d) {
+    let ca = config.annotation;
+    return (d.labels ? ca.labelsSymbol : "") + (d.attributes ? ca.attributesSymbol : "");
+}
+
+// "<source>/<file>.jpg" -> "<source>/<file>"
+function imageBasePath (image) {
+    let i = image.lastIndexOf(".");
+    return (i > image.lastIndexOf("/")) ? image.substring(0, i) : image;
+}
+
+// the file name of an image (without source dir)
+function imageFileName (image) {
+    return image.substring( image.lastIndexOf("/") + 1);
+}
+
+// load existing annotations of camera data `d`. Resolves to { rects, attributes } (undefined if there are none)
+async function loadAnnotations (d) {
+    let ann = { rects: undefined, attributes: undefined };
+    if (d.image && (d.labels || d.attributes)) {
+        let base = "./lookout-data/" + imageBasePath( d.image);
+        let getText = async (url) => {
+            try {
+                let response = await fetch( url, { cache: "no-cache" });
+                return response.ok ? await response.text() : undefined;
+            } catch (e) { return undefined; }
+        };
+        let [labels, attributes] = await Promise.all([
+            d.labels ? getText( base + ".txt") : undefined,
+            d.attributes ? getText( base + ".yaml") : undefined
+        ]);
+        if (labels) ann.rects = parseYoloLabels( labels);
+        ann.attributes = attributes;
+    }
+    return ann;
+}
+
+// YOLO lines "<class> <x-center> <y-center> <width> <height>" (relative coordinates) -> [{x0,y0,x1,y1,cls}]
+function parseYoloLabels (text) {
+    let rects = [];
+    for (const line of text.split("\n")) {
+        let v = line.trim().split(/\s+/).map( Number);
+        if (v.length >= 5 && v.every( Number.isFinite)) {
+            let [cls, cx, cy, w, h] = v;
+            rects.push( { x0: cx - w/2, y0: cy - h/2, x1: cx + w/2, y1: cy + h/2, cls });
+        }
+    }
+    return rects;
+}
+
+async function postJson (url, data) {
+    let response = await fetch( url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+    return await response.json();
+}
+
+// save action of image windows: store annotations in the server cache, then optionally copy the image with its
+// annotation files to a dataset
+async function saveAnnotation (ce, d, data) {
+    if (!d || !d.image) return false;
+    try {
+        let res = await postJson( "./lookout-annotation", { image: d.image, rects: data.rects || [], attributes: data.attributes || "" });
+        setAnnotationStatus( res.image, res.labels, res.attributes); // don't wait for the broadcast
+    } catch (e) {
+        dialogs.alert( `failed to store annotation: ${e.message}`);
+        return false; // window keeps its modified state
+    }
+
+    let path = await dialogs.savePath( MOD_PATH, config.annotation.datasetsRoot, imageFileName( d.image), {
+        title: "Copy to Dataset",
+        message: "copy image with labels/attributes to dataset (cancel to only keep annotation in cache)"
+    });
+    if (path) {
+        try {
+            let res = await postJson( "./lookout-dataset", { image: d.image, path });
+            console.log("copied annotated image to dataset: ", res.path);
+        } catch (e) {
+            dialogs.alert( `failed to copy to dataset: ${e.message}`);
+        }
+    }
+}
+
+// update annotation status of all camera data with `image`
+function setAnnotationStatus (image, labels, attributes) {
+    let changed = false;
+    for (const ce of cameraEntries.values()) {
+        ce.data.forEach( (d) => {
+            if (d.image === image && (!!d.labels !== labels || !!d.attributes !== attributes)) {
+                d.labels = labels;
+                d.attributes = attributes;
+                changed = true;
+            }
+        });
+    }
+    if (changed) ui.updateListItems( dataView);
+}
+
+// broadcast by the server if annotations of an image have been changed (by any client)
+function handleAnnotationMsg (msg) {
+    setAnnotationStatus( msg.image, msg.labels, msg.attributes);
+}
+
+/* #endregion annotations */
 
 function isShowFov() {
     return ui.isCheckBoxSelected( showFovCb);
@@ -819,7 +1035,7 @@ function toggleShowFovMode (event) {
 }
 
 function updateLatestFov() {
-    let ce = (isShowFov() && latestImage) ? latestImage.ce : undefined;
+    let ce = (isShowFov() && latestImage && latestImage.data) ? latestImage.ce : undefined;
 
     if (latestFovEntry && !Object.is( latestFovEntry, ce)) {
         latestFovEntry.removeFovEntity();
@@ -1102,6 +1318,28 @@ function toggleSubscription (event) {
     }
 }
 
+// the catalog cameras that are currently listed (matching the filter)
+function listedCatalogInfos() {
+    return filteredCatalog().slice( 0, config.catalog.maxListed);
+}
+
+// subscribe all listed cameras. This is atomic - if it would exceed the max number of subscriptions nothing is subscribed
+function subscribeListed() {
+    let keys = listedCatalogInfos().map( c => c.key).filter( k => !isSubscribed(k));
+    if (keys.length == 0) return;
+
+    if (serverInfo.maxSubscriptions && cameraEntries.size + keys.length > serverInfo.maxSubscriptions) {
+        dialogs.alert(`subscribing ${keys.length} listed cameras would exceed max number of subscriptions (${serverInfo.maxSubscriptions}, ${cameraEntries.size} in use)`);
+    } else {
+        subscribe( keys);
+    }
+}
+
+// release subscriptions of all listed cameras (other subscriptions are kept)
+function unsubscribeListed() {
+    unsubscribe( listedCatalogInfos().map( c => c.key).filter( isSubscribed));
+}
+
 function selectCatalogInfo (event) {
     let info = event.detail.curSelection;
     if (info) {
@@ -1245,6 +1483,7 @@ function handleWsMessages(msgType, msg) {
         case "cameras": handleCamerasMsg(msg); break;
         case "catalogChanges": handleCatalogChangesMsg(msg); break;
         case "viewshed": handleViewshedMsg(msg); break;
+        case "annotation": handleAnnotationMsg(msg); break;
         case "error": handleErrorMsg(msg); break;
     }
 }

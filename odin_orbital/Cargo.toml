@@ -43,8 +43,8 @@ kiddo = { workspace = true }
 futures = { workspace = true }
 rkyv = { workspace = true }
 
-satkit = "0.24"
-numeris = "0.6"
+satkit = "0.25"
+numeris = "0.7"
 static_init = "1.0"
 
 kml = "0.14"

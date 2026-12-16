@@ -14,19 +14,19 @@
  * limitations under the License.
  */
 
-//! extraction of camera state values from the text overlay of AlertCalifornia images. The overlay is a single line at
+//! extraction of camera state values from the text overlay of ALERTWest (AlertCalifornia) PTZ camera images. The overlay is a single line at
 //! the bottom of each image, e.g. `axis-blackmtscc elev:2812' X:-54.88 Y:-1.78 Z:1.0 .ALERT OPS.. 2026/11/03 13:38:53.52`
 //! with camera name, elevation \[ft\], pan (X, [-180,180] degrees), tilt (Y, degrees), zoom factor (Z) and local
 //! (Pacific Time) image date. These values are exact for the respective image, whereas the AlertCalifornia camera data
 //! (`all_cameras`) is updated separately and does not include PTZ values for all cameras
 
-use std::path::Path;
+#[cfg(feature="ocr")] use std::path::Path;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::Los_Angeles;
 use lazy_static::lazy_static;
 use regex::Regex;
-use odin_image::ocr::{OcrEngine, recognize_bottom_text_in_file};
-use crate::errors::{OdinAlertCaError, Result, op_failed};
+#[cfg(feature="ocr")] use odin_image::ocr::{OcrEngine, recognize_bottom_text_in_file};
+#[cfg(feature="ocr")] use crate::errors::{Result, op_failed};
 
 /// height of the image overlay text line (in pixels of 1920x1080 images)
 pub const OVERLAY_HEIGHT: u32 = 30;
@@ -55,6 +55,31 @@ pub struct ImageOverlay {
     pub azimut: f64, // [0,360) degrees (converted from pan)
     pub tilt: f64,   // degrees (negative is downwards)
     pub zoom: f64,   // zoom factor
+}
+
+impl ImageOverlay {
+    /// the canonical image name of this overlay (see [`canonical_image_name`])
+    pub fn canonical_name (&self)->String {
+        canonical_image_name( &self.camera, &self.date, self.zoom, self.azimut)
+    }
+}
+
+/// the canonical (unambiguous, human readable) base name of camera images:
+/// `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>` with local (Pacific Time) date, zoom factor and azimuth rounded to
+/// integers. This is used for both imported images (cache) and normalized images (`normalize_files`, datasets).
+/// `camera` is the overlay camera name (without [`CAMERA_PREFIX`], see [`overlay_camera_name`])
+pub fn canonical_image_name (camera: &str, date: &DateTime<Utc>, zoom: f64, azimut: f64)->String {
+    let date = date.with_timezone( &Los_Angeles).format( "%Y-%m-%d_%H%M%S");
+    let azimut = (azimut.round() as i64).rem_euclid( 360); // 359.6 -> 0
+    format!("{}__{}__{}__{}", camera, date, zoom.round() as i64, azimut)
+}
+
+/// the overlay camera name for a camera host or catalog name, e.g. "Axis-MtChaul" -> "mtchaul": lower case, without
+/// [`CAMERA_PREFIX`] and only alphanumeric chars, '-' and '_'
+pub fn overlay_camera_name (name: &str)->String {
+    let name = name.trim().to_lowercase();
+    let name = name.strip_prefix( CAMERA_PREFIX).unwrap_or( &name);
+    name.chars().filter( |c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
 }
 
 /// parse the overlay values from a (recognized) overlay text
@@ -92,6 +117,7 @@ pub fn parse_overlay_date (text: &str)->Option<DateTime<Utc>> {
 }
 
 /// recognize and parse the overlay text of the image file at `path`. This is blocking (CPU intensive)
+#[cfg(feature="ocr")]
 pub fn read_image_overlay (engine: &OcrEngine, path: impl AsRef<Path>)->Result<ImageOverlay> {
     let mut texts = recognize_bottom_text_in_file( engine, path.as_ref(), OVERLAY_HEIGHT)
         .map_err( |e| op_failed!("overlay OCR failed: {}", e))?;

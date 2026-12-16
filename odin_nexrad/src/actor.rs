@@ -14,39 +14,50 @@
  * limitations under the License.
  */
 
-//! the actor that imports NEXRAD Level II volumes of configured stations and keeps the store of available product
-//! time steps. Each station is handled by its own task, which
+//! the actor that imports NEXRAD Level II volumes of active stations and keeps the store of available product time
+//! steps, the per-connection station subscriptions and the mosaic regions.
 //!
-//! 1. retrieves the most recent volumes we don't have yet (`backfill`)
+//! Stations are active (imported) while they are pre-configured (`stations`) or subscribed by at least one client
+//! connection. Once the last subscriber is gone a station keeps being imported for `linger` (page reloads, short
+//! disconnects), after which its import task is stopped and its time steps are dropped. Each active station is handled
+//! by its own task, which
+//!
+//! 1. retrieves the most recent volumes we don't have yet (`backfill`, newest first)
 //! 2. checks for new volumes at the expected availability time (last scan + last interval + median publication delay
 //!    + check_delay, see [`VolumeTiming`]), retrying every `retry_delay` until there is a new volume
 //!
-//! New volumes are downloaded, decoded and turned into product GeoTIFFs, which are sent to the actor. The actor
-//! updates its store, executes its update_action and then removes the files of dropped time steps.
+//! New volumes are downloaded, decoded and turned into product GeoTIFFs (at most `max_jobs` at a time), which are sent
+//! to the actor. The actor updates its store, executes its update_action (WMS layers), sends the update to the
+//! subscribers of the station and then removes the files of dropped time steps.
 //!
-//! If configured, the actor also checks every `mosaic.interval` if there were updates since the last overview mosaic,
-//! in which case it computes new mosaics of all products (see [`crate::mosaic`]), adds them to the store (dropping the
-//! oldest ones above `mosaic.max_mosaics`), executes its mosaic_action and then removes the files of dropped mosaics.
-//! Mosaics are restored from the cache on startup
+//! If configured, the actor also checks every `mosaic.interval` which mosaic regions (connected groups of active
+//! stations, see [`crate::mosaic`]) had updates since their last mosaic and computes new mosaics for them. New regions
+//! get their mosaic history computed from the stored station time steps once their stations finished their backfill.
+//!
+//! All client messages are sent as one [`WsBatch`] per processed actor message through the injected `send_action`.
+//! Load bounds (subscriptions per connection, large subscriptions, active stations, concurrent volume processing,
+//! mosaic regions) are configured in the [`NexradConfig`]
 
-use std::{path::{Path,PathBuf}, sync::Arc, time::Duration};
+use std::{collections::{HashMap,HashSet}, net::SocketAddr, path::{Path,PathBuf}, sync::Arc, time::{Duration, Instant}};
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::{sync::Semaphore, task::{AbortHandle, JoinHandle}};
 
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
 use odin_common::s3::S3Client;
-use odin_server::spa::{SpaServerMsg, DataAvailable, BroadcastWsMsg};
+use odin_server::{spa::{SpaServerMsg, DataAvailable}, subscriptions::{Subscriptions, WsBatch}};
 
 use crate::{
-    CACHE_DIR, NexradConfig, NexradEntry, NexradProduct, Station, VolumeInfo, VolumeTiming,
-    configured_stations, create_s3_client, list_volumes, list_volumes_between, download_volume, decode_volume, volume_path,
+    CACHE_DIR, NexradConfig, NexradEntry, NexradProduct, RadarKind, Station, VolumeInfo, VolumeTiming,
+    available_stations, create_s3_client, list_volumes, list_volumes_between, download_volume, decode_volume, volume_path,
     errors::{Result, op_failed},
     product::compute_products,
-    mosaic::{MosaicBuilder, MosaicUpdate, NexradMosaic, mosaic_inputs, load_cached_mosaics, remove_mosaic_files},
+    mosaic::{MosaicBuilder, MosaicRegion, NexradMosaic, compute_regions, history_inputs, mosaic_inputs, load_cached_mosaics, remove_mosaic_files},
     store::{NexradStore, NexradUpdate, load_cached_store, remove_files},
-    service::{NexradWms, update_msg, mosaic_msg},
+    service::{NexradWms, init_msg, subscriptions_msg, update_msg, regions_msg, mosaic_msg, error_msg},
 };
+
+pub use odin_server::subscriptions::server_send_action;
 
 /// defaults for the next volume estimate if a station does not have enough volumes for timing statistics
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(360);
@@ -55,148 +66,515 @@ const DEFAULT_DELAY: Duration = Duration::from_secs(360);
 /// number of recent volumes we use for timing statistics
 const TIMING_WINDOW: usize = 10;
 
-/// timer id for mosaic checks
+/// timer ids
 const MOSAIC_TIMER: i64 = 1;
+const LINGER_TIMER: i64 = 2;
+
+//--- messages from the NexradService (client requests)
+#[derive(Debug)] pub struct AddConnection( pub SocketAddr);
+#[derive(Debug)] pub struct RemoveConnection( pub SocketAddr);
+/// subscribe stations. If `replace` is set the stations replace all current subscriptions of the connection (e.g. when
+/// switching regions). Requests that would exceed subscription limits are rejected as a whole
+#[derive(Debug)] pub struct Subscribe { pub remote_addr: SocketAddr, pub stations: Vec<String>, pub replace: bool }
+#[derive(Debug)] pub struct Unsubscribe { pub remote_addr: SocketAddr, pub stations: Vec<String> }
 
 //--- external messages
 #[derive(Debug)] pub struct ExecSnapshotAction( pub DynDataRefAction<NexradStore> );
 
-//--- internal messages (from our station tasks)
+//--- internal messages (from our station and mosaic tasks)
 #[derive(Debug)] pub struct ProductsComputed { pub(crate) station: String, pub(crate) entries: Vec<NexradEntry> }
-#[derive(Debug)] pub struct MosaicsComputed( pub(crate) Vec<NexradMosaic> );
+#[derive(Debug)] pub struct BackfillDone( pub(crate) String );
+#[derive(Debug)] pub struct MosaicsComputed { pub(crate) mosaics: Vec<NexradMosaic> }
 
-define_actor_msg_set! { pub NexradActorMsg = ExecSnapshotAction | ProductsComputed | MosaicsComputed }
-
-pub struct NexradActor<I,U,M> where I: DataRefAction<NexradStore>, U: DataRefAction<NexradUpdate>, M: DataRefAction<MosaicUpdate> {
-    config: Arc<NexradConfig>,
-    cache_dir: PathBuf,
-    store: Option<NexradStore>, // initialized from our cache when we start
-    tasks: Vec<JoinHandle<()>>, // one import task per station
-
-    mosaic_builder: Option<Arc<std::sync::Mutex<MosaicBuilder>>>, // if configured (keeps reduced station grids)
-    mosaic_timer: Option<AbortHandle>,
-    is_mosaic_outdated: bool, // there were updates since the last mosaic computation
-    is_mosaic_running: bool,
-
-    init_action: I,   // executed once the store is initialized from the cache (before any import)
-    update_action: U, // executed for each imported volume (and the time steps it replaces)
-    mosaic_action: M, // executed for each new mosaic and the ones it replaces (if configured)
+define_actor_msg_set! { pub NexradActorMsg =
+    AddConnection | RemoveConnection | Subscribe | Unsubscribe | ExecSnapshotAction |
+    ProductsComputed | BackfillDone | MosaicsComputed
 }
 
-impl<I,U,M> NexradActor<I,U,M> where I: DataRefAction<NexradStore>, U: DataRefAction<NexradUpdate>, M: DataRefAction<MosaicUpdate> {
-    pub fn new (config: NexradConfig, init_action: I, update_action: U, mosaic_action: M)->Self {
-        Self::with_cache_dir( config, CACHE_DIR.clone(), init_action, update_action, mosaic_action)
+/// the import task of an active (or lingering) station
+struct StationTask {
+    handle: JoinHandle<()>,
+    is_backfilled: bool, // initial backfill done
+}
+
+/// a mosaic region and its computation state
+struct RegionState {
+    region: Arc<MosaicRegion>,
+    is_outdated: bool,        // there were updates since the last mosaic
+    is_history_pending: bool, // mosaic history not computed yet (new region)
+}
+
+/// a mosaic computation job: the input sets (oldest first) of a region product
+type MosaicJob = (Arc<MosaicRegion>, NexradProduct, Vec<Vec<NexradEntry>>);
+
+pub struct NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAction<NexradUpdate>, A: DataAction<WsBatch> {
+    config: Arc<NexradConfig>,
+    cache_dir: PathBuf,
+    catalog: Vec<Station>,              // all stations clients can subscribe to
+    configured: HashSet<String>,        // pre-subscribed stations (always active)
+    store: Option<NexradStore>,         // initialized from our cache when we start
+
+    subscriptions: Subscriptions<String>, // station id <-> subscribed connections
+    connections: HashSet<SocketAddr>,
+    large_conns: HashSet<SocketAddr>,     // connections with more than max_subscriptions stations
+
+    client: Option<S3Client>,
+    permits: Arc<Semaphore>,            // bounds concurrent volume processing (max_jobs)
+    tasks: HashMap<String,StationTask>, // import tasks of active and lingering stations
+    idle_since: HashMap<String,Instant>,// stations that are not wanted anymore but still have tasks or time steps
+
+    mosaic_builder: Option<Arc<std::sync::Mutex<MosaicBuilder>>>, // if configured (keeps reduced station grids)
+    regions: Vec<RegionState>,
+    conn_regions: HashMap<SocketAddr,Vec<String>>, // region ids last sent to each connection
+    is_mosaic_running: bool,
+    timers: Vec<AbortHandle>,
+
+    init_action: I,   // executed once the store is initialized from the cache (before any import)
+    update_action: U, // executed for each store change (WMS layers)
+    send_action: A,   // sends client messages
+}
+
+impl<I,U,A> NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAction<NexradUpdate>, A: DataAction<WsBatch> {
+    pub fn new (config: NexradConfig, init_action: I, update_action: U, send_action: A)->Self {
+        Self::with_cache_dir( config, CACHE_DIR.clone(), init_action, update_action, send_action)
     }
 
-    pub fn with_cache_dir (config: NexradConfig, cache_dir: PathBuf, init_action: I, update_action: U, mosaic_action: M)->Self {
+    pub fn with_cache_dir (config: NexradConfig, cache_dir: PathBuf, init_action: I, update_action: U, send_action: A)->Self {
+        let permits = Arc::new( Semaphore::new( config.max_jobs.max(1)));
         NexradActor {
-            config: Arc::new(config), cache_dir, store: None, tasks: Vec::new(),
-            mosaic_builder: None, mosaic_timer: None, is_mosaic_outdated: true, is_mosaic_running: false,
-            init_action, update_action, mosaic_action
+            config: Arc::new(config), cache_dir, catalog: Vec::new(), configured: HashSet::new(), store: None,
+            subscriptions: Subscriptions::new(), connections: HashSet::new(), large_conns: HashSet::new(),
+            client: None, permits, tasks: HashMap::new(), idle_since: HashMap::new(),
+            mosaic_builder: None, regions: Vec::new(), conn_regions: HashMap::new(), is_mosaic_running: false, timers: Vec::new(),
+            init_action, update_action, send_action
+        }
+    }
+
+    fn station (&self, id: &str)->Option<&Station> {
+        self.catalog.iter().find( |s| s.id == id)
+    }
+
+    /// station is pre-configured or subscribed
+    fn is_wanted (&self, id: &str)->bool {
+        self.configured.contains( id) || self.subscriptions.has_subscribers( &id.to_string())
+    }
+
+    async fn send (&self, batch: WsBatch) {
+        if !batch.is_empty() {
+            if let Err(e) = self.send_action.execute( batch).await { warn!("failed to send NEXRAD ws batch: {e:?}"); }
         }
     }
 
     async fn start (&mut self, hself: ActorHandle<NexradActorMsg>)->Result<()> {
-        let stations = configured_stations( &self.config);
-        let mut store = load_cached_store( stations.clone(), &self.config.products, self.config.max_downloads, &self.cache_dir);
-        info!("initialized NEXRAD store with {} cached product time steps", store.entries().count());
+        let config = self.config.clone();
+        self.catalog = available_stations( &config);
+        info!("{} available NEXRAD stations", self.catalog.len());
 
-        if let Some(mc) = &self.config.mosaic {
-            match MosaicBuilder::new( mc.clone(), stations.clone(), self.config.min_dbz, &self.cache_dir) {
-                Ok(builder) => {
-                    store.mosaics = load_cached_mosaics( builder.dir(), &self.config.products, mc.max_mosaics);
-                    info!("restored {} cached NEXRAD mosaics", store.mosaics.len());
-                    self.mosaic_builder = Some( Arc::new( std::sync::Mutex::new( builder)));
-                }
-                Err(e) => { warn!("NEXRAD mosaic disabled: {e}"); odin_common::report_config_error( format!("NEXRAD mosaic disabled: {e}")); }
+        self.configured = config.stations.iter().filter( |id| self.station( id).is_some()).cloned().collect();
+        if self.configured.len() > config.max_active_stations {
+            odin_common::report_config_error( format!("more pre-configured NEXRAD stations ({}) than max_active_stations ({})",
+                                                      self.configured.len(), config.max_active_stations));
+        }
+        for r in &config.regions {
+            if r.stations.len() > config.max_subscriptions && r.stations.len() > config.max_large_subscriptions {
+                odin_common::report_config_error( format!("NEXRAD region {} has more stations ({}) than max_large_subscriptions ({})",
+                                                          r.name, r.stations.len(), config.max_large_subscriptions));
             }
         }
-        self.init_action.execute( &store).await;
 
-        let client = create_s3_client( &self.config).await?;
-        for station in stations {
-            let known = store.scan_times( &station.id);
-            let name = format!("nexrad-{}", station.id);
-            let task = spawn( &name, run_station( hself.clone(), self.config.clone(), client.clone(), self.cache_dir.clone(), station, known))?;
-            self.tasks.push( task);
+        let mut store = load_cached_store( self.catalog.clone(), &config.products, config.max_downloads, &self.cache_dir);
+        info!("initialized NEXRAD store with {} cached product time steps", store.entries().count());
+        let now = Instant::now();
+        for se in &store.stations { // cached stations that are not pre-configured linger until somebody subscribes them
+            if !se.is_empty() && !self.configured.contains( &se.station.id) { self.idle_since.insert( se.station.id.clone(), now); }
         }
 
+        if let Some(mc) = &config.mosaic {
+            let builder = MosaicBuilder::new( mc.clone(), config.min_dbz, &self.cache_dir);
+            let dir = builder.dir().to_path_buf();
+            self.mosaic_builder = Some( Arc::new( std::sync::Mutex::new( builder)));
+            self.update_regions( &mut Vec::new());
+            let region_ids: Vec<String> = self.regions.iter().map( |r| r.region.id.clone()).collect();
+            store.mosaics = load_cached_mosaics( &dir, &region_ids, &config.products, mc.max_mosaics);
+            for r in self.regions.iter_mut() { // regions with restored mosaics already have a history
+                if store.mosaics.iter().any( |m| m.region == r.region.id) { r.is_history_pending = false; }
+            }
+            info!("restored {} cached NEXRAD mosaics", store.mosaics.len());
+        }
+        self.init_action.execute( &store).await;
         self.store = Some(store);
 
-        if let (Some(mc), Some(_)) = (&self.config.mosaic, &self.mosaic_builder) {
-            self.mosaic_timer = Some( hself.start_repeat_timer( MOSAIC_TIMER, mc.interval, true)?);
+        self.client = Some( create_s3_client( &config).await?);
+        let ids: Vec<String> = self.configured.iter().cloned().collect();
+        for id in ids { self.start_task( &id, &hself); }
+
+        if let Some(mc) = &config.mosaic {
+            self.timers.push( hself.start_repeat_timer( MOSAIC_TIMER, mc.interval, true)?);
         }
+        let linger_check = (config.linger / 4).clamp( Duration::from_secs(5), Duration::from_secs(60));
+        self.timers.push( hself.start_repeat_timer( LINGER_TIMER, linger_check, false)?);
         Ok(())
     }
 
-    /// compute new mosaics of all products in a blocking task if there were updates since the last ones (and we
-    /// are not already computing). Results are sent back to us as MosaicsComputed messages
+    /* #region station tasks *****************************************************************/
+
+    fn start_task (&mut self, id: &str, hself: &ActorHandle<NexradActorMsg>) {
+        if self.tasks.contains_key( id) { return }
+        let (Some(station), Some(client), Some(store)) = (self.station( id).cloned(), self.client.clone(), &self.store) else { return };
+
+        let known = store.scan_times( id);
+        let name = format!("nexrad-{id}");
+        match spawn( &name, run_station( hself.clone(), self.config.clone(), client, self.cache_dir.clone(), station, known, self.permits.clone())) {
+            Ok(handle) => { info!("started NEXRAD import of {id}"); self.tasks.insert( id.to_string(), StationTask { handle, is_backfilled: false }); }
+            Err(e) => error!("failed to start NEXRAD import of {id}: {e:?}")
+        }
+    }
+
+    /// make sure wanted stations are imported. If this exceeds max_active_stations we stop the oldest idle (lingering) tasks
+    async fn activate (&mut self, ids: &[String], hself: &ActorHandle<NexradActorMsg>) {
+        for id in ids {
+            self.idle_since.remove( id);
+            self.start_task( id, hself);
+        }
+
+        while self.tasks.len() > self.config.max_active_stations {
+            let oldest_idle = self.idle_since.iter().filter( |(id,_)| self.tasks.contains_key( *id)).min_by_key( |(_,t)| **t).map( |(id,_)| id.clone());
+            match oldest_idle {
+                Some(id) => self.drop_station( &id).await,
+                None => break
+            }
+        }
+    }
+
+    /// stations that are not wanted anymore start lingering
+    fn deactivate (&mut self, ids: &[String]) {
+        let now = Instant::now();
+        for id in ids {
+            if !self.is_wanted( id) { self.idle_since.insert( id.clone(), now); }
+        }
+    }
+
+    /// stop the import of a station and drop its time steps
+    async fn drop_station (&mut self, id: &str) {
+        if let Some(task) = self.tasks.remove( id) {
+            task.handle.abort();
+            info!("stopped NEXRAD import of {id}");
+        }
+        self.idle_since.remove( id);
+
+        if let Some(store) = &mut self.store {
+            let update = store.remove_station_entries( id);
+            if !update.is_empty() {
+                self.update_action.execute( &update).await;
+                remove_files( &update.removed);
+                if self.config.keep_volumes { let _ = std::fs::remove_dir_all( self.cache_dir.join( id).join( "volumes")); }
+            }
+        }
+    }
+
+    /// drop stations that lingered long enough
+    async fn check_linger (&mut self) {
+        let linger = self.config.linger;
+        let expired: Vec<String> = self.idle_since.iter().filter( |(_,t)| t.elapsed() >= linger).map( |(id,_)| id.clone()).collect();
+        for id in expired {
+            if self.is_wanted( &id) { self.idle_since.remove( &id); } else { self.drop_station( &id).await; }
+        }
+    }
+
+    /* #endregion station tasks */
+
+    /* #region subscriptions *****************************************************************/
+
+    fn add_connection (&mut self, remote_addr: SocketAddr, batch: &mut WsBatch) {
+        self.connections.insert( remote_addr);
+        batch.push( (vec![remote_addr], init_msg( &self.config, &self.catalog, &self.configured, self.mosaic_builder.is_some())));
+    }
+
+    fn remove_connection (&mut self, remote_addr: &SocketAddr, batch: &mut WsBatch) {
+        let unsubscribed = self.subscriptions.remove_connection( remote_addr);
+        self.deactivate( &unsubscribed);
+        self.large_conns.remove( remote_addr);
+        self.connections.remove( remote_addr);
+        self.conn_regions.remove( remote_addr);
+        if !unsubscribed.is_empty() { self.update_regions( batch); }
+    }
+
+    async fn subscribe (&mut self, remote_addr: SocketAddr, stations: Vec<String>, replace: bool, hself: &ActorHandle<NexradActorMsg>, batch: &mut WsBatch) {
+        let config = self.config.clone();
+        let (requested, unknown): (Vec<String>,Vec<String>) = stations.into_iter().partition( |id| self.station( id).is_some());
+        if !unknown.is_empty() {
+            batch.push( (vec![remote_addr], error_msg( &format!("unknown NEXRAD stations: {}", unknown.join(", ")))));
+        }
+
+        let current: HashSet<String> = self.subscriptions.connection_keys( &remote_addr).into_iter().collect();
+        let target: HashSet<String> = if replace { requested.iter().cloned().collect() } else { current.iter().chain( requested.iter()).cloned().collect() };
+        let n = target.len();
+
+        //--- per connection limits (requests are rejected as a whole, e.g. we don't want partial regions)
+        if n > config.max_subscriptions {
+            let is_large_possible = n <= config.max_large_subscriptions
+                && (self.large_conns.contains( &remote_addr) || self.large_conns.len() < config.max_large_connections);
+            if !is_large_possible {
+                let msg = if n > config.max_large_subscriptions || config.max_large_connections == 0 {
+                    let max = if config.max_large_connections > 0 { config.max_large_subscriptions.max( config.max_subscriptions) } else { config.max_subscriptions };
+                    format!("max number of NEXRAD station subscriptions ({max}) exceeded")
+                } else {
+                    format!("subscriptions of more than {} NEXRAD stations are currently not available (in use by other users)", config.max_subscriptions)
+                };
+                batch.push( (vec![remote_addr], error_msg( &msg)));
+                batch.push( (vec![remote_addr], subscriptions_msg( self.store.as_ref(), &[], &current)));
+                return
+            }
+        }
+
+        //--- global limit on active stations (only checked if we would add stations)
+        let others_want = |id: &String| self.configured.contains( id) || self.subscriptions.subscribers( id).iter().any( |a| *a != remote_addr);
+        let wanted_after: HashSet<&String> = self.subscriptions.keys().filter( |id| others_want( id))
+            .chain( self.configured.iter()).chain( target.iter()).collect();
+        let n_new = target.iter().filter( |id| !self.is_wanted( id)).count();
+        if n_new > 0 && wanted_after.len() > config.max_active_stations {
+            batch.push( (vec![remote_addr], error_msg( &format!("max number of active NEXRAD stations ({}) reached", config.max_active_stations))));
+            batch.push( (vec![remote_addr], subscriptions_msg( self.store.as_ref(), &[], &current)));
+            return
+        }
+
+        //--- apply
+        let removed: Vec<String> = current.difference( &target).cloned().collect();
+        let added: Vec<String> = target.difference( &current).cloned().collect();
+        for id in &removed { self.subscriptions.unsubscribe( &remote_addr, id); }
+        self.deactivate( &removed);
+        for id in &added { self.subscriptions.subscribe( remote_addr, id.clone()); }
+        self.activate( &added, hself).await;
+
+        if n > config.max_subscriptions { self.large_conns.insert( remote_addr); } else { self.large_conns.remove( &remote_addr); }
+        if !added.is_empty() || !removed.is_empty() {
+            info!("NEXRAD subscriptions of {remote_addr}: {n} stations (+{} -{}), {} active", added.len(), removed.len(), self.tasks.len());
+        }
+
+        let mut reply: Vec<String> = requested.into_iter().filter( |id| target.contains( id)).collect();
+        reply.sort();
+        reply.dedup();
+        batch.push( (vec![remote_addr], subscriptions_msg( self.store.as_ref(), &reply, &target)));
+        self.update_regions( batch);
+    }
+
+    fn unsubscribe (&mut self, remote_addr: SocketAddr, stations: Vec<String>, batch: &mut WsBatch) {
+        let removed: Vec<String> = stations.into_iter().filter( |id| self.subscriptions.is_subscribed( &remote_addr, id)).collect();
+        for id in &removed { self.subscriptions.unsubscribe( &remote_addr, id); }
+        self.deactivate( &removed);
+        if self.subscriptions.connection_count( &remote_addr) <= self.config.max_subscriptions { self.large_conns.remove( &remote_addr); }
+
+        let current: HashSet<String> = self.subscriptions.connection_keys( &remote_addr).into_iter().collect();
+        batch.push( (vec![remote_addr], subscriptions_msg( self.store.as_ref(), &[], &current)));
+        if !removed.is_empty() { self.update_regions( batch); }
+    }
+
+    /* #endregion subscriptions */
+
+    /* #region products **********************************************************************/
+
+    /// update the store and execute the update_action, send the update to the subscribers of the station and then
+    /// remove the files of dropped time steps (which are not referenced anymore after the update_action was executed)
+    async fn add_products (&mut self, station: String, entries: Vec<NexradEntry>, batch: &mut WsBatch) {
+        let Some(store) = &mut self.store else { return };
+        let update = store.insert( &station, entries);
+        if update.is_empty() { return }
+
+        info!("new {} products (dropped {})", station, update.removed.len());
+        self.update_action.execute( &update).await;
+
+        let receivers = self.subscriptions.subscribers( &station);
+        if !receivers.is_empty() { batch.push( (receivers, update_msg( &update))); }
+        remove_files( &update.removed);
+
+        if self.config.keep_volumes { // remove volumes that are not referenced by any product anymore
+            if let Some(se) = store.station( &station) {
+                for e in &update.removed {
+                    if !se.has_scan( &e.scan_time) { remove_volume( &self.cache_dir, &station, &e.scan_time) }
+                }
+            }
+        }
+
+        for r in self.regions.iter_mut() {
+            if r.region.contains( &station) { r.is_outdated = true; }
+        }
+    }
+
+    /* #endregion products */
+
+    /* #region mosaics ***********************************************************************/
+
+    /// re-compute the mosaic regions from the wanted stations. Regions with the same stations keep their state and
+    /// mosaics, mosaics of dropped regions are removed. Connections whose regions changed get a `regions` message
+    fn update_regions (&mut self, batch: &mut WsBatch) {
+        let Some(mc) = self.config.mosaic.clone() else { return };
+        let eligible: Vec<Station> = self.catalog.iter()
+            .filter( |s| self.is_wanted( &s.id) && (mc.include_tdwr || s.kind != RadarKind::Tdwr)).cloned().collect();
+        let named: Vec<(String,Vec<String>)> = self.config.regions.iter().map( |r| (r.name.clone(), r.stations.clone())).collect();
+
+        let mut old: Vec<RegionState> = std::mem::take( &mut self.regions);
+        let mut regions: Vec<RegionState> = Vec::new();
+        for group in compute_regions( &eligible, mc.region_link_m) {
+            let ids: Vec<&str> = group.iter().map( |s| s.id.as_str()).collect();
+            let id = crate::mosaic::region_id( &ids);
+            if let Some(i) = old.iter().position( |r| r.region.id == id) {
+                regions.push( old.swap_remove( i));
+            } else {
+                match MosaicRegion::new( group, mc.resolution_m, &named) {
+                    Ok(region) => {
+                        info!("new NEXRAD mosaic region {} ({} stations)", region.label, region.stations.len());
+                        regions.push( RegionState { region: Arc::new(region), is_outdated: true, is_history_pending: true });
+                    }
+                    Err(e) => warn!("failed to create NEXRAD mosaic region: {e}")
+                }
+            }
+        }
+        for r in old { // dropped regions
+            if let Some(store) = &mut self.store {
+                let removed = store.remove_region_mosaics( &r.region.id);
+                remove_mosaic_files( &removed);
+            }
+        }
+        self.regions = regions;
+
+        //--- notify connections whose regions changed
+        let conns: Vec<SocketAddr> = self.connections.iter().copied().collect();
+        for addr in conns {
+            let keys = self.subscriptions.connection_keys( &addr);
+            let mut rids: Vec<String> = self.regions.iter().filter( |r| keys.iter().any( |k| r.region.contains( k))).map( |r| r.region.id.clone()).collect();
+            rids.sort();
+            if self.conn_regions.get( &addr) != Some( &rids) {
+                let regions: Vec<&MosaicRegion> = self.regions.iter().filter( |r| rids.contains( &r.region.id)).map( |r| r.region.as_ref()).collect();
+                batch.push( (vec![addr], regions_msg( &regions, self.store.as_ref())));
+                self.conn_regions.insert( addr, rids);
+            }
+        }
+    }
+
+    /// connections that were notified about a region
+    fn region_receivers (&self, region: &str)->Vec<SocketAddr> {
+        self.conn_regions.iter().filter( |(_,rids)| rids.iter().any( |r| r == region)).map( |(a,_)| *a).collect()
+    }
+
+    /// compute new mosaics in a blocking task for the regions (with the most subscribers, max_regions) that have updates
+    /// since their last mosaics or need their history. Results are sent back to us as a MosaicsComputed message
     fn check_mosaics (&mut self, hself: ActorHandle<NexradActorMsg>) {
         let (Some(builder), Some(store), Some(mc)) = (&self.mosaic_builder, &self.store, &self.config.mosaic) else { return };
-        if !self.is_mosaic_outdated || self.is_mosaic_running { return }
+        if self.is_mosaic_running { return }
 
-        let inputs: Vec<(NexradProduct,Vec<NexradEntry>)> = self.config.products.iter().map( |p| {
-            let latest = store.stations.iter().filter_map( |s| s.product( *p).and_then( |pe| pe.latest()));
-            (*p, mosaic_inputs( latest, mc.max_age))
-        }).filter( |(_,es)| !es.is_empty()).collect();
-        if inputs.is_empty() { return }
+        // region priorities: number of connections that subscribed region stations (pre-configured count as one)
+        let mut prio: Vec<(usize,usize)> = self.regions.iter().enumerate()
+            .filter( |(_,r)| r.region.stations.len() <= mc.max_region_stations)
+            .map( |(i,r)| {
+                let ids = r.region.station_ids();
+                let n = self.subscriptions.subscribers_of( ids.iter()).len() + if ids.iter().any( |id| self.configured.contains( id)) { 1 } else { 0 };
+                (i, n)
+            }).collect();
+        prio.sort_by( |a,b| b.1.cmp( &a.1));
+        prio.truncate( mc.max_regions);
 
-        self.is_mosaic_outdated = false;
+        let mut jobs: Vec<MosaicJob> = Vec::new();
+        for (i,_) in prio {
+            let r = &self.regions[i];
+            let is_backfilled = r.region.stations.iter().all( |s| self.tasks.get( &s.id).map( |t| t.is_backfilled).unwrap_or(true));
+            let do_history = r.is_history_pending && is_backfilled;
+            if !(do_history || r.is_outdated) { continue }
+
+            for product in &self.config.products {
+                let station_entries: Vec<Vec<NexradEntry>> = r.region.stations.iter()
+                    .filter_map( |s| store.station( &s.id).and_then( |se| se.product( *product)).map( |pe| pe.entries.iter().cloned().collect()))
+                    .collect();
+                let input_sets = if do_history {
+                    history_inputs( &station_entries, mc.interval, mc.max_age, mc.max_mosaics)
+                } else {
+                    let latest = station_entries.iter().filter_map( |es| es.last());
+                    let inputs = mosaic_inputs( latest, mc.max_age);
+                    if inputs.is_empty() { vec![] } else { vec![inputs] }
+                };
+                if !input_sets.is_empty() { jobs.push( (r.region.clone(), *product, input_sets)); }
+            }
+
+            let r = &mut self.regions[i];
+            r.is_outdated = false;
+            if do_history { r.is_history_pending = false; }
+        }
+        if jobs.is_empty() { return }
+
         self.is_mosaic_running = true;
         let builder = builder.clone();
+        let paths = store.entry_paths();
         let res = spawn( "nexrad-mosaic", async move {
             let mosaics = tokio::task::spawn_blocking( move || {
                 let mut builder = builder.lock().unwrap();
-                inputs.iter().filter_map( |(p,es)| match builder.build( *p, es) {
-                    Ok(m) => Some(m),
-                    Err(e) => { warn!("failed to compute {} mosaic: {e}", p.name()); None }
-                }).collect::<Vec<NexradMosaic>>()
+                builder.retain_cached( &paths);
+                let mut mosaics = Vec::new();
+                for (region, product, input_sets) in jobs {
+                    for inputs in input_sets {
+                        match builder.build( &region, product, &inputs) {
+                            Ok(m) => mosaics.push(m),
+                            Err(e) => warn!("failed to compute {} {} mosaic: {e}", region.label, product.name())
+                        }
+                    }
+                }
+                mosaics
             }).await.unwrap_or_default();
-            let _ = hself.send_msg( MosaicsComputed( mosaics)).await;
+            let _ = hself.send_msg( MosaicsComputed{ mosaics }).await;
         });
         if let Err(e) = res { warn!("failed to spawn mosaic task: {e}"); self.is_mosaic_running = false; }
     }
 
-    async fn add_mosaics (&mut self, mosaics: Vec<NexradMosaic>) {
+    fn add_mosaics (&mut self, mosaics: Vec<NexradMosaic>, batch: &mut WsBatch) {
         self.is_mosaic_running = false;
         let max_mosaics = self.config.mosaic.as_ref().map( |mc| mc.max_mosaics).unwrap_or(1);
-        if let Some(store) = &mut self.store {
-            for m in mosaics {
-                info!("new {} mosaic {} ({} stations, {} polygons, {} vertices, {:?})", m.product.name(), m.date.format("%H:%M:%SZ"),
-                      m.stations.len(), m.n_polygons, m.n_vertices, m.compute_time);
-                let update = store.add_mosaic( m, max_mosaics);
-                self.mosaic_action.execute( &update).await;
-                remove_mosaic_files( &update.removed); // not referenced anymore
-            }
+
+        for m in mosaics {
+            let Some(region) = self.regions.iter().find( |r| r.region.id == m.region).map( |r| r.region.clone()) else {
+                remove_mosaic_files( &[m]); // region was dropped while we were computing
+                continue
+            };
+            let Some(store) = &mut self.store else { return };
+            info!("new {} {} mosaic {} ({} stations, {} polygons, {} vertices, {:?})", region.label, m.product.name(), m.date.format("%H:%M:%SZ"),
+                  m.stations.len(), m.n_polygons, m.n_vertices, m.compute_time);
+            let update = store.add_mosaic( m, max_mosaics);
+            let is_dropped = update.removed.iter().any( |r| r.path == update.added.path);
+            let receivers = self.region_receivers( &region.id);
+            if !is_dropped && !receivers.is_empty() { batch.push( (receivers, mosaic_msg( &update))); }
+            let removed: Vec<NexradMosaic> = update.removed.into_iter().filter( |r| is_dropped || r.path != update.added.path).collect();
+            remove_mosaic_files( &removed);
         }
     }
 
-    /// update the store and execute the update_action, then remove the files of dropped time steps (which are not
-    /// referenced anymore after the update_action was executed)
-    async fn add_products (&mut self, station: String, entries: Vec<NexradEntry>) {
-        if let Some(store) = &mut self.store {
-            let update = store.insert( &station, entries);
-            if !update.is_empty() {
-                self.is_mosaic_outdated = true;
-                info!("new {} products (dropped {})", station, update.removed.len());
-                self.update_action.execute( &update).await;
-                remove_files( &update.removed);
-
-                if self.config.keep_volumes { // remove volumes that are not referenced by any product anymore
-                    if let Some(se) = store.station( &station) {
-                        for e in &update.removed {
-                            if !se.has_scan( &e.scan_time) { remove_volume( &self.cache_dir, &station, &e.scan_time) }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    /* #endregion mosaics */
 }
 
-impl_actor! { match msg for Actor<NexradActor<I,U,M>, NexradActorMsg>
-    where I: DataRefAction<NexradStore> + Send + Sync, U: DataRefAction<NexradUpdate> + Send + Sync, M: DataRefAction<MosaicUpdate> + Send + Sync
+impl_actor! { match msg for Actor<NexradActor<I,U,A>, NexradActorMsg>
+    where I: DataRefAction<NexradStore> + Send + Sync, U: DataRefAction<NexradUpdate> + Send + Sync, A: DataAction<WsBatch> + Send + Sync
     as
+
+    AddConnection => cont! {
+        let mut batch = Vec::new();
+        self.add_connection( msg.0, &mut batch);
+        self.send( batch).await;
+    }
+
+    RemoveConnection => cont! {
+        let mut batch = Vec::new();
+        self.remove_connection( &msg.0, &mut batch);
+        self.send( batch).await;
+    }
+
+    Subscribe => cont! {
+        let mut batch = Vec::new();
+        let hself = self.hself.clone();
+        self.subscribe( msg.remote_addr, msg.stations, msg.replace, &hself, &mut batch).await;
+        self.send( batch).await;
+    }
+
+    Unsubscribe => cont! {
+        let mut batch = Vec::new();
+        self.unsubscribe( msg.remote_addr, msg.stations, &mut batch);
+        self.send( batch).await;
+    }
 
     ExecSnapshotAction => cont! {
         if let Some(store) = &self.store {
@@ -207,17 +585,26 @@ impl_actor! { match msg for Actor<NexradActor<I,U,M>, NexradActorMsg>
     }
 
     ProductsComputed => cont! {
-        self.add_products( msg.station, msg.entries).await;
+        let mut batch = Vec::new();
+        self.add_products( msg.station, msg.entries, &mut batch).await;
+        self.send( batch).await;
+    }
+
+    BackfillDone => cont! {
+        if let Some(task) = self.tasks.get_mut( &msg.0) { task.is_backfilled = true; }
     }
 
     MosaicsComputed => cont! {
-        self.add_mosaics( msg.0).await;
+        let mut batch = Vec::new();
+        self.add_mosaics( msg.mosaics, &mut batch);
+        self.send( batch).await;
     }
 
     _Timer_ => cont! {
-        if msg.id == MOSAIC_TIMER {
-            let hself = self.hself.clone();
-            self.check_mosaics( hself);
+        match msg.id {
+            MOSAIC_TIMER => { let hself = self.hself.clone(); self.check_mosaics( hself); }
+            LINGER_TIMER => self.check_linger().await,
+            _ => {}
         }
     }
 
@@ -230,8 +617,8 @@ impl_actor! { match msg for Actor<NexradActor<I,U,M>, NexradActorMsg>
     }
 
     _Terminate_ => stop! {
-        for task in &self.tasks { task.abort() }
-        if let Some(timer) = &self.mosaic_timer { timer.abort() }
+        for task in self.tasks.values() { task.handle.abort() }
+        for timer in &self.timers { timer.abort() }
     }
 }
 
@@ -239,11 +626,12 @@ impl_actor! { match msg for Actor<NexradActor<I,U,M>, NexradActorMsg>
 
 /// the import task of a single station. `known` are the scan times of volumes we already have (from our cache)
 async fn run_station (hself: ActorHandle<NexradActorMsg>, config: Arc<NexradConfig>, client: S3Client, cache_dir: PathBuf,
-                      station: Station, mut known: Vec<DateTime<Utc>>) {
+                      station: Station, mut known: Vec<DateTime<Utc>>, permits: Arc<Semaphore>) {
     let id = station.id.clone();
     let now = Utc::now();
 
-    //--- initial listing and backfill (volumes are at least 3.5min apart, so 2*backfill*10min is more than enough)
+    //--- initial listing and backfill (volumes are at least 3.5min apart, so 2*backfill*10min is more than enough).
+    // We import the newest volume first so that clients get a current time step as soon as possible
     let window = TimeDelta::minutes( (20 * config.backfill.max(1) as i64).max(60));
     let mut recent: Vec<VolumeInfo> = match list_volumes_between( &client, &config.bucket, &id, now - window, now).await {
         Ok(vs) => vs,
@@ -251,12 +639,14 @@ async fn run_station (hself: ActorHandle<NexradActorMsg>, config: Arc<NexradConf
     };
 
     let n = recent.len();
-    for v in recent[n.saturating_sub( config.backfill)..].to_vec() {
+    for v in recent[n.saturating_sub( config.backfill.max(1))..].iter().rev() {
         if !known.contains( &v.scan_time) {
             known.push( v.scan_time);
-            if !import_volume( &hself, &config, &client, &cache_dir, &station, &v).await { return } // actor gone
+            if !import_volume( &hself, &config, &client, &cache_dir, &station, v, &permits).await { return } // actor gone
         }
     }
+    if hself.send_msg( BackfillDone( id.clone())).await.is_err() { return }
+
     let mut last: Option<VolumeInfo> = recent.last().cloned();
     truncate_front( &mut recent, TIMING_WINDOW);
 
@@ -273,7 +663,7 @@ async fn run_station (hself: ActorHandle<NexradActorMsg>, config: Arc<NexradConf
                     for v in vs {
                         if !known.contains( &v.scan_time) {
                             known.push( v.scan_time);
-                            if !import_volume( &hself, &config, &client, &cache_dir, &station, &v).await { return }
+                            if !import_volume( &hself, &config, &client, &cache_dir, &station, &v, &permits).await { return }
                         }
                         last = Some( v.clone());
                         recent.push( v);
@@ -307,10 +697,11 @@ async fn list_new_volumes (client: &S3Client, bucket: &str, id: &str, last: Opti
     }
 }
 
-/// download, decode and process a volume, sending the computed products to the actor. Returns false if the actor
-/// does not accept messages anymore. Processing errors are reported but don't stop the station task
+/// download, decode and process a volume (bounded by `permits`), sending the computed products to the actor. Returns
+/// false if the actor does not accept messages anymore. Processing errors are reported but don't stop the station task
 async fn import_volume (hself: &ActorHandle<NexradActorMsg>, config: &Arc<NexradConfig>, client: &S3Client, cache_dir: &Path,
-                        station: &Station, volume: &VolumeInfo)->bool {
+                        station: &Station, volume: &VolumeInfo, permits: &Arc<Semaphore>)->bool {
+    let Ok(_permit) = permits.acquire().await else { return false };
     match process_volume( config, client, cache_dir, station, volume).await {
         Ok(entries) => hself.send_msg( ProductsComputed{ station: station.id.clone(), entries }).await.is_ok(),
         Err(e) => { warn!("failed to import {}: {e}", volume.name()); true }
@@ -369,27 +760,13 @@ pub fn server_init_action (hserver: ActorHandle<SpaServerMsg>, actor_id: &str, w
     )
 }
 
-/// update_action for SpaServer integration: updates WMS layers and broadcasts the update to all clients
-pub fn server_update_action (hserver: ActorHandle<SpaServerMsg>, wms: Arc<NexradWms>)->impl DataRefAction<NexradUpdate> {
-    dataref_action!(
-        let wms: Arc<NexradWms> = wms,
-        let hserver: ActorHandle<SpaServerMsg> = hserver => |update: &NexradUpdate| {
-            wms.apply_update( update);
-            let ws_msg = update_msg( update);
-            Ok( hserver.try_send_msg( BroadcastWsMsg{ws_msg})? )
-        }
-    )
-}
-
-/// mosaic_action for SpaServer integration: broadcasts the new mosaic (and the dropped ones) to all clients, which
-/// retrieve the GeoJSON through `nexrad/mosaic/<file>` if they display it
-pub fn server_mosaic_action (hserver: ActorHandle<SpaServerMsg>)->impl DataRefAction<MosaicUpdate> {
-    dataref_action!(
-        let hserver: ActorHandle<SpaServerMsg> = hserver => |update: &MosaicUpdate| {
-            let ws_msg = mosaic_msg( update);
-            Ok( hserver.try_send_msg( BroadcastWsMsg{ws_msg})? )
-        }
-    )
+/// update_action for SpaServer integration: adds and removes WMS layers (clients are notified by the actor through
+/// its send_action)
+pub fn server_update_action (wms: Arc<NexradWms>)->impl DataRefAction<NexradUpdate> {
+    dataref_action!( let wms: Arc<NexradWms> = wms => |update: &NexradUpdate| {
+        wms.apply_update( update);
+        Ok(())
+    })
 }
 
 /* #endregion server actions */

@@ -14,9 +14,15 @@
  * limitations under the License.
  */
 
-//! server side overview mosaic of all stations, which is periodically computed from the latest product time step of
-//! each station and distributed as GeoJSON contour polygons (reflectivity bands) for low resolution / wide area display.
-//! The per-station WMS layers remain the source for high resolution display and value lookup.
+//! server side overview mosaics of regions, which are periodically computed from the latest product time step of each
+//! station of a region and distributed as GeoJSON contour polygons (reflectivity bands) for low resolution / wide area
+//! display. The per-station WMS layers remain the source for high resolution display and value lookup.
+//!
+//! Regions are the connected groups of active (pre-configured or subscribed) stations, where stations are connected if
+//! they are less than `region_link_m` apart (see [`compute_regions`]). Regions are identified by their (sorted) station
+//! ids, i.e. users that subscribe to the same or nearby stations share the same mosaics, while users in different parts
+//! of the country get separate (smaller) mosaics. Mosaics of large regions (e.g. CONUS) are possible but limited by
+//! `max_region_stations` (and the subscription limits of the `NexradConfig`).
 //!
 //! A mosaic is computed in five steps:
 //!
@@ -33,7 +39,7 @@
 //! Blending and smoothing are done in dBZ, with "no echo" being `levels[0] - NO_ECHO_OFFSET` (this determines how much
 //! smoothing shrinks the lowest band). Range folded cells are treated as missing data, i.e. other stations can fill in
 
-use std::{collections::HashMap, path::{Path,PathBuf}, ptr::null_mut, sync::Arc, thread, time::{Duration, Instant}};
+use std::{collections::{HashMap,HashSet}, path::{Path,PathBuf}, ptr::null_mut, sync::Arc, thread, time::{Duration, Instant}};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use gdal::{
@@ -48,7 +54,7 @@ use odin_common::datetime::deserialize_duration;
 use crate::{
     NexradEntry, NexradProduct, Station, REF_RANGE_FOLDED, code_to_dbz, date_tag, dbz_to_code, parse_date_tag,
     errors::{Result, op_failed},
-    product::{MAX_RANGE_KM, METERS_PER_DEG_LAT, ProductGrid, cell_size_deg, reflectivity_palette, station_extent},
+    product::{METERS_PER_DEG_LAT, ProductGrid, cell_size_deg, reflectivity_palette, station_extent},
 };
 
 /// "no echo" value of the mosaic below the lowest contour level \[dBZ\]
@@ -95,6 +101,23 @@ pub struct MosaicConfig {
     /// lower bounds of reflectivity bands \[dBZ\] (ascending)
     #[serde(default="default_levels")]
     pub levels: Vec<f32>,
+
+    /// max distance between stations of the same region \[m\]
+    #[serde(default="default_region_link_m")]
+    pub region_link_m: f64,
+
+    /// max number of regions for which we compute mosaics (regions with the most subscribers first)
+    #[serde(default="default_max_regions")]
+    pub max_regions: usize,
+
+    /// max number of stations of a region for which we compute mosaics
+    #[serde(default="default_max_region_stations")]
+    pub max_region_stations: usize,
+
+    /// include TDWR stations in mosaics. TDWR (C-band) suffers from attenuation in heavy precipitation and would
+    /// override WSR-88D stations around airports since mosaics prefer the nearest station
+    #[serde(default)]
+    pub include_tdwr: bool,
 }
 
 fn default_max_mosaics()->usize { 12 }
@@ -104,6 +127,22 @@ fn default_blend_m()->f64 { 20000.0 }
 fn default_simplify_m()->f64 { 250.0 }
 fn default_min_area_km2()->f64 { 4.0 }
 fn default_levels()->Vec<f32> { vec![ 10.0, 20.0, 30.0, 40.0, 50.0 ] }
+fn default_region_link_m()->f64 { 500_000.0 }
+fn default_max_regions()->usize { 8 }
+fn default_max_region_stations()->usize { 200 }
+
+impl Default for MosaicConfig {
+    /// default parameters with a 2min check interval and 15min max age
+    fn default()->Self {
+        MosaicConfig {
+            interval: Duration::from_secs(120), max_age: Duration::from_secs(900), max_mosaics: default_max_mosaics(),
+            resolution_m: default_resolution_m(), smooth_m: default_smooth_m(), blend_m: default_blend_m(),
+            simplify_m: default_simplify_m(), min_area_km2: default_min_area_km2(), levels: default_levels(),
+            region_link_m: default_region_link_m(), max_regions: default_max_regions(),
+            max_region_stations: default_max_region_stations(), include_tdwr: false
+        }
+    }
+}
 
 impl MosaicConfig {
     pub fn no_echo_dbz (&self)->f32 {
@@ -202,7 +241,7 @@ impl StationGrid {
 pub fn mosaic_grid (stations: &[Station], resolution_m: f64)->Result<ProductGrid> {
     let mut ext = [f64::MAX, f64::MAX, f64::MIN, f64::MIN]; // w,s,e,n
     for s in stations {
-        let e = station_extent( s, MAX_RANGE_KM)?;
+        let e = station_extent( s, s.max_range_km())?;
         ext = [ ext[0].min(e[0]), ext[1].min(e[1]), ext[2].max(e[2]), ext[3].max(e[3]) ];
     }
     if ext[0] >= ext[2] { return Err( op_failed!("no mosaic stations")) }
@@ -215,17 +254,47 @@ pub fn mosaic_grid (stations: &[Station], resolution_m: f64)->Result<ProductGrid
     ProductGrid::covering( &extent, res_lon, res_lat)
 }
 
-/// blend station grids onto the mosaic grid (see module doc). Cells that are not covered by any station get `no_echo`
+/// cell size of the tiles of the station index used by [`blend`]
+const BLEND_TILE: usize = 64;
+
+/// for each tile of `BLEND_TILE` x `BLEND_TILE` grid cells the indices of the stations whose range might cover cells of
+/// the tile (row-major tile order). This is conservative (station grid extents), i.e. blending only has to check the few
+/// stations that can contribute to a cell instead of all stations of large (e.g. CONUS) mosaics
+pub fn tile_candidates (stations: &[Arc<StationGrid>], grid: &ProductGrid)->(usize, Vec<Vec<usize>>) {
+    let tiles_x = grid.width.div_ceil( BLEND_TILE).max(1);
+    let tiles_y = grid.height.div_ceil( BLEND_TILE).max(1);
+    let mut tiles: Vec<Vec<usize>> = vec![ Vec::new(); tiles_x * tiles_y];
+
+    for (i, sg) in stations.iter().enumerate() {
+        let g = &sg.grid; // reduced station grid covers the max range of the station
+        let (w, n) = (g.west, g.north);
+        let (e, s) = (g.west + g.width as f64 * g.res_lon, g.north - g.height as f64 * g.res_lat);
+        let col0 = ((w - grid.west) / grid.res_lon).floor().max(0.0) as usize / BLEND_TILE;
+        let col1 = (((e - grid.west) / grid.res_lon).ceil().max(0.0) as usize / BLEND_TILE).min( tiles_x - 1);
+        let row0 = ((grid.north - n) / grid.res_lat).floor().max(0.0) as usize / BLEND_TILE;
+        let row1 = (((grid.north - s) / grid.res_lat).ceil().max(0.0) as usize / BLEND_TILE).min( tiles_y - 1);
+        if col0 > col1 || row0 > row1 { continue } // outside of mosaic grid
+        for ty in row0..=row1 {
+            for tx in col0..=col1 { tiles[ty * tiles_x + tx].push( i) }
+        }
+    }
+    (tiles_x, tiles)
+}
+
+/// blend station grids onto the mosaic grid (see module doc). Cells that are not covered by any station get `no_echo`.
+/// Each cell only checks the stations of its tile (see [`tile_candidates`])
 pub fn blend (stations: &[Arc<StationGrid>], grid: &ProductGrid, blend_m: f64, no_echo: f32)->Vec<f32> {
     let blend_m = blend_m.max(1.0);
     let mut values = vec![ no_echo; grid.width * grid.height];
+    let (tiles_x, tiles) = tile_candidates( stations, grid);
 
     parallel_rows( &mut values, grid.width, |row, out| {
-        let mut cands: Vec<(f64,f64,f32)> = Vec::with_capacity( stations.len()); // (distance, range weight, value)
+        let mut cands: Vec<(f64,f64,f32)> = Vec::with_capacity( 16); // (distance, range weight, value)
+        let tile_row = &tiles[(row / BLEND_TILE) * tiles_x .. (row / BLEND_TILE + 1) * tiles_x];
         for (col, v) in out.iter_mut().enumerate() {
             let p = grid.cell_center( row, col);
             cands.clear();
-            for sg in stations {
+            for sg in tile_row[col / BLEND_TILE].iter().map( |i| &stations[*i]) {
                 let d = sg.distance_m( p.latitude, p.longitude);
                 if d < sg.max_range_m {
                     if let Some(x) = sg.value_at( p.latitude, p.longitude) {
@@ -403,11 +472,99 @@ fn parallel_rows<T: Send, F> (values: &mut [T], width: usize, f: F) where F: Fn(
 
 /* #endregion mosaic computation */
 
+/* #region regions ***************************************************************************************************/
+
+/// a mosaic region: a connected group of stations (see [`compute_regions`]) and the mosaic grid that covers their range
+#[derive(Debug,Clone)]
+pub struct MosaicRegion {
+    pub id: String,             // derived from the sorted station ids (see [`region_id`])
+    pub label: String,          // name of a configured region with the same stations, or "<first station>+<n>"
+    pub stations: Vec<Station>, // sorted by id
+    pub grid: ProductGrid,
+}
+
+impl MosaicRegion {
+    /// region of the given stations. `named` are configured (name, station ids) pairs used for labels
+    pub fn new (mut stations: Vec<Station>, resolution_m: f64, named: &[(String,Vec<String>)])->Result<Self> {
+        stations.sort_by( |a,b| a.id.cmp( &b.id));
+        let ids: Vec<&str> = stations.iter().map( |s| s.id.as_str()).collect();
+        let id = region_id( &ids);
+        let label = named.iter().find( |(_,ns)| {
+            let mut ns: Vec<&str> = ns.iter().map( |s| s.as_str()).collect();
+            ns.sort();
+            ns == ids
+        }).map( |(n,_)| n.clone()).unwrap_or_else( || {
+            if ids.len() == 1 { ids[0].to_string() } else { format!("{}+{}", ids[0], ids.len() - 1) }
+        });
+        let grid = mosaic_grid( &stations, resolution_m)?;
+        Ok( MosaicRegion { id, label, stations, grid })
+    }
+
+    pub fn station_ids (&self)->Vec<String> { self.stations.iter().map( |s| s.id.clone()).collect() }
+
+    pub fn contains (&self, station: &str)->bool { self.stations.iter().any( |s| s.id == station) }
+
+    pub fn json_value (&self)->serde_json::Value {
+        serde_json::json!({ "id": self.id, "label": self.label, "stations": self.station_ids() })
+    }
+}
+
+/// stable (process independent) id of a station set: "r" + 64bit FNV-1a hash of the sorted, comma separated ids (hex)
+pub fn region_id (sorted_ids: &[&str])->String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (i, id) in sorted_ids.iter().enumerate() {
+        if i > 0 { h = (h ^ b',' as u64).wrapping_mul( 0x100000001b3) }
+        for b in id.bytes() { h = (h ^ b as u64).wrapping_mul( 0x100000001b3) }
+    }
+    format!("r{h:016x}")
+}
+
+/// approximate (equirectangular) distance between two stations \[m\]
+pub fn station_distance_m (a: &Station, b: &Station)->f64 {
+    let lat = ((a.latitude + b.latitude) / 2.0).to_radians();
+    let dy = (a.latitude - b.latitude) * METERS_PER_DEG_LAT;
+    let dx = (a.longitude - b.longitude) * METERS_PER_DEG_LAT * lat.cos();
+    (dx*dx + dy*dy).sqrt()
+}
+
+/// partition stations into connected groups, where stations are connected if they are less than `link_m` apart
+/// (transitively). Groups and their stations are sorted by station id
+pub fn compute_regions (stations: &[Station], link_m: f64)->Vec<Vec<Station>> {
+    let n = stations.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find (parent: &mut Vec<usize>, i: usize)->usize {
+        let mut r = i;
+        while parent[r] != r { r = parent[r] }
+        let mut j = i;
+        while parent[j] != r { let next = parent[j]; parent[j] = r; j = next }
+        r
+    }
+    for i in 0..n {
+        for j in i+1..n {
+            if station_distance_m( &stations[i], &stations[j]) < link_m {
+                let (ri, rj) = (find( &mut parent, i), find( &mut parent, j));
+                if ri != rj { parent[rj] = ri }
+            }
+        }
+    }
+    let mut groups: HashMap<usize,Vec<Station>> = HashMap::new();
+    for i in 0..n {
+        let r = find( &mut parent, i);
+        groups.entry( r).or_default().push( stations[i].clone());
+    }
+    let mut groups: Vec<Vec<Station>> = groups.into_values().map( |mut g| { g.sort_by( |a,b| a.id.cmp( &b.id)); g }).collect();
+    groups.sort_by( |a,b| a[0].id.cmp( &b[0].id));
+    groups
+}
+
+/* #endregion regions */
+
 /* #region mosaic products ********************************************************************************************/
 
-/// a computed mosaic of a product
+/// a computed mosaic of a product for a region
 #[derive(Debug,Clone,PartialEq)]
 pub struct NexradMosaic {
+    pub region: String,                            // region id
     pub product: NexradProduct,
     pub date: DateTime<Utc>,                       // newest scan time of the used station time steps
     pub stations: Vec<(String,DateTime<Utc>)>,     // used stations and their scan times
@@ -423,13 +580,16 @@ impl NexradMosaic {
     }
 
     pub fn json_value (&self)->serde_json::Value {
-        serde_json::json!({ "product": self.product.name(), "date": self.date.timestamp_millis(), "file": self.file_name(), "stations": stations_json( &self.stations) })
+        serde_json::json!({
+            "region": self.region, "product": self.product.name(), "date": self.date.timestamp_millis(), "file": self.file_name(),
+            "stations": stations_json( &self.stations)
+        })
     }
 }
 
-/// a new mosaic and the ones of the same product that were dropped because of it. Mosaics are identified by product and
-/// date, i.e. a new mosaic can replace a previous one with the same date (e.g. if a delayed time step of another station
-/// came in) - this is not reported in `removed`
+/// a new mosaic and the ones of the same region and product that were dropped because of it. Mosaics are identified by
+/// region, product and date, i.e. a new mosaic can replace a previous one with the same date (e.g. if a delayed time
+/// step of another station came in) - this is not reported in `removed`
 #[derive(Debug,Clone)]
 pub struct MosaicUpdate {
     pub added: NexradMosaic,
@@ -437,7 +597,7 @@ pub struct MosaicUpdate {
 }
 
 impl MosaicUpdate {
-    /// the added mosaic plus the dates of removed ones: `{product, date, file, stations:[{id,date},..], removed:[date,..]}`
+    /// the added mosaic plus the dates of removed ones: `{region, product, date, file, stations:[{id,date},..], removed:[date,..]}`
     pub fn json_value (&self)->serde_json::Value {
         let mut v = self.added.json_value();
         v["removed"] = self.removed.iter().map( |m| m.date.timestamp_millis()).collect();
@@ -449,9 +609,9 @@ fn stations_json (stations: &[(String,DateTime<Utc>)])->serde_json::Value {
     stations.iter().map( |(id,t)| serde_json::json!({ "id": id, "date": t.timestamp_millis() })).collect()
 }
 
-/// mosaic file name, e.g. `cref_mosaic_20261118T231155Z.geojson`
-pub fn mosaic_file_name (product: NexradProduct, date: &DateTime<Utc>)->String {
-    format!("{}_mosaic_{}.geojson", product.name(), date_tag( date))
+/// mosaic file name, e.g. `cref_mosaic_r6c1b2..._20261118T231155Z.geojson`
+pub fn mosaic_file_name (region: &str, product: NexradProduct, date: &DateTime<Utc>)->String {
+    format!("{}_mosaic_{}_{}.geojson", product.name(), region, date_tag( date))
 }
 
 /// GeoJSON FeatureCollection with one MultiPolygon feature per band (properties: lo, hi \[dBZ\] and default fill color).
@@ -478,107 +638,127 @@ pub fn mosaic_inputs<'a> (latest: impl Iterator<Item=&'a NexradEntry>, max_age: 
     latest.into_iter().filter( |e| newest - e.scan_time <= max_age).cloned().collect()
 }
 
-/// computes mosaics, keeping the reduced station grids of the last inputs (only new time steps have to be read)
+/// inputs for the mosaic history of a region: for up to `max_mosaics` anchor times (starting at the newest time step and
+/// going back in steps of `interval`) the newest time step of each station that is at or before the anchor, filtered
+/// by [`mosaic_inputs`]. Input sets that are the same as the previous (newer) one are skipped. `station_entries` are
+/// the time steps of each station (any order). Results are oldest first
+pub fn history_inputs (station_entries: &[Vec<NexradEntry>], interval: Duration, max_age: Duration, max_mosaics: usize)->Vec<Vec<NexradEntry>> {
+    let Some(newest) = station_entries.iter().flatten().map( |e| e.scan_time).max() else { return Vec::new() };
+    let Some(oldest) = station_entries.iter().flatten().map( |e| e.scan_time).min() else { return Vec::new() };
+    let step = chrono::TimeDelta::from_std( interval.max( Duration::from_secs(1))).unwrap_or( chrono::TimeDelta::minutes(2));
+
+    let mut result: Vec<Vec<NexradEntry>> = Vec::new();
+    let mut anchor = newest;
+    while anchor >= oldest && result.len() < max_mosaics {
+        let latest: Vec<&NexradEntry> = station_entries.iter().filter_map( |es| {
+            es.iter().filter( |e| e.scan_time <= anchor).max_by_key( |e| e.scan_time)
+        }).collect();
+        let inputs = mosaic_inputs( latest.into_iter(), max_age);
+        let is_new = !inputs.is_empty() && result.last().map( |prev| *prev != inputs).unwrap_or(true);
+        if is_new { result.push( inputs) }
+        anchor = anchor - step;
+    }
+    result.reverse();
+    result
+}
+
+/// computes mosaics, keeping the reduced station grids of recent inputs (only new time steps have to be read)
 pub struct MosaicBuilder {
     pub config: MosaicConfig,
-    stations: Vec<Station>,
-    grid: ProductGrid,
     palette: Vec<[u8;4]>,
     dir: PathBuf,
     cache: HashMap<PathBuf,Arc<StationGrid>>,
 }
 
 impl MosaicBuilder {
-    pub fn new (config: MosaicConfig, stations: Vec<Station>, min_dbz: f32, cache_dir: &Path)->Result<Self> {
-        let grid = mosaic_grid( &stations, config.resolution_m)?;
-        Ok( MosaicBuilder { config, stations, grid, palette: reflectivity_palette( min_dbz), dir: cache_dir.join("mosaic"), cache: HashMap::new() })
+    pub fn new (config: MosaicConfig, min_dbz: f32, cache_dir: &Path)->Self {
+        MosaicBuilder { config, palette: reflectivity_palette( min_dbz), dir: cache_dir.join("mosaic"), cache: HashMap::new() }
     }
-
-    pub fn grid (&self)->&ProductGrid { &self.grid }
 
     /// the directory of mosaic files
     pub fn dir (&self)->&Path { &self.dir }
 
-    /// compute and store the mosaic of a product from the given station time steps (see [`mosaic_inputs`]). Time steps
-    /// that can't be read (e.g. because they were just dropped) are reported and skipped. This is blocking and compute
-    /// intensive
-    pub fn build (&mut self, product: NexradProduct, entries: &[NexradEntry])->Result<NexradMosaic> {
+    /// compute and store the mosaic of a region product from the given station time steps (see [`mosaic_inputs`]). Time
+    /// steps that can't be read (e.g. because they were just dropped) are reported and skipped. This is blocking and
+    /// compute intensive
+    pub fn build (&mut self, region: &MosaicRegion, product: NexradProduct, entries: &[NexradEntry])->Result<NexradMosaic> {
         let t0 = Instant::now();
         let no_echo = self.config.no_echo_dbz();
 
         let mut grids = Vec::new();
         for e in entries {
             if let Some(sg) = self.cache.get( &e.path) { grids.push( sg.clone()); continue }
-            let Some(station) = self.stations.iter().find( |s| s.id == e.station) else { continue };
+            let Some(station) = region.stations.iter().find( |s| s.id == e.station) else { continue };
             match StationGrid::from_entry( e, station, self.config.resolution_m, no_echo) {
                 Ok(sg) => { let sg = Arc::new(sg); self.cache.insert( e.path.clone(), sg.clone()); grids.push( sg) }
                 Err(err) => eprintln!("failed to read NEXRAD mosaic input {:?}: {err}", e.path)
             }
         }
-        if grids.is_empty() { return Err( op_failed!("no mosaic inputs for {}", product.name())) }
-        self.retain_cached( product, entries);
+        if grids.is_empty() { return Err( op_failed!("no mosaic inputs for {} {}", region.label, product.name())) }
 
-        let mut values = blend( &grids, &self.grid, self.config.blend_m, no_echo);
-        smooth( &mut values, self.grid.width, self.grid.height, self.config.smooth_m / self.config.resolution_m);
-        let bands = contour( &values, &self.grid, &self.config.levels, self.config.simplify_m, self.config.min_area_km2)?;
+        let grid = &region.grid;
+        let mut values = blend( &grids, grid, self.config.blend_m, no_echo);
+        smooth( &mut values, grid.width, grid.height, self.config.smooth_m / self.config.resolution_m);
+        let bands = contour( &values, grid, &self.config.levels, self.config.simplify_m, self.config.min_area_km2)?;
 
         let date = grids.iter().map( |g| g.scan_time).max().unwrap();
         let mut stations: Vec<(String,DateTime<Utc>)> = grids.iter().map( |g| (g.station.clone(), g.scan_time)).collect();
         stations.sort();
 
-        let path = self.dir.join( mosaic_file_name( product, &date));
+        let path = self.dir.join( mosaic_file_name( &region.id, product, &date));
         let mut gj = bands_geojson( &bands, &self.palette);
         gj["stations"] = stations_json( &stations); // foreign member, used to restore mosaics from files (see load_cached_mosaics)
         write_atomic( &path, gj.to_string().as_bytes())?;
 
         Ok( NexradMosaic {
-            product, date, stations, path,
+            region: region.id.clone(), product, date, stations, path,
             n_polygons: bands.iter().map( |b| b.polygons.len()).sum(),
             n_vertices: bands.iter().map( |b| b.n_vertices()).sum(),
             compute_time: t0.elapsed(),
         })
     }
 
-    /// drop cached grids of this product that are not inputs anymore
-    fn retain_cached (&mut self, product: NexradProduct, entries: &[NexradEntry]) {
-        let dir_name = product.name();
-        self.cache.retain( |path, _| {
-            let is_product = path.parent().and_then( |p| p.file_name()).map( |n| n == dir_name).unwrap_or(false);
-            !is_product || entries.iter().any( |e| e.path == *path)
-        });
+    /// drop cached station grids of time steps that are not in `paths` anymore (e.g. all current store entries)
+    pub fn retain_cached (&mut self, paths: &HashSet<PathBuf>) {
+        self.cache.retain( |path, _| paths.contains( path));
     }
+
+    pub fn n_cached (&self)->usize { self.cache.len() }
 }
 
-/// restore the mosaics of the given products from the GeoJSON files in `dir` (e.g. after restart), oldest first. Only the
-/// `max_mosaics` newest ones per product are kept, older or unreadable files are removed
-pub fn load_cached_mosaics (dir: &Path, products: &[NexradProduct], max_mosaics: usize)->Vec<NexradMosaic> {
+/// restore the mosaics of the given regions and products from the GeoJSON files in `dir` (e.g. after restart), oldest
+/// first. Only the `max_mosaics` newest ones per region and product are kept, older or unreadable files and files of
+/// other regions are removed
+pub fn load_cached_mosaics (dir: &Path, regions: &[String], products: &[NexradProduct], max_mosaics: usize)->Vec<NexradMosaic> {
     let mut mosaics = Vec::new();
     let Ok(rd) = std::fs::read_dir( dir) else { return mosaics };
     let mut paths: Vec<PathBuf> = rd.flatten().map( |de| de.path()).filter( |p| p.is_file()).collect();
     paths.sort(); // date tags sort chronologically
 
-    for product in products {
-        let prefix = format!("{}_mosaic_", product.name());
-        let mut pms: Vec<NexradMosaic> = paths.iter().filter_map( |path| {
-            let date = path.file_name()?.to_str()?.strip_prefix( &prefix)?.strip_suffix(".geojson").and_then( parse_date_tag)?;
-            match read_mosaic( path, *product, date) {
-                Some(m) => Some(m),
-                None => { let _ = std::fs::remove_file( path); None }
-            }
-        }).collect();
-        let n_drop = pms.len().saturating_sub( max_mosaics);
-        for m in pms.drain( ..n_drop) { let _ = std::fs::remove_file( &m.path); }
-        mosaics.extend( pms);
+    for region in regions {
+        for product in products {
+            let prefix = format!("{}_mosaic_{}_", product.name(), region);
+            let mut pms: Vec<NexradMosaic> = paths.iter().filter_map( |path| {
+                let date = path.file_name()?.to_str()?.strip_prefix( &prefix)?.strip_suffix(".geojson").and_then( parse_date_tag)?;
+                match read_mosaic( path, region, *product, date) {
+                    Some(m) => Some(m),
+                    None => { let _ = std::fs::remove_file( path); None }
+                }
+            }).collect();
+            let n_drop = pms.len().saturating_sub( max_mosaics);
+            for m in pms.drain( ..n_drop) { let _ = std::fs::remove_file( &m.path); }
+            mosaics.extend( pms);
+        }
     }
 
-    // remove files that are not mosaics of configured products (e.g. tmp files)
+    // remove files that are not mosaics of current regions and configured products (e.g. tmp files or old regions)
     for path in &paths {
         if !mosaics.iter().any( |m| m.path == *path) { let _ = std::fs::remove_file( path); }
     }
     mosaics
 }
 
-fn read_mosaic (path: &Path, product: NexradProduct, date: DateTime<Utc>)->Option<NexradMosaic> {
+fn read_mosaic (path: &Path, region: &str, product: NexradProduct, date: DateTime<Utc>)->Option<NexradMosaic> {
     let gj: serde_json::Value = serde_json::from_slice( &std::fs::read( path).ok()?).ok()?;
     let stations: Vec<(String,DateTime<Utc>)> = gj["stations"].as_array()?.iter().filter_map( |s| {
         Some( (s["id"].as_str()?.to_string(), DateTime::from_timestamp_millis( s["date"].as_i64()?)?))
@@ -586,7 +766,10 @@ fn read_mosaic (path: &Path, product: NexradProduct, date: DateTime<Utc>)->Optio
     let polygons: Vec<&serde_json::Value> = gj["features"].as_array()?.iter().filter_map( |f| f["geometry"]["coordinates"].as_array()).flatten().collect();
     let n_vertices = polygons.iter().filter_map( |p| p.as_array()).flatten().filter_map( |r| r.as_array()).map( |r| r.len()).sum();
 
-    Some( NexradMosaic { product, date, stations, path: path.to_path_buf(), n_polygons: polygons.len(), n_vertices, compute_time: Duration::ZERO })
+    Some( NexradMosaic {
+        region: region.to_string(), product, date, stations, path: path.to_path_buf(), n_polygons: polygons.len(), n_vertices,
+        compute_time: Duration::ZERO
+    })
 }
 
 /// remove the GeoJSON files of mosaics

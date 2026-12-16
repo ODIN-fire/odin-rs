@@ -1,0 +1,8 @@
+# image attributes (Alt+Enter turns this template into input)
+incident: smoke          # smoke | fire | none | other
+type: wildfire           # wildfire | rx | ag | other
+name: unknown            # incident name
+confidence: 0.8          # [0,1]
+labeled_by: ""
+notes: |
+

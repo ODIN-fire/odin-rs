@@ -218,10 +218,7 @@ impl ViewshedManager {
             return
         };
 
-        let job = VshJob {
-            key: camera.key.clone(), source: camera.source.to_string(), id: camera.id.to_string(),
-            is_mobile: camera.kind.is_mobile(), observer, config: self.config.clone()
-        };
+        let job = VshJob::new( camera, observer, &self.config);
 
         // fixed camera viewsheds might already be stored
         if !job.is_mobile && job.result_path().is_file() {
@@ -273,6 +270,24 @@ pub fn fixed_vsh_dir ()->PathBuf { pkg_data_dir!().join("vsh") }
 /// the viewshed base dir for mobile cameras
 pub fn mobile_vsh_dir ()->PathBuf { pkg_cache_dir!().join("vsh") }
 
+/// the path of the stored viewshed of a fixed (PTZ, static) camera, which might not exist yet. Stored viewsheds are
+/// used by the server instead of computing them on demand
+pub fn fixed_vsh_path (camera: &Camera)->PathBuf {
+    VshJob::new( camera, Observer::of( camera), &ViewshedConfig::default()).result_path()
+}
+
+/// compute and store the viewshed of a fixed camera with the parameters of `config` (overwriting a stored viewshed).
+/// This is blocking and has to be called from a thread outside the async runtime of `rt` (which is used to retrieve the
+/// DEM area). Returns the path of the stored viewshed or None if there is no visible terrain (outside of DEM coverage).
+/// Used to pre-compute the viewsheds of selected cameras (see `compute_vsh` tool)
+pub fn compute_fixed_viewshed (camera: &Camera, config: &ViewshedConfig, dem: &DemSource, rt: &tokio::runtime::Handle)->Result<Option<PathBuf>> {
+    if camera.kind.is_mobile() { return Err( op_failed!("no stored viewsheds for mobile camera {}", camera.key)) }
+
+    let job = VshJob::new( camera, Observer::of( camera), config);
+    let path = job.result_path();
+    Ok( job.compute( dem, rt)?.map( |_| path))
+}
+
 struct VshJob {
     key: Arc<str>,
     source: String,
@@ -283,6 +298,13 @@ struct VshJob {
 }
 
 impl VshJob {
+    fn new (camera: &Camera, observer: Observer, config: &ViewshedConfig)->Self {
+        VshJob {
+            key: camera.key.clone(), source: camera.source.to_string(), id: camera.id.to_string(),
+            is_mobile: camera.kind.is_mobile(), observer, config: config.clone()
+        }
+    }
+
     /// file name (without .gz) - fixed camera names include position and height, mobile camera names the time
     fn filename (&self)->String {
         let id = sanitize_filename( &self.id);

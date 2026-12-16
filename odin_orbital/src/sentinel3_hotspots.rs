@@ -438,6 +438,21 @@ impl HotspotImporter for Sentinel3HotspotImporter {
     }
 
     fn covers_previous_overpasses (&self)->bool { false }
+
+    /// complete cached lists are not processed again. Incomplete ones are shown until they are re-processed
+    fn restore (&mut self, cop: &CompletedOverpass<HotspotList>)->bool {
+        if let Some(hs) = &cop.data {
+            if hs.complete {
+                let state = self.states.entry( cop.overpass.start).or_default();
+                state.attempted = true;
+                state.complete = true;
+                state.n_found = hs.progress.and_then( |(_,n)| n).unwrap_or(0);
+            }
+        }
+        true
+    }
+
+    fn import_initially (&self)->bool { false } // granule downloads of all completed overpasses can take a while
 }
 
 /* #endregion importer */

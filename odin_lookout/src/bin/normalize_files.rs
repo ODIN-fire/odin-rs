@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-//! command line tool to store recorded AlertCalifornia images (screenshots, downloads) under canonical, unambiguous
+//! command line tool to store recorded ALERTWest (AlertCalifornia) PTZ camera images (screenshots, downloads) under canonical, unambiguous
 //! names that are derived from the image overlay text:
-//! `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>.<ext>` (Pacific Time, zoom and azimuth rounded to integers).
+//! `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>.<ext>` (Pacific Time, zoom and azimuth rounded to integers, see
+//! `odin_lookout::overlay::canonical_image_name`, which is also used for images imported by the lookout server).
 //! This is meant to be the standard source for image labeling tools.
 //!
 //! With `--recursive` the input and output directories are root directories, i.e. images in each immediate
@@ -28,11 +29,10 @@
 
 use std::{fs, path::{Path, PathBuf}, time::SystemTime};
 use anyhow::{Result, anyhow};
-use chrono_tz::America::Los_Angeles;
 use clap::ValueEnum;
 use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
 use odin_common::define_cli;
-use odin_alertca::overlay::{ImageOverlay, read_image_overlay};
+use odin_lookout::overlay::read_image_overlay;
 use odin_gdal::{Buffer, DriverManager, RasterCreationOptions, get_mem_driver};
 use odin_image::ocr::{OcrEngine, create_default_ocr_engine};
 
@@ -62,7 +62,7 @@ impl OutputFormat {
     }
 }
 
-define_cli! { ARGS [about="normalize_files - store AlertCalifornia images under canonical names <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext> extracted from their overlay text"] =
+define_cli! { ARGS [about="normalize_files - store ALERTWest (AlertCalifornia) images under canonical names <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext> extracted from their overlay text"] =
     format: OutputFormat [help="output image format", short, long, value_enum, default_value="jpg"],
     quality: Option<u8> [help="quality [1-100] of jpg (default 90) and webp (default 85) images. webp quality 100 is lossless",
                          short, long, value_parser=clap::value_parser!(u8).range(1..=100)],
@@ -142,18 +142,11 @@ fn input_files (dir: &Path)->Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>` with local (Pacific Time) date and rounded zoom and azimuth
-fn canonical_name (ov: &ImageOverlay)->String {
-    let date = ov.date.with_timezone( &Los_Angeles).format( "%Y-%m-%d_%H%M%S");
-    let azimut = (ov.azimut.round() as i64).rem_euclid( 360); // 359.6 -> 0
-    format!("{}__{}__{}__{}", ov.camera, date, ov.zoom.round() as i64, azimut)
-}
-
 /// store the normalized version of the file at `path`. Returns false if the output was skipped
 fn normalize_file (engine: &OcrEngine, path: &Path, output_dir: &Path)->Result<bool> {
     let args = &*ARGS;
     let ov = read_image_overlay( engine, path)?;
-    let out_path = output_dir.join( format!("{}.{}", canonical_name( &ov), args.format.extension()));
+    let out_path = output_dir.join( format!("{}.{}", ov.canonical_name(), args.format.extension()));
 
     if out_path.is_file() {
         if is_same_file( path, &out_path) { return Ok(false) } // already normalized - never delete it

@@ -19,7 +19,7 @@
 //! cameras, and clients explicitly subscribe to the cameras they want to see. See the `odin_lookout.md` doc for
 //! design rationale
 
-use std::{collections::{HashMap,HashSet,VecDeque}, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::{HashMap,HashSet,VecDeque}, path::{Path,PathBuf}, sync::Arc};
 use serde::{Serialize,Deserialize,Deserializer};
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -50,11 +50,13 @@ use actor::LookoutActorMsg;
 pub mod lookout_service;
 use lookout_service::LookoutService;
 
+pub mod overlay;
+
 define_load_config!{}
 define_load_asset!{}
 
 /// a batch of websocket messages, each with its own receiver group (see `odin_server::spa::SendWsMsgBatch`)
-pub type WsBatch = Vec<(Vec<SocketAddr>,String)>;
+pub use odin_server::subscriptions::WsBatch;
 
 /* #region camera data model ******************************************************************************************/
 
@@ -153,7 +155,10 @@ struct Camera {
     zoom: Option<f64>,      // ditto, as magnification factor relative to max_fov (not the raw device value)
 
     image_url: Option<String>, // where the connector gets the image from (not sent to clients)
+    image_name: Arc<str>,   // camera name used in image file names (see `overlay::canonical_image_name`)
     image: Option<String>,  // path of retrieved image relative to our cache dir (`<source>/<file>`)
+    labels: bool,           // do we have a (YOLO) label file for the image (`<img-basename>.txt`)
+    attributes: bool,       // do we have an attribute file for the image (`<img-basename>.yaml`)
 
     // local camera attributes (see CameraAttrs)
     height_above_ground: f64,
@@ -186,6 +191,8 @@ impl Camera {
             if let Some(tilt) = &self.tilt { w.write_f64_field("tilt", tilt.degrees(), NumFormat::Fp2); }
             if let Some(zoom) = self.zoom { w.write_f64_field("zoom", zoom, NumFormat::Fp1); }
             if let Some(image) = &self.image { w.write_field("image", image.as_str()); }
+            if self.labels { w.write_field("labels", true); }
+            if self.attributes { w.write_field("attributes", true); }
             if self.kind.is_mobile() { // position is part of the state
                 w.write_json_field("position", &self.position);
             }
@@ -317,6 +324,16 @@ impl CameraStore {
     }
 
     pub fn remove (&mut self, key: &str) { self.map.remove( key); }
+
+    /// update the annotation status of all stored camera states with the given `image` (`<source>/<file>`)
+    pub fn set_annotation_status (&mut self, image: &str, labels: bool, attributes: bool) {
+        for history in self.map.values_mut() {
+            for c in history.iter_mut().filter( |c| c.image.as_deref() == Some(image)) {
+                c.labels = labels;
+                c.attributes = attributes;
+            }
+        }
+    }
 
     /// write camera with its history (if we have one)
     pub fn write_camera_json (&self, key: &str, w: &mut JsonWriter, configured: bool)->bool {
@@ -498,12 +515,67 @@ pub fn sanitize_filename (s: &str)->String {
 /// the cache dir for images of `source`
 pub fn image_dir (source: &str)->PathBuf { pkg_cache_dir!().join( sanitize_filename( source)) }
 
-/// image file name: `<id>__<epoch-millis>.jpg` (relative to the [`image_dir`] of the source)
-pub fn image_filename (id: &str, last_update: EpochMillis)->String {
-    format!("{}__{}.jpg", sanitize_filename( id), last_update.millis())
+/// image file name: `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>.jpg` (relative to the [`image_dir`] of the source).
+/// This is the same naming convention as used for normalized images (see [`overlay::canonical_image_name`])
+pub fn image_filename (camera: &Camera)->String {
+    let date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis( camera.last_update.millis()).unwrap_or_default();
+    let name = overlay::canonical_image_name( &camera.image_name, &date, camera.zoom.unwrap_or(1.0), camera.azimut.degrees());
+    format!("{}.jpg", sanitize_filename( &name))
 }
 
 /* #endregion connectors */
+
+/* #region annotations ************************************************************************************************/
+
+// annotations of images are stored alongside the image as `<img-basename>.txt` (label rectangles in YOLO format) and
+// `<img-basename>.yaml` (attributes)
+
+pub const LABELS_EXT: &str = "txt";
+pub const ATTRIBUTES_EXT: &str = "yaml";
+
+/// the (labels,attributes) file paths of an image
+pub fn annotation_paths (image_path: &Path)->(PathBuf,PathBuf) {
+    (image_path.with_extension( LABELS_EXT), image_path.with_extension( ATTRIBUTES_EXT))
+}
+
+/// a label rectangle with relative image coordinates in [0,1] (origin is the top left corner) as used by clients
+#[derive(Deserialize,Serialize,Debug,Clone,PartialEq)]
+pub struct LabelRect {
+    pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
+    #[serde(default)] pub cls: u32, // class id
+}
+
+/// YOLO label file content: one `<class> <x-center> <y-center> <width> <height>` line (relative coordinates) per rectangle
+pub fn yolo_labels (rects: &[LabelRect])->String {
+    let mut s = String::with_capacity( rects.len() * 40);
+    for r in rects {
+        let (x0, x1) = (r.x0.min(r.x1).clamp(0.0,1.0), r.x0.max(r.x1).clamp(0.0,1.0));
+        let (y0, y1) = (r.y0.min(r.y1).clamp(0.0,1.0), r.y0.max(r.y1).clamp(0.0,1.0));
+        s.push_str( &format!("{} {:.6} {:.6} {:.6} {:.6}\n", r.cls, (x0+x1)/2.0, (y0+y1)/2.0, x1-x0, y1-y0));
+    }
+    s
+}
+
+/// parse YOLO label file content into label rectangles (ignoring invalid lines)
+pub fn parse_yolo_labels (s: &str)->Vec<LabelRect> {
+    s.lines().filter_map( |line| {
+        let v: Vec<&str> = line.split_whitespace().collect();
+        if v.len() < 5 { return None }
+        let cls = v[0].parse::<u32>().ok()?;
+        let n: Vec<f64> = v[1..5].iter().filter_map( |s| s.parse::<f64>().ok()).collect();
+        if n.len() < 4 { return None }
+        let (cx, cy, w, h) = (n[0], n[1], n[2], n[3]);
+        Some( LabelRect { x0: cx - w/2.0, y0: cy - h/2.0, x1: cx + w/2.0, y1: cy + h/2.0, cls })
+    }).collect()
+}
+
+/// (has_labels, has_attributes) of an image
+pub fn annotation_status (image_path: &Path)->(bool,bool) {
+    let (labels, attrs) = annotation_paths( image_path);
+    (labels.is_file(), attrs.is_file())
+}
+
+/* #endregion annotations */
 
 /* #region client messages ********************************************************************************************/
 

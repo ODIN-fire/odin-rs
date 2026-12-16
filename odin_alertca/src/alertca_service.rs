@@ -63,7 +63,7 @@ impl AlertCaService {
         odin_server::file_response( &server_path, true).await.into_response()
     }
 
-    /// viewshed GeoJSON files are served from our data dir as `<camera-id>.geojson` (stored gzipped by compute_vsh)
+    /// viewshed GeoJSON files are served from our data dir as `<camera-id>.geojson` (stored gzipped by the former odin_alertca compute_vsh tool, now in odin_lookout)
     async fn viewshed_handler (path: AxumPath<String>) -> Response {
         let fname = path.as_str();
         if fname.contains("..") || fname.contains('/') { return (StatusCode::BAD_REQUEST, "invalid viewshed name").into_response() }
@@ -88,7 +88,7 @@ impl SpaService for AlertCaService {
             router.route( &format!("/{}/alertca-data/{{*unmatched}}", spa_server_state.name.as_str()), get(Self::data_handler))
         });
 
-        spa.add_route( |router, spa_server_state| { // serve viewshed GeoJSON files (see compute_vsh)
+        spa.add_route( |router, spa_server_state| { // serve viewshed GeoJSON files (created by the former compute_vsh tool)
             router.route( &format!("/{}/alertca-vsh/{{*unmatched}}", spa_server_state.name.as_str()), get(Self::viewshed_handler))
         });
 

@@ -172,7 +172,7 @@ distortion, atmospheric refraction and (for client side computation) the differe
 DEM used for viewsheds.
 
 Azimuth, tilt and zoom of each image are read from its overlay text (e.g. `elev:2812' X:-54.88 Y:-1.78 Z:1.0`) by means
-of OCR (`odin_alertca::overlay`, using the `odin_image::ocr` module with the PP-OCR models in
+of OCR (`odin_lookout::overlay`, using the `odin_image::ocr` module with the PP-OCR models in
 `$ODIN_ROOT/data/odin_image/ocr`). This is required since the AlertCalifornia camera data does not include PTZ values
 for all PTZ cameras, and PTZ values are updated separately from frames (`ptz_updated_ts` vs. `last_frame_ts`), i.e. they
 might not match the image if the camera moved. If OCR fails (or the models are missing) we fall back to the camera data.
@@ -181,71 +181,20 @@ The horizontal field of view is always taken from the camera data.
 ## Viewsheds
 
 The "vsh" column of the camera list shows the viewshed of a camera, i.e. the terrain area that is visible from the camera
-position (in any direction since most cameras can pan). Viewsheds are static and hence computed offline with the
-`compute_vsh` tool, which stores them as `<camera-id>.geojson.gz` files in `$ODIN_ROOT/data/odin_alertca`. The
-`AlertCaService` serves them as `alertca-vsh/<camera-id>.geojson` and `odin_alertca.js` loads them when the respective
-"vsh" checkbox is checked for the first time. Cameras without a viewshed file just get their checkbox cleared.
+position (in any direction since most cameras can pan). Viewsheds are static and stored as `<camera-id>.geojson.gz`
+files in `$ODIN_ROOT/data/odin_alertca`. The `AlertCaService` serves them as `alertca-vsh/<camera-id>.geojson` and
+`odin_alertca.js` loads them when the respective "vsh" checkbox is checked for the first time. Cameras without a
+viewshed file just get their checkbox cleared.
 
-```shell
-compute_vsh                                       # all cameras of the sf_bay_area.ron AlertCaConfig
-compute_vsh --config my_cameras.ron --height 15   # all cameras of another config, overriding their configured heights
-compute_vsh --id blackmtscc-cam01 --lon -122.147301 --lat 37.3186 --height 15  # single camera
-```
-
-The camera positions of the config mode are taken from the current AlertCalifornia camera data (or the cached
-`all_cameras.json` if it cannot be retrieved). Since the reported altitude is the ground elevation, the camera height
-above ground is taken from the configured `height_above_ground` of each camera (an explicit `--height` overrides it).
-Single cameras (`--id`) also use the configured height if the camera is in the config, otherwise the
-`default_height_above_ground` of the config. Other options are `--max-dist` (default 40km), `--res` (DEM
-grid resolution, default 30m), `--resample` (DEM resampling algorithm, default `bilinear` - nearest neighbour
-resampling of the 10m source DEM creates noisy terrain and hence about twice the number of polygons), `--target-height` (height of visible targets above ground, default 0m), `--min-patch`
-and `--simplify` (see below), `--dem` (`odin_dem` server URL or VRT file, default is the 3DEP 1/3" VRT in
-`$ODIN_ROOT/data/odin_dem`) and `--output-dir`.
-
-The computation is implemented in `odin_gdal::viewshed`:
-
-1. a UTM DEM that covers the max distance around the camera is obtained through `odin_dem` (and cached)
-2. `GDALViewshedGenerate()` computes the visibility raster (including earth curvature and refraction)
-3. visible and invisible patches with less than `--min-patch` cells (default 50, i.e. 4.5ha at 30m) are merged into
-   their surroundings (`GDALSieveFilter()`) - this removes speckles that would only add polygons
-4. visible cells are polygonized (`GDALPolygonize()`), simplified with a `--simplify` tolerance (default 30m) and
-   written as a single WGS84 MultiPolygon feature with 5 decimal coordinates
-
-With the defaults the SF Bay Area cameras have 90-2150 polygons per viewshed (up to 0.3MB per gzipped file). Note the
-viewshed only considers terrain - vegetation and buildings are not part of the DEM.
+The `compute_vsh` tool that created these files has moved to [`odin_lookout`](../odin_lookout/odin_lookout.md), which
+computes viewsheds on demand and stores them under different (position and height dependent) names in
+`$ODIN_ROOT/data/odin_lookout/vsh/`. Existing `odin_alertca` viewshed files can still be used.
 
 ## Normalizing Recorded Images
 
-The overlay also contains the camera name and the local (Pacific Time) image date, which makes it the authoritative
-source to identify recorded images (screenshots, downloads). The `normalize_files` tool uses it to store images under
-canonical, unambiguous names that serve as the standard source for image labeling tools:
-
-```
-<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext>     e.g. oregonmt__2026-10-21_114657__3__37.jpg
-```
-
-The camera name is stored without the common `axis-` prefix, the date is in Pacific Time and zoom and azimuth (degrees)
-are rounded to integers.
-
-```shell
-normalize_files                                   # *.jpg|png|webp in current dir -> jpg in current dir
-normalize_files --format webp --quality 80 --delete in_dir out_dir
-normalize_files --recursive --format webp ~/datasets/unprocessed ~/datasets/normalized  # all immediate subdirs
-```
-
-With `--recursive` the input and output directories are root directories: images in each immediate subdirectory
-`<input_dir>/<subdir>` are stored in `<output_dir>/<subdir>` (subdirectories without images are ignored, the output
-directory is excluded if it is inside of the input directory). Output directories are created if they do not exist.
-
-`--format` is `jpg` (default), `png` or `webp`. `--quality` [1-100] applies to `jpg` (default 90) and `webp` (default
-85, quality 100 is lossless). Lossy WEBP is encoded through GDAL since the `image` crate only writes lossless WEBP. For
-1454x815 screenshots WEBP 85 is about half the size of JPG 90 (lossless WEBP is about 3.5x the JPG size). Note that
-converting JPG input to WEBP adds a second lossy compression. Input files that already have the output format are copied
-without re-encoding. `--delete` removes processed input files (inputs that
-are already normalized files in the output directory are never deleted). If an output file already exists and is newer
-than the input it is skipped. This also eliminates duplicates, e.g. several screenshots of the same frame. Stored paths
-are printed to stdout, skipped and failed files to stderr. The tool needs the OCR models in
-`$ODIN_ROOT/data/odin_image/ocr`.
+The image overlay also identifies recorded images (screenshots, downloads). The `normalize_files` tool that stores such
+images under canonical names, and the `overlay` module (which `odin_alertca` now imports from `odin_lookout`) have moved
+to [`odin_lookout`](../odin_lookout/odin_lookout.md).
 
 ## Example
 

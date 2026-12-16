@@ -367,9 +367,11 @@ function createWindowComponents(e, title, isPermanent, icon) {
     }
 
     let cb = createElement("BUTTON", "ui_close_button", "⛌");
-    cb.onclick = (event) => {
+    cb.onclick = async (event) => {
         let w = event.target.closest('.ui_window');
         if (w) {
+            // optional async veto (e.g. to confirm discarding unsaved changes), set by window owners as `w.closeCheck`
+            if (w.closeCheck && !(await w.closeCheck())) return;
             if (isPermanent) closeWindow(w);
             else removeWindow(w);
         }

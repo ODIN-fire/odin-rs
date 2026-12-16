@@ -1,6 +1,9 @@
-use odin_server::{code_service::CodeService, prelude::*};
+use odin_server::{code_service::CodeService, prelude::*, add_get_paths_route};
 use odin_actor::prelude::*;
 use async_trait::async_trait;
+
+/// max number of directory levels sent to clients for `ui_dialogs.savePath(..)` choices
+const MAX_PATH_DEPTH: usize = 3;
 
 pub struct TestUiService {}
 
@@ -15,6 +18,9 @@ impl SpaService for TestUiService {
 
     fn add_components (&self, spa: &mut SpaComponents) -> OdinServerResult<()>  {
         spa.add_module( asset_uri!("test_ui.js"));
+
+        // GetPaths: subdirectory choices for savePath dialogs. Clients only see the logical root name "data"
+        add_get_paths_route( spa, Self::mod_path(), vec![ ("data".to_string(), odin_build::data_dir().clone()) ], MAX_PATH_DEPTH);
 
         Ok(())
     }

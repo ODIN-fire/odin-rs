@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use odin_actor::prelude::*;
 use odin_actor::{error,warn,info};
 use odin_common::{BoundingBox, datetime::EpochMillis, json_writer::{JsonWritable, JsonWriter}};
-use odin_server::spa::{SpaServerMsg, SendWsMsgBatch};
+use odin_server::subscriptions::Subscriptions;
 
 use crate::{
     error_msg, split_camera_key, ws_msg, viewshed::ViewshedManager,
@@ -41,6 +41,10 @@ use crate::{
 #[derive(Debug)] pub struct UnwatchCameras( pub SocketAddr);
 #[derive(Debug)] pub struct RequestViewshed { pub remote_addr: SocketAddr, pub key: String }
 #[derive(Debug)] pub struct ReleaseViewshed { pub remote_addr: SocketAddr, pub key: String }
+
+/// the annotation files of an image (`<source>/<file>` relative to the cache dir) have been changed. This is
+/// broadcast to all connections
+#[derive(Debug)] pub struct AnnotationChanged { pub image: String, pub labels: bool, pub attributes: bool }
 
 /// execute an action with the latest state of a camera (e.g. for server side computations)
 #[derive(Debug)] pub struct ExecCameraAction { pub key: String, pub action: DynDataRefAction<Option<Camera>> }
@@ -61,7 +65,7 @@ pub struct ViewshedResult {
 
 define_actor_msg_set! { pub LookoutActorMsg =
     AddConnection | RemoveConnection | Subscribe | Unsubscribe | QueryCameras | UnwatchCameras |
-    RequestViewshed | ReleaseViewshed | ExecCameraAction |
+    RequestViewshed | ReleaseViewshed | ExecCameraAction | AnnotationChanged |
     SourceUpdate | ViewshedResult
 }
 
@@ -76,8 +80,8 @@ pub struct LookoutActor<A> where A: DataAction<WsBatch> {
     catalog: HashMap<Arc<str>,CameraInfo>,     // all available cameras of all sources
     store: CameraStore,                        // states of active cameras
 
-    subscribers: HashMap<Arc<str>,HashSet<SocketAddr>>, // camera key -> subscribed connections
-    conn_subs: HashMap<SocketAddr,HashSet<Arc<str>>>,   // connection -> subscribed camera keys
+    connections: HashSet<SocketAddr>,          // all current connections (for broadcasts)
+    subscriptions: Subscriptions<Arc<str>>,     // camera key <-> subscribed connections
     watchers: HashMap<SocketAddr,Option<BoundingBox<f64>>>, // connections that watch catalog changes (in bbox)
 
     viewsheds: ViewshedManager,
@@ -94,7 +98,7 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
 
         LookoutActor {
             config: Arc::new(config), connectors, active_tx: HashMap::new(), configured, attrs,
-            catalog: HashMap::new(), store, subscribers: HashMap::new(), conn_subs: HashMap::new(), watchers: HashMap::new(),
+            catalog: HashMap::new(), store, connections: HashSet::new(), subscriptions: Subscriptions::new(), watchers: HashMap::new(),
             viewsheds, send_action
         }
     }
@@ -104,12 +108,12 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
     }
 
     fn is_active (&self, key: &str)->bool {
-        self.configured.contains_key( key) || self.subscribers.get( key).map( |s| !s.is_empty()).unwrap_or(false)
+        self.configured.contains_key( key) || self.subscriptions.has_subscribers( &Arc::from( key))
     }
 
     /// the active camera ids of `source`
     fn active_ids (&self, source: &str)->ActiveCameras {
-        let ids: HashSet<Arc<str>> = self.configured.keys().chain( self.subscribers.iter().filter( |(_,s)| !s.is_empty()).map( |(k,_)| k))
+        let ids: HashSet<Arc<str>> = self.configured.keys().chain( self.subscriptions.keys())
             .filter_map( |key| split_camera_key( key).filter( |(src,_)| *src == source).map( |(_,id)| Arc::from(id)))
             .collect();
         Arc::new(ids)
@@ -173,15 +177,13 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
                 batch.push( (vec![remote_addr], error_msg( &format!("unknown camera {key}"))));
                 continue
             }
-            let subs = self.conn_subs.entry( remote_addr).or_default();
-            if subs.contains( &key) { added.push( key); continue } // already subscribed (re-send state)
-            if check_limit && subs.len() >= self.config.max_subscriptions {
+            if self.subscriptions.is_subscribed( &remote_addr, &key) { added.push( key); continue } // already subscribed (re-send state)
+            if check_limit && self.subscriptions.connection_count( &remote_addr) >= self.config.max_subscriptions {
                 batch.push( (vec![remote_addr], error_msg( &format!("max number of subscriptions ({}) reached", self.config.max_subscriptions))));
                 break
             }
-            subs.insert( key.clone());
             let was_active = self.is_active( &key);
-            self.subscribers.entry( key.clone()).or_default().insert( remote_addr);
+            self.subscriptions.subscribe( remote_addr, key.clone());
             if !was_active && let Some((src,_)) = split_camera_key( &key) { sources.insert( src.to_string()); }
             added.push( key);
         }
@@ -199,12 +201,8 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
     fn unsubscribe (&mut self, remote_addr: &SocketAddr, keys: &[Arc<str>]) {
         let mut sources: HashSet<String> = HashSet::new();
         for key in keys {
-            if let Some(subs) = self.conn_subs.get_mut( remote_addr) { subs.remove( key); }
+            self.subscriptions.unsubscribe( remote_addr, key);
             self.viewsheds.release( remote_addr, key);
-            if let Some(s) = self.subscribers.get_mut( key) {
-                s.remove( remote_addr);
-                if s.is_empty() { self.subscribers.remove( key); }
-            }
             if !self.is_active( key) { // nobody is interested anymore
                 self.store.remove( key);
                 self.viewsheds.remove_camera( key);
@@ -215,7 +213,8 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
     }
 
     fn remove_connection (&mut self, remote_addr: &SocketAddr) {
-        let keys: Vec<Arc<str>> = self.conn_subs.remove( remote_addr).map( |s| s.into_iter().collect()).unwrap_or_default();
+        self.connections.remove( remote_addr);
+        let keys: Vec<Arc<str>> = self.subscriptions.connection_keys( remote_addr);
         self.unsubscribe( remote_addr, &keys);
         self.watchers.remove( remote_addr);
         self.viewsheds.remove_connection( remote_addr);
@@ -312,7 +311,7 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
                 w.write_field("date", EpochMillis::now().millis());
                 w.write_array_field("changes", |w| camera.write_json_to( w));
             });
-            let receivers: Vec<SocketAddr> = self.subscribers.get( &camera.key).map( |s| s.iter().copied().collect()).unwrap_or_default();
+            let receivers: Vec<SocketAddr> = self.subscriptions.subscribers( &camera.key);
             if self.store.update( camera) && !receivers.is_empty() {
                 batch.push( (receivers, ws_msg( "update", w.as_str()))); // one msg per camera (serialized once)
             }
@@ -322,7 +321,7 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
     }
 
     async fn request_viewshed (&mut self, remote_addr: SocketAddr, key: &str, hself: &ActorHandle<LookoutActorMsg>) {
-        let is_subscribed = self.conn_subs.get( &remote_addr).map( |s| s.contains( key)).unwrap_or(false);
+        let is_subscribed = self.subscriptions.is_subscribed( &remote_addr, &Arc::from( key));
         let msg = if !is_subscribed {
             error_msg( &format!("viewshed requires subscription of {key}"))
         } else if let Some(camera) = self.store.get( key) {
@@ -370,6 +369,7 @@ fn write_info_camera_json (w: &mut JsonWriter, info: &CameraInfo, attrs: &Camera
 
 impl_actor! { match msg for Actor<LookoutActor<A>, LookoutActorMsg> where A: DataAction<WsBatch> + Sync as
     AddConnection => cont! { // tell the client it has a new connection, then subscribe all pre-configured cameras
+        self.connections.insert( msg.0);
         let mut w = JsonWriter::with_capacity(128);
         w.write_object( |w| {
             w.write_field("date", EpochMillis::now().millis());
@@ -407,6 +407,19 @@ impl_actor! { match msg for Actor<LookoutActor<A>, LookoutActorMsg> where A: Dat
     ReleaseViewshed => cont! {
         self.viewsheds.release( &msg.remote_addr, &msg.key);
     }
+    AnnotationChanged => cont! { // update our camera states (for new subscribers) and notify all connections
+        self.store.set_annotation_status( &msg.image, msg.labels, msg.attributes);
+
+        let mut w = JsonWriter::with_capacity(256);
+        w.write_object( |w| {
+            w.write_field("date", EpochMillis::now().millis());
+            w.write_field("image", msg.image.as_str());
+            w.write_field("labels", msg.labels);
+            w.write_field("attributes", msg.attributes);
+        });
+        let receivers: Vec<SocketAddr> = self.connections.iter().copied().collect();
+        if !receivers.is_empty() { self.send( vec![ (receivers, ws_msg( "annotation", w.as_str())) ]).await; }
+    }
     ExecCameraAction => cont! {
         let camera = self.store.get( &msg.key).cloned();
         if let Err(e) = msg.action.execute( &camera).await { warn!("camera action failed: {e:?}"); }
@@ -432,8 +445,4 @@ impl_actor! { match msg for Actor<LookoutActor<A>, LookoutActorMsg> where A: Dat
 }
 
 /// the default send action, which sends the batch as a `SendWsMsgBatch` to the `SpaServer`
-pub fn server_send_action (hserver: ActorHandle<SpaServerMsg>)->impl DataAction<WsBatch> {
-    data_action!( let hserver: ActorHandle<SpaServerMsg> = hserver => |batch: WsBatch| {
-        Ok( hserver.try_send_msg( SendWsMsgBatch{ batch })? )
-    })
-}
+pub use odin_server::subscriptions::server_send_action;

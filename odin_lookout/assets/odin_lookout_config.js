@@ -25,8 +25,8 @@ export const config = {
       ptz: {
         symbol: "./asset/odin_lookout/ptz-sym.png",
         available: "./asset/odin_lookout/ptz-avail.png",
-        billboardDC: new Cesium.DistanceDisplayCondition( 0, 30000),
-        pointDC: new Cesium.DistanceDisplayCondition( 30000, Number.MAX_VALUE),
+        billboardDC: new Cesium.DistanceDisplayCondition( 0, 50000),
+        pointDC: new Cesium.DistanceDisplayCondition( 50000, Number.MAX_VALUE),
         labelDC: new Cesium.DistanceDisplayCondition( 0, 80000),
       },
       static: {
@@ -70,8 +70,18 @@ export const config = {
       dc: new Cesium.DistanceDisplayCondition(0, 50000),
     },
 
-    imageWidth: 630,
-    imageHeight: 450,
+    imageWidth: 799,
+    imageHeight: 583,
+
+    // image annotation (label rectangles stored in YOLO format as <img-basename>.txt, attributes as <img-basename>.yaml)
+    annotation: {
+      attributesTemplate: "./asset/odin_lookout/annotation_template.yaml", // file with placeholder text for attributes
+      attributesHeight: "8lh",
+      datasetsRoot: "datasets",  // logical root of the server side datasets dir (where annotated images are copied to)
+      labelsSymbol: "◳",         // dataView symbol for images with label rectangles
+      attributesSymbol: "✎",     // dataView symbol for images with attributes
+      alertSymbol: "🔥",         // dataView symbol for images with fire/smoke detection
+    },
     maxHistory: 20, // max data points we keep
     zoomHeight: 20000,
 

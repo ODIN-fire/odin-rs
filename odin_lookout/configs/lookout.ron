@@ -2,9 +2,9 @@
 LookoutConfig(
     sources: [
         AlertWest( AlertWestConfig(
-            update_interval: "30s",        // PTZ camera state polling (firecams/v0/cameras, ~170kB)
-            catalog_interval: "10m",       // full catalog polling (getCameraDataByLoc, ~700kB)
-            static_update_interval: "2m",  // catalog polling if static cameras are subscribed (their images are only in the catalog)
+            update_interval: "2m",        // PTZ camera state polling (firecams/v0/cameras, ~170kB)
+            catalog_interval: "15m",       // full catalog polling (getCameraDataByLoc, ~700kB)
+            static_update_interval: "3m",  // catalog polling if static cameras are subscribed (their images are only in the catalog)
             include_static: true,          // include static (DOT, FAA, HPWREN..) cameras in catalog
             max_jobs: 4,                   // max concurrent image downloads
         )),

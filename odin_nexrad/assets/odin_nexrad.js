@@ -15,7 +15,11 @@
  */
 
 // display of NEXRAD Level II products (odin_nexrad::service::NexradService). Each product time step of a station is
-// a WMS layer of our server. Stations are shown on the map and listed in the window, the "show" checkbox of a station
+// a WMS layer of our server. Stations are imported on demand: the server sends the catalog of available stations
+// ("init"), clients subscribe the stations they want ("available stations" panel, or a named region that replaces all
+// subscriptions) and get their time steps ("subscriptions", "update"). Subscriptions are stored in localStorage and
+// re-sent on (re-)connect. The server enforces subscription limits (rejected requests are reported as "error").
+// Subscribed stations are shown on the map and listed in the window, the "show" checkbox of a station
 // determines if it contributes to the display. The product tabs list the time steps of all shown stations (newest first)
 // and each station displays at most one time step at a time. What is displayed is determined by a time cursor:
 //  - "latest showing": the cursor is the newest time step of the shown stations (following new imports)
@@ -26,28 +30,38 @@
 // Explicitly checking/unchecking a time step (manual mode) only changes the respective station.
 // Ages (station and value lists, station info labels) are relative to the time cursor (or the newest displayed time
 // step in manual mode)
-// Alternatively the "overview" checkbox shows server computed mosaics of all stations (odin_nexrad::mosaic) as smoothed
-// reflectivity band polygons instead of the station layers. Selecting it enables all stations. Mosaics are computed
-// periodically from the latest time steps of all stations and have their own time steps (the newest scan time of their
-// inputs), which replace the station time steps in the product tabs while in overview mode. "latest showing" and the
-// list controls work the same way for mosaics. Station views and ages refer to the station time steps of the displayed
-// mosaic. Switching between modes keeps the time (if "latest showing" is not set)
+// Alternatively the "overview" checkbox shows server computed mosaics (odin_nexrad::mosaic) as smoothed reflectivity
+// band polygons instead of the station layers. The server computes mosaics for regions (connected groups of subscribed
+// stations, "regions" message), each region has its own mosaic time steps ("mosaic" message), which replace the
+// station time steps in the product tabs while in overview mode. Each region displays its newest mosaic <= the overview
+// time (not older than maxAge), or its latest mosaic if "latest showing" is set. Selecting the overview enables all
+// stations. Station views and ages refer to the station time steps of the displayed mosaics. Switching between modes
+// keeps the time (if "latest showing" is not set)
 
 import { config } from "./odin_nexrad_config.js";
 
 import * as util from "../odin_server/ui_util.js";
 import * as ui from "../odin_server/ui.js";
+import * as dialogs from "../odin_server/ui_dialogs.js";
 import * as ws from "../odin_server/ws.js";
 import * as odinCesium from "../odin_cesium/odin_cesium.js";
 
 const MOD_PATH = "odin_nexrad::service::NexradService";
 const WID = "nexrad"; // window id
+const SUBS_KEY = "odin_nexrad.subscriptions"; // localStorage key for { region, stations }
 
 ws.addWsHandler( MOD_PATH, handleWsMessages);
 
 /* #region data *****************************************************************************************************/
 
-// station id -> { id, name, lat, lon, extent:[w,s,e,n], products: { <product name>: [ entry,.. ] (newest first) }, entity, infoEntity }
+// available stations: id -> { id, name, kind, lat, lon, extent:[w,s,e,n], configured }
+var catalog = new Map();
+var serverInfo = {};   // init message: { regions:[{name,stations}], defaultRegion, maxSubscriptions, maxLargeSubscriptions, mosaic }
+var currentRegion = undefined;  // name of the named region our subscriptions correspond to (if any)
+var pendingRegion = undefined;  // name of the requested region (until we get the server response)
+var isRejected = false;         // last request was rejected (don't store the resulting subscriptions)
+
+// subscribed stations: id -> { id, name, kind, lat, lon, extent, products: { <product name>: [ entry,.. ] (newest first) }, entity, infoEntity }
 // with entry: { station: <id>, product: <name>, date, layer }
 var stations = new Map();
 var selectedStation = undefined;
@@ -66,12 +80,14 @@ var maxAge = config.maxAge; // [min] stations don't display time steps that are 
 var isNearestOnTop = config.nearestOnTop; // order layers of overlapping stations by distance to view center
 var isLayerVisible = config.layer.show; // layer panel visibility
 
-// product name -> [ mosaic,.. ] (newest first) with mosaic: { isMosaic: true, product, date, file, stations: [{id,date},..] }
-var mosaics = {};
+// mosaic regions: region id -> { id, label, stations: [id,..], mosaics: { <product name>: [ mosaic,.. ] (newest first) } }
+// with mosaic: { isMosaic: true, region, regionLabel, product, date, file, stations: [{id,date},..] }
+var regions = new Map();
 var isOverview = config.overview;
-var overviewShown = undefined; // the displayed mosaic (of the active product)
-var overviewDs = undefined;    // Cesium.GeoJsonDataSource of the displayed mosaic
-var overviewFile = undefined;  // file of the displayed (or loading) mosaic
+var overviewTime = undefined;   // explicit overview time (undefined if we show the latest mosaics or none)
+var overviewShown = new Map();  // region id -> displayed mosaic (of the active product)
+var overviewDs = new Map();     // region id -> Cesium.GeoJsonDataSource of the displayed mosaic
+var overviewFile = new Map();   // region id -> file of the displayed (or loading) mosaic
 
 var stationView = undefined;
 var entryViews = {}; // product name -> list
@@ -80,10 +96,15 @@ var cursorText = undefined;
 var showLatestCb = undefined;
 var overviewCb = undefined;
 var pickBtn = undefined;
+var catalogView = undefined;
+var catalogInfoText = undefined;
+var showCatalogCb = undefined;
+var catalogFilter = (s) => true;
 var isPicking = false;
 var nexradWindow = undefined;
 
 var stationDataSource = odinCesium.createDataSource( "nexrad", config.layer.show);
+var catalogDataSource = odinCesium.createDataSource( "nexrad-catalog", false);
 
 /* #endregion data */
 
@@ -94,6 +115,7 @@ nexradWindow = createWindow();
 initStationView();
 config.products.forEach(p => initEntryView(p.name));
 initValueView();
+initCatalogView();
 
 odinCesium.initLayerPanel( WID, config, showNexrad);
 odinCesium.setEntitySelectionHandler( stationSelection);
@@ -116,13 +138,15 @@ function createWindow() {
 
     return ui.Window("NEXRAD Radar", WID, "./asset/odin_nexrad/nexrad.svg")(
         ui.LayerPanel(WID),
-        ui.Panel("stations", true)(
+        ui.Panel("subscribed stations", true)(
             (stationView = ui.List(WID + ".stations", 6, selectStation, null, null, zoomToStation)),
             ui.RowContainer()(
                 (cursorText = ui.VarText( null, WID + ".cursor", "12rem")),
                 (showLatestCb = ui.CheckBox("latest showing", toggleShowLatest, WID + ".showLatest", config.showLatest)),
                 ui.HorizontalSpacer(1),
-                (overviewCb = ui.CheckBox("overview", toggleOverview, WID + ".overview", isOverview))
+                (overviewCb = ui.CheckBox("overview", toggleOverview, WID + ".overview", isOverview)),
+                ui.HorizontalSpacer(1),
+                ui.Button("release all", unsubscribeAll)
             ),
             ui.RowContainer("start")(
                 ui.ColumnContainer("align_right")(
@@ -143,6 +167,22 @@ function createWindow() {
                 )
             )
         ),
+        ui.Panel("available stations", false, WID + ".catalogPanel",
+                 (showCatalogCb = ui.CheckBox("show", toggleShowCatalog, WID + ".showCatalog", config.catalog.show)))(
+            ui.RowContainer()(
+                ui.Choice("region", WID + ".region", regionChanged, "8rem"),
+                ui.HorizontalSpacer(1),
+                (catalogInfoText = ui.VarText( null, WID + ".catalogInfo", "16rem"))
+            ),
+            ui.RowContainer()(
+                ui.TextInput("filter", WID + ".filter", "9rem", { placeHolder: "id or name glob pattern", changeAction: catalogFilterChanged }),
+                ui.HorizontalSpacer(1),
+                ui.CheckBox("nexrad", catalogFilterChanged, WID + ".filter.nexrad", true),
+                ui.CheckBox("tdwr", catalogFilterChanged, WID + ".filter.tdwr", true),
+                ui.CheckBox("subscribed", catalogFilterChanged, WID + ".filter.subscribed", false)
+            ),
+            (catalogView = ui.List( WID + ".catalog", 8, selectCatalogStation, null, null, zoomToCatalogStation))
+        ),
         ui.Panel("display", false)(
             ui.CheckBox("nearest station on top", toggleNearestOnTop, WID + ".nearestOnTop", isNearestOnTop),
             ui.Slider("max age [min]", WID + ".maxAge", maxAgeChanged, { min: 5, max: 60, step: 5, fmt: util.f_0, value: maxAge }),
@@ -154,7 +194,7 @@ function createWindow() {
 function initStationView() {
     ui.setListItemDisplayColumns( stationView, ["fit", "header"], [
         { name: "show", tip: "show station data", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( isStationEnabled(s), toggleStationEnabled) },
-        { name: "", tip: "displayed time step", width: "1.5rem", attrs: [], map: s => isDisplayed( s) ? "●" : "" },
+        { name: "", tip: "displayed time step", width: "1.5rem", attrs: [], map: s => isDisplayed( s) ? kindAttrs( s.kind).symbol : "" },
         { name: "id", width: "3.5rem", attrs: [], map: s => s.id },
         { name: "name", width: "9rem", attrs: [], map: s => util.maxString( s.name, 26) },
         ui.listItemSpacerColumn(0.5),
@@ -176,10 +216,25 @@ function initValueView() {
 function initEntryView (productName) {
     ui.setListItemDisplayColumns( entryViews[productName], ["fit", "header"], [
         { name: "show", tip: "show time step (resets 'latest showing')", width: "2.5rem", attrs: [], map: e => ui.createCheckBox( isShown(e), toggleShowEntry) },
-        { name: "id", tip: "station (or 'ovw' for overview mosaics)", width: "3.5rem", attrs: [], map: e => e.isMosaic ? "ovw" : e.station },
+        { name: "id", tip: "station (or region for overview mosaics)", width: "5rem", attrs: [], map: e => e.isMosaic ? util.maxString( e.regionLabel, 8) : e.station },
         ui.listItemSpacerColumn(0.5),
         { name: "scan time", width: "9rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMSString( e.date) }
     ]);
+}
+
+function initCatalogView() {
+    ui.setListItemDisplayColumns( catalogView, ["fit", "header"], [
+        { name: "sub", tip: "subscribe station", width: "2.5rem", attrs: [], map: s => ui.createCheckBox( stations.has( s.id), toggleSubscription) },
+        { name: "", tip: "radar type (WSR-88D or TDWR)", width: "1.5rem", attrs: [], map: s => kindAttrs( s.kind).symbol },
+        { name: "id", width: "3.5rem", attrs: [], map: s => s.id },
+        { name: "name", width: "12rem", attrs: [], map: s => util.maxString( s.name, 30) },
+        { name: "", tip: "pre-subscribed (always imported, has history)", width: "1rem", attrs: [], map: s => s.configured ? "●" : "" }
+    ]);
+}
+
+// display attributes of station kinds ("nexrad" or "tdwr")
+function kindAttrs (kind) {
+    return config.kinds[kind] || config.kinds.nexrad;
 }
 
 function latestDateString (s) {
@@ -292,6 +347,8 @@ function stationSelection() {
     let sel = odinCesium.getSelectedEntity();
     if (sel && sel._uiNexradStation && sel._uiNexradStation !== selectedStation) {
         ui.setSelectedListItem( stationView, sel._uiNexradStation);
+    } else if (sel && sel._uiNexradCatalog && sel._uiNexradCatalog !== ui.getSelectedListItem( catalogView)) {
+        ui.setSelectedListItem( catalogView, sel._uiNexradCatalog);
     }
 }
 
@@ -351,7 +408,7 @@ function updateEntryViews() {
     config.products.forEach( p => {
         let list = entryViews[p.name];
         let sel = ui.getSelectedListItem( list);
-        ui.setListItems( list, isOverview ? (mosaics[p.name] || []) : mergedEntries( p.name));
+        ui.setListItems( list, isOverview ? allMosaics( p.name) : mergedEntries( p.name));
         if (sel && ui.getElementOfListItem( list, sel)) ui.setSelectedListItem( list, sel);
     });
 }
@@ -364,16 +421,234 @@ function mergedEntries (productName) {
     return es.sort( (a,b) => (b.date - a.date) || a.station.localeCompare( b.station));
 }
 
+function addStation (st) {
+    let prev = stations.get( st.id);
+    if (prev) removeStation( prev);
+
+    let c = catalog.get( st.id) || st;
+    let s = { id: c.id, name: c.name, kind: c.kind, lat: c.lat, lon: c.lon, extent: c.extent, products: {} };
+    (st.products || []).forEach( p => {
+        s.products[p.name] = p.entries.map( e => ({ station: s.id, product: p.name, date: e.date, layer: e.layer }));
+    });
+    s.entity = createStationEntity( s);
+    s.infoEntity = createStationInfoEntity( s);
+    stations.set( s.id, s);
+    return s;
+}
+
+function removeStation (s) {
+    hide( s);
+    if (s.entity) stationDataSource.entities.remove( s.entity);
+    if (s.infoEntity) stationDataSource.entities.remove( s.infoEntity);
+    stations.delete( s.id);
+    disabledStations.delete( s.id);
+    if (selectedStation === s) selectedStation = undefined;
+}
+
+function removeAllStations() {
+    for (let s of [...stations.values()]) removeStation( s);
+}
+
 /* #endregion stations */
+
+/* #region subscriptions ********************************************************************************************/
+
+// the stations of a named (configured) region
+function regionStations (name) {
+    let r = (serverInfo.regions || []).find( r => r.name === name);
+    return r ? r.stations : undefined;
+}
+
+function isSameStationSet (a, b) {
+    let sa = new Set( a);
+    return sa.size === new Set( b).size && b.every( id => sa.has( id));
+}
+
+// the named region that matches the subscribed stations (preferring the requested one)
+function matchingRegion() {
+    let ids = [...stations.keys()];
+    let names = [ pendingRegion, currentRegion, ...(serverInfo.regions || []).map( r => r.name) ].filter( n => n);
+    return names.find( n => { let rs = regionStations( n); return rs && isSameStationSet( rs, ids); });
+}
+
+function loadStoredSubscriptions() {
+    try {
+        let v = JSON.parse( localStorage.getItem( SUBS_KEY));
+        if (v && Array.isArray( v.stations)) return v;
+    } catch (e) {}
+    return undefined;
+}
+
+function storeSubscriptions() {
+    try {
+        localStorage.setItem( SUBS_KEY, JSON.stringify( { region: currentRegion || null, stations: [...stations.keys()].sort() }));
+    } catch (e) {}
+}
+
+// the server does not keep subscriptions across connections, i.e. we send our stored subscriptions (or the default
+// region / pre-subscribed stations) after each init. A stored named region uses its current (configured) stations
+function sendInitialSubscriptions() {
+    let stored = loadStoredSubscriptions();
+    let region = stored ? stored.region : serverInfo.defaultRegion;
+    let ids = stored ? stored.stations : (serverInfo.configured || []);
+    if (region && regionStations( region)) ids = regionStations( region); else region = undefined;
+
+    pendingRegion = region;
+    ws.sendWsMessage( MOD_PATH, "subscribe", { stations: ids, replace: true });
+}
+
+function subscribe (ids, replace=false) {
+    ws.sendWsMessage( MOD_PATH, "subscribe", { stations: ids, replace });
+}
+
+function unsubscribe (ids) {
+    if (ids.length > 0) ws.sendWsMessage( MOD_PATH, "unsubscribe", { stations: ids });
+}
+
+function unsubscribeAll() {
+    pendingRegion = undefined;
+    unsubscribe( [...stations.keys()]);
+}
+
+// selecting a named region replaces all subscriptions
+function regionChanged (event) {
+    let name = ui.getSelectedChoiceValue( ui.getChoice( event.target));
+    let ids = regionStations( name);
+    if (ids) {
+        pendingRegion = name;
+        subscribe( ids, true);
+    }
+}
+
+function updateRegionChoice() {
+    let names = (serverInfo.regions || []).map( r => r.name);
+    let items = [ "-", ...names ];
+    ui.setChoiceItems( WID + ".region", items, currentRegion ? items.indexOf( currentRegion) : 0);
+}
+
+function toggleSubscription (event) {
+    let cb = ui.getCheckBox( event.target);
+    let s = cb ? ui.getListItemOfElement( cb) : undefined;
+    if (s) {
+        if (ui.isCheckBoxSelected( cb)) {
+            let max = serverInfo.maxLargeSubscriptions || serverInfo.maxSubscriptions;
+            if (max && stations.size >= max) {
+                dialogs.alert( `max number of NEXRAD station subscriptions (${max}) reached`);
+                ui.setCheckBox( cb, false);
+            } else {
+                subscribe( [s.id]);
+            }
+        } else {
+            unsubscribe( [s.id]);
+        }
+    }
+}
+
+//--- available stations (catalog)
+
+function isShowCatalog() {
+    return ui.isCheckBoxSelected( showCatalogCb);
+}
+
+function toggleShowCatalog (event) {
+    if (event) event.stopPropagation(); // the checkbox is in the panel header - don't also expand/collapse the panel
+    catalogDataSource.show = isLayerVisible && isShowCatalog();
+    updateCatalogEntities();
+}
+
+function catalogFilterChanged (event) {
+    let pattern = ui.getFieldValue( ui.getField( WID + ".filter"));
+    let re = (pattern && pattern.trim().length > 0 && pattern.trim() != "*") ? util.glob2regexp( "*" + pattern.trim() + "*") : undefined;
+    if (re) re = new RegExp( re.source, "i"); // case insensitive
+
+    let nexrad = ui.isCheckBoxSelected( ui.getCheckBox( WID + ".filter.nexrad"));
+    let tdwr = ui.isCheckBoxSelected( ui.getCheckBox( WID + ".filter.tdwr"));
+    let subscribedOnly = ui.isCheckBoxSelected( ui.getCheckBox( WID + ".filter.subscribed"));
+
+    catalogFilter = (s) => {
+        if (s.kind === "tdwr" ? !tdwr : !nexrad) return false;
+        if (subscribedOnly && !stations.has( s.id)) return false;
+        return !re || re.test( s.id) || re.test( s.name);
+    };
+    refreshCatalogDisplay();
+}
+
+function refreshCatalogDisplay() {
+    let list = [...catalog.values()].filter( catalogFilter);
+    let sel = ui.getSelectedListItem( catalogView);
+    ui.setListItems( catalogView, list);
+    if (sel && catalog.has( sel.id)) ui.setSelectedListItem( catalogView, catalog.get( sel.id));
+
+    let regionInfo = currentRegion ? `region ${currentRegion}` : "custom";
+    ui.setVarText( catalogInfoText, `${stations.size} subscribed (${regionInfo}), ${catalog.size} available`);
+    updateCatalogEntities();
+}
+
+// map symbols of (filtered) available stations that are not subscribed (subscribed ones have their own entities)
+function updateCatalogEntities() {
+    catalogDataSource.entities.suspendEvents();
+    catalogDataSource.entities.removeAll();
+    if (isShowCatalog()) {
+        for (let s of catalog.values()) {
+            if (!stations.has( s.id) && catalogFilter( s)) catalogDataSource.entities.add( createCatalogEntity( s));
+        }
+    }
+    catalogDataSource.entities.resumeEvents();
+    odinCesium.requestRender();
+}
+
+function createCatalogEntity (s) {
+    let ka = kindAttrs( s.kind);
+    let entity = new Cesium.Entity({
+        id: `nexrad-cat-${s.id}`,
+        position: Cesium.Cartesian3.fromDegrees( s.lon, s.lat),
+        point: {
+            pixelSize: config.catalog.pointSize,
+            color: ka.color,
+            outlineColor: config.catalog.outlineColor,
+            outlineWidth: 1,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY
+        },
+        label: {
+            text: s.id,
+            font: config.catalog.labelFont,
+            fillColor: ka.color,
+            showBackground: true,
+            backgroundColor: config.station.labelBackground,
+            horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+            verticalOrigin: Cesium.VerticalOrigin.CENTER,
+            pixelOffset: config.station.labelOffset,
+            distanceDisplayCondition: config.catalog.labelDC,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY
+        }
+    });
+    entity._uiNexradCatalog = s; // backlink for selection
+    return entity;
+}
+
+function selectCatalogStation (event) {
+    let s = event.detail.curSelection;
+    if (s) {
+        let e = stations.has( s.id) ? stations.get( s.id).entity : catalogDataSource.entities.getById( `nexrad-cat-${s.id}`);
+        if (e) odinCesium.setSelectedEntity( e);
+    }
+}
+
+function zoomToCatalogStation (event) {
+    let s = ui.getSelectedListItem( catalogView);
+    if (s) odinCesium.zoomTo( Cesium.Cartesian3.fromDegrees( s.lon, s.lat, 800000));
+}
+
+/* #endregion subscriptions */
 
 /* #region time step display ****************************************************************************************/
 
 function selectProductTab (productName) {
-    let t = overviewShown ? overviewShown.date : undefined;
     activeProduct = productName;
     if (isOverview) {
-        if (isShowLatest()) showLatestMosaic();
-        else if (t !== undefined) showMosaic( mosaicAt( activeProduct, t));
+        if (isShowLatest()) showLatestMosaics(); else showMosaicsAt( overviewTime);
     }
     if (isShowLatest()) showLatestOfAll();
     else if (cursorTime !== undefined) showTimeSlice( cursorTime);
@@ -388,11 +663,11 @@ function toggleShowLatest (event) {
     if (isShowLatest()) {
         Object.values( entryViews).forEach( list => ui.clearSelectedListItem( list));
         showLatestOfAll();
-        if (isOverview) showLatestMosaic();
+        if (isOverview) showLatestMosaics();
     } else {
         cursorTime = undefined;
         hideAll();
-        if (isOverview) showMosaic( undefined);
+        if (isOverview) showMosaicsAt( undefined);
         updateCursor();
     }
 }
@@ -421,7 +696,7 @@ function entryAt (s, productName, t) {
 }
 
 function isShown (e) {
-    if (e.isMosaic) return e === overviewShown;
+    if (e.isMosaic) return overviewShown.get( e.region) === e;
     let v = shown.get( e.station);
     return v ? v.entry === e : false;
 }
@@ -430,9 +705,16 @@ function isShown (e) {
 function toggleShowEntry (event) {
     let cb = ui.getCheckBox( event.target);
     let e = cb ? ui.getListItemOfElement( cb) : null;
-    if (e && e.isMosaic) {
+    if (e && e.isMosaic) { // checking moves the overview time, unchecking only hides the region
         ui.setCheckBox( showLatestCb, false);
-        showMosaic( ui.isCheckBoxSelected(cb) ? e : undefined);
+        if (ui.isCheckBoxSelected(cb)) {
+            showMosaicsAt( e.date);
+        } else {
+            let r = regions.get( e.region);
+            if (r) setRegionMosaic( r, undefined);
+            clearValues();
+            updateCursor();
+        }
         return;
     }
     let s = e ? stations.get( e.station) : null;
@@ -452,7 +734,7 @@ function stepEntry (selectFn) {
 
     // if nothing is selected yet start from the current time cursor or displayed mosaic (if any)
     if (!ui.getSelectedListItem( list)) {
-        let e = isOverview ? overviewShown
+        let e = isOverview ? newestShownMosaic()
                 : (cursorTime !== undefined) ? mergedEntries( activeProduct).find( e => e.date <= cursorTime) : undefined;
         if (e) ui.setSelectedListItem( list, e);
     }
@@ -461,7 +743,7 @@ function stepEntry (selectFn) {
     let e = ui.getSelectedListItem( list);
     if (e) {
         ui.setCheckBox( showLatestCb, false); // explicit selection resets "latest showing"
-        if (e.isMosaic) showMosaic( e); else showTimeSlice( e.date);
+        if (e.isMosaic) showMosaicsAt( e.date); else showTimeSlice( e.date);
     }
 }
 
@@ -471,14 +753,18 @@ function clearEntry() {
     ui.setCheckBox( showLatestCb, false);
     cursorTime = undefined;
     hideAll();
-    if (isOverview) showMosaic( undefined);
+    if (isOverview) showMosaicsAt( undefined);
     clearValues();
     updateCursor();
 }
 
 // the reference time for ages: the time cursor, or the newest displayed time step in manual mode
 function referenceTime() {
-    if (isOverview) return overviewShown ? overviewShown.date : undefined;
+    if (isOverview) {
+        if (overviewTime !== undefined) return overviewTime;
+        let m = newestShownMosaic();
+        return m ? m.date : undefined;
+    }
     if (cursorTime !== undefined) return cursorTime;
     let dates = [...shown.values()].map( v => v.entry.date);
     return dates.length > 0 ? Math.max( ...dates) : undefined;
@@ -501,8 +787,9 @@ function ageString (e) {
 function updateCursor() {
     let text;
     if (isOverview) {
-        text = overviewShown ? util.toLocalMDHMSString( overviewShown.date) + " (overview)"
-                             : ((mosaics[activeProduct] || []).length > 0 ? "-" : "no overview");
+        let t = referenceTime();
+        text = (t !== undefined) ? util.toLocalMDHMSString( t) + (overviewTime === undefined ? " (latest ovw)" : " (overview)")
+                                 : (allMosaics( activeProduct).length > 0 ? "-" : "no overview");
     } else if (cursorTime !== undefined) {
         text = util.toLocalMDHMSString( cursorTime) + (isShowLatest() ? " (latest)" : "");
     } else {
@@ -618,15 +905,16 @@ function viewCenter (viewer) {
 function opacityChanged (event) {
     opacity = ui.getSliderValue( event.target);
     for (let v of shown.values()) v.layer.alpha = opacity;
-    if (overviewDs) setOverviewColors( overviewDs);
+    for (let ds of overviewDs.values()) setOverviewColors( ds);
     odinCesium.requestRender();
 }
 
 function showNexrad (cond) { // layer panel
     isLayerVisible = cond;
     stationDataSource.show = cond;
+    catalogDataSource.show = cond && isShowCatalog();
     for (let [id,v] of shown.entries()) v.layer.show = isStationLayerVisible( id);
-    if (overviewDs) overviewDs.show = cond;
+    for (let ds of overviewDs.values()) ds.show = cond;
     odinCesium.requestRender();
 }
 
@@ -639,8 +927,8 @@ function toggleOverview (event) {
 }
 
 // switch between station layers and server mosaics of the active product. Station layers are kept (hidden). Turning
-// the overview on enables all stations (mosaics include them) and shows the latest mosaic (if "latest showing" is set)
-// or the one at the current time. Turning it off shows the station time steps at the time of the displayed mosaic
+// the overview on enables all stations (mosaics include them) and shows the latest mosaics (if "latest showing" is set)
+// or the ones at the current time. Turning it off shows the station time steps at the time of the displayed mosaics
 // (if "latest showing" is not set)
 function setOverview (cond) {
     if (cond === isOverview) return;
@@ -651,10 +939,12 @@ function setOverview (cond) {
 
     if (cond) {
         for (let id of [...disabledStations]) { let s = stations.get( id); if (s) setStationEnabled( s, true); }
-        if (isShowLatest()) showLatestMosaic(); else showMosaic( t !== undefined ? mosaicAt( activeProduct, t) : undefined);
+        if (isShowLatest()) showLatestMosaics(); else showMosaicsAt( t);
     } else {
         if (!isShowLatest() && t !== undefined) showTimeSlice( t);
-        showMosaic( undefined);
+        overviewTime = undefined;
+        overviewShown.clear();
+        hideAllOverviews();
     }
     for (let [id,v] of shown.entries()) v.layer.show = isStationLayerVisible( id);
 
@@ -665,66 +955,98 @@ function setOverview (cond) {
     odinCesium.requestRender();
 }
 
-// the newest mosaic of a product with a date <= t (undefined if none)
-function mosaicAt (productName, t) {
-    return (mosaics[productName] || []).find( m => m.date <= t);
+// the mosaics of a product of all regions (newest first)
+function allMosaics (productName) {
+    let ms = [];
+    for (let r of regions.values()) ms.push( ...(r.mosaics[productName] || []));
+    return ms.sort( (a,b) => (b.date - a.date) || a.regionLabel.localeCompare( b.regionLabel));
 }
 
-function showLatestMosaic() {
-    showMosaic( (mosaics[activeProduct] || [])[0]);
+// the newest mosaic of a region product with a date <= t that is not older than maxAge (undefined if none)
+function regionMosaicAt (r, productName, t) {
+    let m = (r.mosaics[productName] || []).find( m => m.date <= t);
+    return (m && (t - m.date) <= maxAge * 60000) ? m : undefined;
 }
 
-// set the displayed mosaic (undefined hides the overview)
-function showMosaic (m) {
-    overviewShown = m;
-    if (m && isOverview) loadOverview( m); else hideOverview();
+function newestShownMosaic() {
+    let ms = [...overviewShown.values()];
+    return ms.length > 0 ? ms.reduce( (a,b) => (b.date > a.date) ? b : a) : undefined;
+}
+
+// each region shows its latest mosaic
+function showLatestMosaics() {
+    overviewTime = undefined;
+    for (let r of regions.values()) setRegionMosaic( r, (r.mosaics[activeProduct] || [])[0]);
     clearValues();
     updateCursor();
 }
 
-// the station time step that is used in the displayed mosaic: { product, entry }
-function overviewStationEntry (s) {
-    let m = overviewShown;
-    let ms = (m && s) ? m.stations.find( x => x.id === s.id) : undefined;
-    if (!ms) return undefined;
-    let e = (s.products[m.product] || []).find( e => e.date === ms.date);
-    return { product: m.product, entry: e || { station: s.id, product: m.product, date: ms.date } };
+// each region shows its mosaic at time t (undefined hides all mosaics)
+function showMosaicsAt (t) {
+    overviewTime = t;
+    for (let r of regions.values()) setRegionMosaic( r, (t !== undefined) ? regionMosaicAt( r, activeProduct, t) : undefined);
+    clearValues();
+    updateCursor();
 }
 
-// load the GeoJSON of a mosaic if it is not displayed (or loading) yet. The previous data source is only removed once
-// the new one is loaded (no flicker)
-async function loadOverview (m) {
-    if (m.file === overviewFile) return;
+// set the displayed mosaic of a region (undefined hides it)
+function setRegionMosaic (r, m) {
+    if (m) overviewShown.set( r.id, m); else overviewShown.delete( r.id);
+    if (m && isOverview) loadOverview( r.id, m); else hideOverview( r.id);
+}
 
-    overviewFile = m.file;
+// the station time step that is used in the displayed mosaic of its region: { product, entry }
+function overviewStationEntry (s) {
+    if (!s) return undefined;
+    for (let m of overviewShown.values()) {
+        let ms = m.stations.find( x => x.id === s.id);
+        if (ms) {
+            let e = (s.products[m.product] || []).find( e => e.date === ms.date);
+            return { product: m.product, entry: e || { station: s.id, product: m.product, date: ms.date } };
+        }
+    }
+    return undefined;
+}
+
+// load the GeoJSON of a region mosaic if it is not displayed (or loading) yet. The previous data source of the region
+// is only removed once the new one is loaded (no flicker)
+async function loadOverview (rid, m) {
+    if (m.file === overviewFile.get( rid)) return;
+
+    overviewFile.set( rid, m.file);
     try {
         // mosaics can be replaced by ones with the same date (and file), i.e. we always revalidate
         let response = await fetch( `${config.overviewUrl}/${m.file}`, { cache: "no-cache" });
         if (!response.ok) throw new Error( response.statusText);
         let data = await response.json();
         let ds = await Cesium.GeoJsonDataSource.load( data, { clampToGround: true });
-        if (!isOverview || overviewFile !== m.file) return; // superseded while loading
+        if (!isOverview || overviewFile.get( rid) !== m.file) return; // superseded while loading
 
         setOverviewColors( ds);
         ds.show = isLayerVisible;
-        let prev = overviewDs;
-        overviewDs = ds;
+        let prev = overviewDs.get( rid);
+        overviewDs.set( rid, ds);
         await odinCesium.addDataSource( ds);
         if (prev) odinCesium.removeDataSource( prev);
         console.log("NEXRAD overview", m.file, ":", ds.entities.values.length, "polygons");
     } catch (err) {
         console.log("failed to load NEXRAD overview", m.file, err);
-        if (overviewFile === m.file) overviewFile = undefined;
+        if (overviewFile.get( rid) === m.file) overviewFile.delete( rid);
     }
     updateViews();
     odinCesium.requestRender();
 }
 
-function hideOverview() {
-    if (overviewDs) odinCesium.removeDataSource( overviewDs);
-    overviewDs = undefined;
-    overviewFile = undefined;
+function hideOverview (rid) {
+    let ds = overviewDs.get( rid);
+    if (ds) odinCesium.removeDataSource( ds);
+    overviewDs.delete( rid);
+    overviewFile.delete( rid);
     odinCesium.requestRender();
+}
+
+function hideAllOverviews() {
+    for (let rid of [...overviewDs.keys(), ...overviewFile.keys()]) hideOverview( rid);
 }
 
 // fill color of a band: the configured color with the highest dBZ <= the lower band bound, or the server default color
@@ -745,18 +1067,24 @@ function setOverviewColors (ds) {
     }
 }
 
-// value lookup in overview mode: the reflectivity band at the screen position
+// value lookup in overview mode: the reflectivity bands at the screen position (regions don't overlap, but their
+// mosaics can since mosaics cover the station ranges)
 function lookupOverviewAt (x, y) {
     let viewer = odinCesium.viewer;
     let picked = viewer.scene.drillPick( new Cesium.Cartesian2(x, y));
-    let e = picked.map( p => p.id).find( e => e && overviewDs && overviewDs.entities.contains( e));
-    let value = "-";
-    if (e && e.properties) {
-        let lo = e.properties.lo.getValue();
-        let hi = e.properties.hi ? e.properties.hi.getValue() : null;
-        value = (hi !== null && hi !== undefined) ? `${lo}-${hi}` : `>${lo}`;
+    let values = [];
+    for (let [rid,ds] of overviewDs.entries()) {
+        let e = picked.map( p => p.id).find( e => e && ds.entities.contains( e));
+        if (e && e.properties) {
+            let lo = e.properties.lo.getValue();
+            let hi = e.properties.hi ? e.properties.hi.getValue() : null;
+            let m = overviewShown.get( rid);
+            let r = regions.get( rid);
+            values.push( { id: r ? util.maxString( r.label, 8) : "ovw", entry: m, value: (hi !== null && hi !== undefined) ? `${lo}-${hi}` : `>${lo}` });
+        }
     }
-    ui.setListItems( valueView, [{ id: "ovw", entry: overviewShown, value }]);
+    if (values.length == 0) values.push( { id: "ovw", entry: undefined, value: "-" });
+    ui.setListItems( valueView, values);
 }
 
 /* #endregion overview */
@@ -766,7 +1094,7 @@ function lookupOverviewAt (x, y) {
 function togglePickMode() {
     if (isPicking) {
         exitPickMode();
-    } else if (isOverview ? overviewDs !== undefined : displayedLayers().size > 0) {
+    } else if (isOverview ? overviewDs.size > 0 : displayedLayers().size > 0) {
         isPicking = true;
         ui.setElementColors( pickBtn, ui.getRootVar("--selected-data-color"), ui.getRootVar("--selection-background"));
         odinCesium.setCursor("crosshair");
@@ -844,47 +1172,66 @@ function clearValues() {
 
 function handleWsMessages (msgType, msg) {
     switch (msgType) {
-        case "snapshot": handleSnapshot( msg); break;
+        case "init": handleInit( msg); break;
+        case "subscriptions": handleSubscriptions( msg); break;
         case "update": handleUpdate( msg); break;
+        case "regions": handleRegions( msg); break;
         case "mosaic": handleMosaic( msg); break;
+        case "error": handleError( msg); break;
     }
 }
 
-// { products: [{name,title},..], stations: [{id,name,lat,lon,extent,products:[{name,entries:[{date,layer},..]},..]},..] }
-// we get this for each (re-)connect
-function handleSnapshot (msg) {
-    let selectedId = selectedStation ? selectedStation.id : undefined;
+// { products, stations: [{id,name,kind,lat,lon,extent,configured},..], configured: [id,..], regions: [{name,stations},..],
+//   defaultRegion, maxSubscriptions, maxLargeSubscriptions, mosaic } - we get this for each (re-)connect. The server
+// does not have subscriptions for a new connection, i.e. we start over and send our subscriptions
+function handleInit (msg) {
+    serverInfo = msg;
+    catalog = new Map();
+    msg.stations.forEach( s => catalog.set( s.id, s));
 
-    hideAll();
-    stationDataSource.entities.removeAll();
-    stations = new Map();
-    msg.stations.forEach( st => {
-        let s = { id: st.id, name: st.name, lat: st.lat, lon: st.lon, extent: st.extent, products: {} };
-        st.products.forEach( p => {
-            s.products[p.name] = p.entries.map( e => ({ station: s.id, product: p.name, date: e.date, layer: e.layer }));
-        });
-        s.entity = createStationEntity( s);
-        s.infoEntity = createStationInfoEntity( s);
-        stations.set( s.id, s);
-    });
+    removeAllStations();
+    regions = new Map();
+    overviewShown.clear();
+    hideAllOverviews();
+    if (!msg.mosaic && isOverview) setOverview( false);
 
-    let shownMosaic = overviewShown;
-    mosaics = {};
-    (msg.mosaics || []).forEach( m => addMosaic( m));
-
-    selectedStation = undefined;
-    ui.setListItems( stationView, [...stations.values()]);
+    currentRegion = undefined;
+    updateRegionChoice();
+    ui.setListItems( stationView, []);
     updateEntryViews();
+    refreshCatalogDisplay();
+    updateCursor();
+
+    sendInitialSubscriptions();
+}
+
+// { stations: [{id,..,products:[{name,entries:[{date,layer},..]},..]},..], all: [id,..] } - reply to subscribe and
+// unsubscribe requests: the newly subscribed stations with their time steps and the ids of all subscribed stations
+function handleSubscriptions (msg) {
+    let selectedId = selectedStation ? selectedStation.id : undefined;
+    let all = new Set( msg.all);
+
+    for (let s of [...stations.values()]) { if (!all.has( s.id)) removeStation( s); }
+    msg.stations.forEach( st => addStation( st));
+    for (let id of all) { // should not happen, but don't lose subscriptions
+        if (!stations.has( id) && catalog.has( id)) addStation( catalog.get( id));
+    }
+
+    currentRegion = matchingRegion();
+    pendingRegion = undefined;
+    updateRegionChoice();
+    if (!isRejected) storeSubscriptions();
+    isRejected = false;
+
+    ui.setListItems( stationView, [...stations.values()].sort( (a,b) => a.id.localeCompare( b.id)));
     let s = stations.get( selectedId);
     if (s) ui.setSelectedListItem( stationView, s);
+    updateEntryViews();
+    refreshCatalogDisplay();
 
     if (isShowLatest()) showLatestOfAll();
     else if (cursorTime !== undefined) showTimeSlice( cursorTime);
     else updateCursor();
-    if (isOverview) {
-        if (isShowLatest()) showLatestMosaic();
-        else showMosaic( shownMosaic ? (mosaics[activeProduct] || []).find( m => m.date === shownMosaic.date) : undefined);
-    }
     odinCesium.requestRender();
 }
 
@@ -912,37 +1259,66 @@ function handleUpdate (msg) {
     odinCesium.requestRender();
 }
 
-// { product, date, file, stations: [{id,date},..], removed: [date,..] } - a new server mosaic and the dates of the ones
-// it replaced. A mosaic with the same date as a previous one replaces it (and its file). We only load the GeoJSON if it
-// is displayed
+// { regions: [{id,label,stations,mosaics:[mosaic,..]},..] } - the mosaic regions of our subscribed stations (sent when
+// they change). Regions that are not in the list anymore are dropped
+function handleRegions (msg) {
+    let prev = regions;
+    regions = new Map();
+    msg.regions.forEach( mr => {
+        let r = { id: mr.id, label: mr.label, stations: mr.stations, mosaics: {} };
+        (mr.mosaics || []).forEach( m => addMosaic( r, m));
+        regions.set( r.id, r);
+    });
+    for (let rid of prev.keys()) {
+        if (!regions.has( rid)) { overviewShown.delete( rid); hideOverview( rid); }
+    }
+
+    if (isOverview) {
+        if (isShowLatest()) showLatestMosaics();
+        else if (overviewTime !== undefined) showMosaicsAt( overviewTime);
+    }
+    updateEntryViews();
+    updateCursor();
+}
+
+// { region, product, date, file, stations: [{id,date},..], removed: [date,..] } - a new mosaic of a region and the dates
+// of the ones it replaced. A mosaic with the same date as a previous one replaces it (and its file). We only load the
+// GeoJSON if it is displayed
 function handleMosaic (msg) {
-    let shownDate = overviewShown ? overviewShown.date : undefined;
-    let m = addMosaic( msg);
+    let r = regions.get( msg.region);
+    if (!r) return;
+
+    let prevShown = overviewShown.get( r.id);
+    let m = addMosaic( r, msg);
 
     if (isOverview && m.product === activeProduct) {
-        if (isShowLatest()) {
-            if (shownDate === m.date) overviewFile = undefined; // force reload of replaced file
-            showLatestMosaic();
-        } else if (shownDate === m.date) {
-            overviewFile = undefined;
-            showMosaic( m);
-        } else if (shownDate !== undefined && msg.removed.includes( shownDate)) {
-            showMosaic( undefined);
-        }
+        let next = isShowLatest() ? (r.mosaics[activeProduct] || [])[0]
+                 : (overviewTime !== undefined) ? regionMosaicAt( r, activeProduct, overviewTime) : undefined;
+        if (next && prevShown && next.date === prevShown.date) overviewFile.delete( r.id); // force reload of replaced file
+        if (next || (prevShown && msg.removed.includes( prevShown.date))) setRegionMosaic( r, next);
+        updateCursor();
     }
     updateEntryViews();
     updateViews();
 }
 
-// add a server mosaic to the (newest first) list of its product, replacing one with the same date and dropping removed ones
-function addMosaic (msg) {
-    let m = { isMosaic: true, product: msg.product, date: msg.date, file: msg.file, stations: msg.stations };
+// add a mosaic to the (newest first) list of its region product, replacing one with the same date and dropping removed ones
+function addMosaic (r, msg) {
+    let m = { isMosaic: true, region: r.id, regionLabel: r.label, product: msg.product, date: msg.date, file: msg.file, stations: msg.stations };
     let removed = msg.removed || [];
-    let list = (mosaics[m.product] || []).filter( x => x.date !== m.date && !removed.includes( x.date));
+    let list = (r.mosaics[m.product] || []).filter( x => x.date !== m.date && !removed.includes( x.date));
     list.push( m);
     list.sort( (a,b) => b.date - a.date);
-    mosaics[m.product] = list;
+    r.mosaics[m.product] = list;
     return m;
+}
+
+// { msg } - rejected requests (e.g. subscription limits). The server also sends our unchanged subscriptions
+function handleError (msg) {
+    console.warn("NEXRAD server error: ", msg.msg);
+    isRejected = true;
+    pendingRegion = undefined;
+    dialogs.alert( msg.msg);
 }
 
 /* #endregion websocket messages */

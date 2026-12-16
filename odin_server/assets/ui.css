@@ -158,6 +158,7 @@ dialog.ui_dialog {
     border: var(--window-border);
     box-shadow: var(--window-shadow);
     user-select: none;
+    font: var(--font); /* dialogs are outside of windows and would otherwise get the user agent default font */
 }
 
 dialog.ui_dialog::backdrop {
@@ -220,6 +221,26 @@ div.ui_dialog_code {
     overflow-wrap: anywhere;
 }
 
+/* savePath dialog */
+div.ui_dialog_path_root {
+    font: var(--mono-font);
+    cursor: pointer;
+}
+
+div.ui_dialog_path_tree {
+    min-width: 25rem;
+}
+
+div.ui_dialog_path_preview {
+    font: var(--mono-font);
+    overflow-wrap: anywhere;
+    user-select: text;
+}
+
+div.ui_dialog_path_preview.invalid {
+    color: var(--alert-color, rgb(255, 90, 90));
+}
+
 div.ui_dialog_buttons {
     display: flex;
     justify-content: flex-end;
@@ -261,6 +282,51 @@ div.ui_window_content {
 div.ui_window.resizable div.ui_window_content {
     resize: both;
     overflow: auto;
+}
+
+/* label rectangles of LabelImageWindow (geometry is set in ui_windows.js) */
+
+div.ui_label_rect {
+    border: 2px solid var(--label-rect-color);
+    background: var(--label-rect-background);
+}
+
+div.ui_label_rect.selected {
+    border-color: var(--label-rect-edit-color);
+    background: var(--label-rect-edit-background);
+}
+
+div.ui_label_handle {
+    border: 1px solid black;
+    background: var(--label-rect-color);
+}
+
+div.ui_label_rect.selected div.ui_label_handle {
+    background: var(--label-rect-edit-color);
+}
+
+/* rectangle number above the top right corner */
+div.ui_label_number {
+    position: absolute;
+    bottom: 100%;
+    right: -2px; /* align with outer edge of rect border */
+    padding: 0 3px;
+    font-family: var(--font-family);
+    font-size: var(--label-number-font-size);
+    line-height: 1.2;
+    color: var(--label-number-color);
+    background: var(--label-number-background);
+    white-space: nowrap;
+}
+
+div.ui_label_number.inside {
+    bottom: auto;
+    top: 0;
+    right: 0;
+}
+
+div.ui_label_rect.selected div.ui_label_number {
+    background: var(--label-number-edit-background);
 }
 
 /* moveable canvas */

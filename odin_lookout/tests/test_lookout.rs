@@ -20,7 +20,8 @@ use std::{sync::Arc, fs};
 use odin_common::{datetime::EpochMillis, json_writer::JsonWritable};
 use odin_lookout::{
     alert_west::{calibrate_fov, parse_catalog, parse_ptz_cameras, AlertWestConfig, AlertWestData},
-    viewshed::dem_area, CameraKind, CameraStore, LookoutConfig, SourceConfig, image_filename, sanitize_filename, split_camera_key
+    viewshed::dem_area, CameraKind, CameraStore, LookoutConfig, SourceConfig, image_filename, sanitize_filename, split_camera_key,
+    LabelRect, yolo_labels, parse_yolo_labels, annotation_paths
 };
 
 const CATALOG: &str = "tests/data/alertwest_byloc.json";
@@ -172,19 +173,41 @@ fn test_view_ray () {
 
 #[test]
 fn test_config () {
-    let config: LookoutConfig = ron::from_str( &fs::read_to_string( "configs/lookout.ron").unwrap()).unwrap();
+    // all values we check are set here (shipped config files can change)
+    let config: LookoutConfig = ron::from_str( r#"
+        LookoutConfig(
+            sources: [ AlertWest( AlertWestConfig( update_interval: "30s" )) ],
+            cameras: [ "2077", (key: "2154", height_above_ground: 8.0), (key: "other/42", tilt_offset: -0.5) ],
+            camera_attrs: [ (key: "1784", height_above_ground: 15.0) ],
+            default_height_above_ground: 10.0,
+            viewshed: ( min_interval: "60s" ),
+        )"#).unwrap();
+
     assert_eq!( config.sources.len(), 1);
     assert!( matches!( &config.sources[0], SourceConfig::AlertWest(c) if c.update_interval.as_secs() == 30));
-    assert_eq!( config.cameras.len(), 37);
+    assert_eq!( config.cameras.len(), 3);
     assert_eq!( config.viewshed.min_interval.as_secs(), 60);
 
     let configured = config.configured_cameras();
-    let attrs = &configured[&Arc::<str>::from("alert_west/2154")];
-    assert_eq!( attrs.height_above_ground, 8.0);
-    assert_eq!( configured[&Arc::<str>::from("alert_west/2077")].height_above_ground, 10.0);
+    assert_eq!( configured.len(), 3);
+    assert_eq!( configured[&Arc::<str>::from("alert_west/2154")].height_above_ground, 8.0);
+    assert_eq!( configured[&Arc::<str>::from("alert_west/2077")].height_above_ground, 10.0); // config default
+    assert_eq!( configured[&Arc::<str>::from("other/42")].tilt_offset, -0.5);
+
+    let attrs = config.all_camera_attrs();
+    assert_eq!( attrs.len(), 4);
+    assert_eq!( attrs[&Arc::<str>::from("alert_west/1784")].height_above_ground, 15.0);
 
     assert_eq!( config.resolve_key("other/42").as_ref(), "other/42");
+    assert_eq!( config.resolve_key("2154").as_ref(), "alert_west/2154");
     assert_eq!( split_camera_key("alert_west/2154"), Some(("alert_west","2154")));
+}
+
+/// the shipped config has to parse (we don't check its values, which are user editable)
+#[test]
+fn test_shipped_config () {
+    let config: LookoutConfig = ron::from_str( &fs::read_to_string( "configs/lookout.ron").unwrap()).unwrap();
+    assert!( !config.sources.is_empty());
 }
 
 #[test]
@@ -204,5 +227,32 @@ fn test_dem_area () {
 fn test_filenames () {
     assert_eq!( sanitize_filename( "alert_west"), "alert_west");
     assert_eq!( sanitize_filename( "a/b c"), "a_b_c");
-    assert_eq!( image_filename( "2154", EpochMillis::new( 1796853048000)), "2154__1796853048000.jpg");
+
+    // image names follow the normalize_files convention <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut> (Pacific Time)
+    let camera = aw_data().camera( &Arc::from("2154")).unwrap(); // Axis-MtChaul, 2026-12-09T21:50:48Z, pan 292.83, zoom 1
+    let fname = image_filename( &camera);
+    println!("{fname}");
+    assert_eq!( fname, "mtchaul__2026-12-09_135048__1__293.jpg");
+
+    let (labels, attrs) = annotation_paths( std::path::Path::new("cache/alert_west/mtchaul__2026-12-09_135048__1__293.jpg"));
+    assert_eq!( labels.to_str().unwrap(), "cache/alert_west/mtchaul__2026-12-09_135048__1__293.txt");
+    assert_eq!( attrs.to_str().unwrap(), "cache/alert_west/mtchaul__2026-12-09_135048__1__293.yaml");
+}
+
+#[test]
+fn test_yolo_labels () {
+    let rects = vec![
+        LabelRect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6, cls: 0 },
+        LabelRect { x0: 0.9, y0: 0.8, x1: 0.5, y1: 0.4, cls: 2 }, // unordered corners
+    ];
+    let s = yolo_labels( &rects);
+    println!("{s}");
+    assert_eq!( s, "0 0.200000 0.400000 0.200000 0.400000\n2 0.700000 0.600000 0.400000 0.400000\n");
+
+    let parsed = parse_yolo_labels( &format!("{s}invalid line\n"));
+    assert_eq!( parsed.len(), 2);
+    for (p, r) in parsed.iter().zip( [(0.1,0.2,0.3,0.6,0), (0.5,0.4,0.9,0.8,2)]) {
+        assert!( (p.x0 - r.0).abs() < 1e-6 && (p.y0 - r.1).abs() < 1e-6 && (p.x1 - r.2).abs() < 1e-6 && (p.y1 - r.3).abs() < 1e-6);
+        assert_eq!( p.cls, r.4);
+    }
 }

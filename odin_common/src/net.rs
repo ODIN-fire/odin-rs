@@ -283,6 +283,8 @@ lazy_static! {
         ("pdf", "application/pdf"),
         ("csv", "text/csv"),
         ("txt", "text/plain"),
+        ("yaml", "application/yaml"),
+        ("yml", "application/yaml"),
         ("htm", "text/html"),
         ("html", "text/html"),
         ("css", "text/css"),

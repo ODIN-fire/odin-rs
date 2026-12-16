@@ -24,7 +24,7 @@ odin_hrrr = { workspace = true }
 odin_openmeteo = { workspace = true }
 odin_adsb = { workspace = true }
 odin_n5 = { workspace = true }
-odin_alertca = { workspace = true }
+odin_lookout = { workspace = true }
 odin_fires = { workspace = true }
 odin_fems = { workspace = true }
 odin_landfire = { workspace = true }

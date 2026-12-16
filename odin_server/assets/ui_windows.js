@@ -1,5 +1,7 @@
 import * as util from "./ui_util.js";
 import * as ui from "./ui.js";
+import * as code from "./ui_code_input.js"; // safe without code-input library (falls back to plain text areas)
+import * as dialogs from "./ui_dialogs.js";
 
 //--- image windows
 
@@ -12,15 +14,42 @@ import * as ui from "./ui.js";
 //   - `imageRedrawn()`  : the image canvas was re-drawn (scale or image changed) - update overlay positions
 //   - `imageChanged()`  : a new image was set with `setImage(..)` and is loaded
 //   - `windowClosed()`  : the window was closed/removed (release document listeners etc.)
+//   - `saveData()`      : the object that is passed to save actions (see SaveableImg)
+//   - `isModified()`    : has the user changed data since it was set or saved (e.g. label rects, attributes)
+//   - `setUnmodified()` : the current data is the new reference for `isModified()` (e.g. after a successful save)
+// Closing a modified window (close button or `close()`) has to be confirmed by the user (`close(true)` forces it)
+//
+// Functionality is added by class expression mixins (`TrackableImg`, `LabeledImg`, `SaveableImg`, `AttributedImg`) that
+// can be combined, e.g. `class MyWindow extends SaveableImg( LabeledImg( ImageWindow)) {..}`. Mixins add their controls
+// in the order of application (innermost first) and get their parameters from the `opts` object that is the last
+// ImageWindow constructor argument (`this.opts`). Hooks of mixins always call their `super` hook so that all mixins of
+// a class are notified.
 // Overlay elements are children of the (scrolled, relatively positioned) canvas wrapper, i.e. they are positioned in
 // canvas coordinates offset by `canvas.offsetLeft/Top` (see `canvasRect()`).
 //
-// The DOM element of the window is `element`, use `close()` to remove the window
+// The DOM element of the window is `element`, use `close()` to remove the window. If `opts.showBelow` is set to another
+// (open) ImageWindow the new window is shown below it (e.g. to not cover a window that is currently edited)
+// Reloading or closing the browser tab shows the browser's "leave page" warning if any ImageWindow has unsaved changes
+
+const imageWindows = new Set(); // all ImageWindows that have not been closed yet (for the unsaved changes check)
+
+window.addEventListener( "beforeunload", (event) => {
+    for (const w of imageWindows) {
+        if (w.isModified()) { // browsers show their own (generic) message, the text can't be customized
+            event.preventDefault();
+            event.returnValue = ""; // older browsers
+            return;
+        }
+    }
+});
+
 export class ImageWindow {
     constructor(title, id, closeAction, imgUri,
                 caption=undefined,viewerWidth=600, viewerHeight=500, x=undefined, y=undefined,
-                minScale = 0, maxScale = 2.0, scaleStep = 0.05) {
+                minScale = 0, maxScale = 2.0, scaleStep = 0.05, opts = {}) {
         let childElements = [];
+
+        this.opts = opts || {}; // mixin parameters
 
         this.imgUri = imgUri;
         this.viewerWidth = viewerWidth;
@@ -81,7 +110,10 @@ export class ImageWindow {
         ui.setSliderRange( this.scaleSlider, minScale, maxScale, scaleStep, util.f_1);
         ui.setSliderValue( this.scaleSlider, this.scale);
 
+        e.closeCheck = () => this.confirmClose(); // called by the titlebar close button before closing
+        imageWindows.add( this);
         e.closeAction = () => { // called by ui.closeWindow/removeWindow
+            imageWindows.delete( this);
             this.resizeObserver.disconnect();
             this.windowClosed();
             if (closeAction) closeAction();
@@ -130,11 +162,35 @@ export class ImageWindow {
     imageRedrawn () {}
     imageChanged () {}
     windowClosed () {}
+    saveData () { return { image: this.imgUri }; } // mixins add their own data
+    isModified () { return false; } // mixins with user editable data override
+    setUnmodified () {}
 
     //--- public interface
 
-    close () {
-        ui.removeWindow( this.element);
+    // close the window. If it has unsaved changes (see `isModified()`) the user has to confirm unless `force` is set.
+    // Unmodified windows are closed synchronously. Returns a Promise that resolves to true if the window was closed
+    close (force=false) {
+        if (force || !this.isModified()) {
+            if (this.isOpen()) ui.removeWindow( this.element);
+            return Promise.resolve( true);
+        }
+        return this.confirmClose().then( (ok) => {
+            if (ok && this.isOpen()) ui.removeWindow( this.element);
+            return ok;
+        });
+    }
+
+    // resolves to true if the window can be closed, i.e. it has no unsaved changes or the user confirmed to discard them
+    async confirmClose () {
+        if (!this.isModified()) return true;
+        this.raise(); // show which window it is
+        return await dialogs.confirm( `discard unsaved changes of\n"${this.title()}" ?`, "Close Window", "Discard", "Cancel");
+    }
+
+    title () {
+        let tb = this.element.querySelector(".ui_titlebar");
+        return tb ? tb.firstChild.textContent : "";
     }
 
     raise () {
@@ -234,6 +290,10 @@ export class ImageWindow {
         ui.showWindow( this.element);
         ui.placeWindow( this.element, x, y);
 
+        // `opts.showBelow`: an (edited) ImageWindow that should stay on top of this one
+        let below = this.opts.showBelow;
+        if (below && below.isOpen && below.isOpen()) below.raise();
+
         this.imageRedrawn(); // after the window is shown so that the canvas layout is valid
         this.resizeObserver.observe( this.cc);
     }
@@ -306,19 +366,17 @@ export class ImageWindow {
 
 //--- viewpoint tracking
 
-// an ImageWindow with a "track viewpoint" checkbox. If checked, mouse positions over the image are shown with a vertical
+// mixin that adds a "track viewpoint" checkbox (opts: `trackAction`). If checked, mouse positions over the image are shown with a vertical
 // and a horizontal line and reported as `trackAction({x, y, width, height, isFrozen})`, with x,y relative to the image
 // center in [-1,1] (x positive to the right, y positive upwards) and width,height being the image size in pixels.
 // Clicking on the image freezes/unfreezes the current position, Esc exits tracking mode. `trackAction(undefined)` is
 // called when tracking is stopped or the mouse leaves the image (unless the position is frozen). The current position
 // is reported again if the image is changed (e.g. to update camera dependent viewpoint displays)
-export class ViewPointImageWindow extends ImageWindow {
-    constructor (title, id, closeAction, imgUri, caption,
-                 viewerWidth=600, viewerHeight=500, x=undefined, y=undefined,
-                 minScale=0, maxScale=2.0, scaleStep=0.05, trackAction=undefined) {
-        super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep);
+export const TrackableImg = (Base) => class extends Base {
+    constructor (...args) {
+        super( ...args);
 
-        this.trackAction = trackAction;
+        this.trackAction = this.opts.trackAction;
         this.isTracking = false;
         this.isFrozen = false;
         this.trackPos = undefined; // { x, y } relative to image center in [-1,1]
@@ -331,22 +389,25 @@ export class ViewPointImageWindow extends ImageWindow {
         this.cbTrack = ui.CheckBox("track viewpoint", (e)=>this.setTracking( ui.isCheckBoxSelected(e.target)));
         this.addControls( ui.HorizontalSpacer(1), this.cbTrack);
 
-        this.keyHandler = (e)=>this.trackKeyHandler(e);
+        this.onTrackKey = (e)=>this.trackKeyHandler(e);
         this.canvas.addEventListener("mousemove", (e)=>this.trackMouse(e));
         this.canvas.addEventListener("mouseleave", (e)=>this.leaveImage(e));
         this.canvas.addEventListener("click", (e)=>this.toggleFrozen(e));
     }
 
     imageRedrawn () {
+        super.imageRedrawn();
         this.updateTrackLines();
     }
 
     imageChanged () {
+        super.imageChanged();
         this.reportTrackPos(); // the image (and hence the camera state) changed
     }
 
     windowClosed () {
-        document.removeEventListener("keydown", this.keyHandler);
+        super.windowClosed();
+        document.removeEventListener("keydown", this.onTrackKey);
     }
 
     createTrackLine () {
@@ -362,9 +423,9 @@ export class ViewPointImageWindow extends ImageWindow {
         this.isTracking = enable;
         this.canvas.style.cursor = enable ? "crosshair" : "default";
         if (enable) {
-            document.addEventListener("keydown", this.keyHandler);
+            document.addEventListener("keydown", this.onTrackKey);
         } else {
-            document.removeEventListener("keydown", this.keyHandler);
+            document.removeEventListener("keydown", this.onTrackKey);
             this.isFrozen = false;
             this.clearTrackPos();
         }
@@ -373,7 +434,7 @@ export class ViewPointImageWindow extends ImageWindow {
     // Esc exits tracking mode. This is a document listener since the image viewer does not get the keyboard focus
     trackKeyHandler (event) {
         if (!this.isOpen()) { // window was closed while tracking
-            document.removeEventListener("keydown", this.keyHandler);
+            document.removeEventListener("keydown", this.onTrackKey);
         } else if (event.key === "Escape" && this.isTracking) {
             ui.setCheckBox( this.cbTrack, false);
             this.setTracking( false);
@@ -439,6 +500,15 @@ export class ViewPointImageWindow extends ImageWindow {
             this.hLine.style.display = "none";
         }
     }
+}; // explicit semicolon: class expression (minifiers drop the newline)
+
+// an ImageWindow with viewpoint tracking (see TrackableImg)
+export class ViewPointImageWindow extends TrackableImg( ImageWindow) {
+    constructor (title, id, closeAction, imgUri, caption,
+                 viewerWidth=600, viewerHeight=500, x=undefined, y=undefined,
+                 minScale=0, maxScale=2.0, scaleStep=0.05, trackAction=undefined) {
+        super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep, { trackAction });
+    }
 }
 
 //--- image labeling
@@ -447,26 +517,26 @@ const LABEL_MIN_SIZE = 0.005;   // min relative rectangle width/height
 const LABEL_NEW_SIZE = 0.2;     // relative width/height of new rectangles
 const LABEL_HANDLE_SIZE = 10;   // [px]
 
-// an ImageWindow to label images with rectangles (e.g. bounding boxes for YOLO training).
+// mixin to label images with rectangles (e.g. bounding boxes for YOLO training). opts: `rects` (initial rectangles)
 //
 // Rectangles are objects with relative image coordinates in [0,1] (origin is the top left image corner):
 //   `{ x0, y0, x1, y1, ... }`   (x0,y0: top left corner, x1,y1: bottom right corner)
 // Other rectangle properties (e.g. a class id) are preserved. Rectangles are rendered on top of the image with
 // draggable handles at their top left and bottom right corners. Clicking on a rectangle or a handle selects it,
 // dragging a handle moves the respective corner, dragging the rectangle interior moves the whole rectangle.
+// Each rectangle shows its (1-based) number above its top right corner. Colors of rectangles (at rest and while
+// selected for editing) and number font-size and colors are theme variables (`--label-rect-*` and `--label-number-*`,
+// see ui_theme_*.css), i.e. they can be changed in the UI Settings window.
 // Buttons:
 //   "add"   : add a new rectangle in the center of the visible image area (and select it)
 //   "del"   : delete the selected rectangle (also Delete/Backspace key while the mouse is over the window)
 //   "clear" : delete all rectangles
-//   "save"  : call `saveAction(rects)` with (copies of) all current rectangles
-export class LabelImageWindow extends ImageWindow {
-    constructor (title, id, closeAction, imgUri, caption=undefined, rects=[], saveAction=undefined,
-                 viewerWidth=600, viewerHeight=500, x=undefined, y=undefined,
-                 minScale=0, maxScale=2.0, scaleStep=0.05) {
-        super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep);
+// The rectangles are added as `rects` to the `saveData()` (see SaveableImg)
+export const LabeledImg = (Base) => class extends Base {
+    constructor (...args) {
+        super( ...args);
 
-        this.saveAction = saveAction;
-        this.labels = [];             // { rect, elem, tl, br }
+        this.labels = [];             // { rect, elem, tl, br, num }
         this.selected = undefined;    // selected label
         this.drag = undefined;        // { label, mode: "tl"|"br"|"move", x, y, rect0 } while dragging
 
@@ -482,31 +552,31 @@ export class LabelImageWindow extends ImageWindow {
             ui.RowContainer()( // so that label buttons wrap as a group
                 ui.Button("add", ()=>this.addRect()),
                 (this.delButton = ui.Button("del", ()=>this.deleteSelected())),
-                ui.Button("clear", ()=>this.clearRects()),
-                ui.Button("save", ()=>this.save())
+                ui.Button("clear", ()=>this.clearRects())
             )
         );
 
         this.onPointerMove = (e)=>this.dragMove(e);
         this.onPointerUp = (e)=>this.dragEnd(e);
 
-        this.canvas.addEventListener("pointerdown", ()=>this.select(undefined)); // click on image outside rects
-        this.element.addEventListener("keydown", (e)=>this.keyHandler(e));
+        this.canvas.addEventListener("pointerdown", ()=>this.selectLabel(undefined)); // click on image outside rects
+        this.element.addEventListener("keydown", (e)=>this.labelKeyHandler(e));
         this.element.tabIndex = -1; // so that we can get key events after clicking into the window
         this.element.style.outline = "none";
 
-        this.setRects( rects);
+        this.setRects( this.opts.rects);
     }
 
     //--- public interface
 
-    // replace all rectangles (e.g. after setImage)
+    // replace all rectangles (e.g. after setImage). The new rectangles are not modifications (see isModified())
     setRects (rects) {
         this.labels.forEach( l => l.elem.remove());
         this.labels = [];
         this.selected = undefined;
         (rects || []).forEach( r => this.createLabel( normalizedRect(r)));
-        this.updateButtons();
+        this.updateLabelButtons();
+        this.rectsOrigin = JSON.stringify( this.getRects());
     }
 
     // (copies of) the current rectangles
@@ -517,12 +587,28 @@ export class LabelImageWindow extends ImageWindow {
     //--- hooks
 
     imageRedrawn () {
+        super.imageRedrawn();
         let r = this.canvasRect();
         Object.assign( this.overlay.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+        this.labels.forEach( l => this.updateLabel( l)); // number placement depends on scale
     }
 
     windowClosed () {
+        super.windowClosed();
         this.removeDragListeners();
+    }
+
+    isModified () {
+        return super.isModified() || JSON.stringify( this.getRects()) !== this.rectsOrigin;
+    }
+
+    setUnmodified () {
+        super.setUnmodified();
+        this.rectsOrigin = JSON.stringify( this.getRects());
+    }
+
+    saveData () {
+        return { ...super.saveData(), rects: this.getRects() };
     }
 
     //--- actions
@@ -538,8 +624,8 @@ export class LabelImageWindow extends ImageWindow {
         }
         let h = LABEL_NEW_SIZE / 2;
         let rect = normalizedRect({ x0: cx - h, y0: cy - h, x1: cx + h, y1: cy + h });
-        this.select( this.createLabel( rect));
-        this.updateButtons();
+        this.selectLabel( this.createLabel( rect));
+        this.updateLabelButtons();
     }
 
     deleteSelected () {
@@ -548,7 +634,8 @@ export class LabelImageWindow extends ImageWindow {
             l.elem.remove();
             this.labels = this.labels.filter( o => o !== l);
             this.selected = undefined;
-            this.updateButtons();
+            this.updateNumbers();
+            this.updateLabelButtons();
         } else {
             ui.beep();
         }
@@ -558,30 +645,26 @@ export class LabelImageWindow extends ImageWindow {
         this.setRects( []);
     }
 
-    save () {
-        if (this.saveAction) this.saveAction( this.getRects());
-    }
-
     //--- internals
 
     createLabel (rect) {
         let elem = ui.createElement("DIV", "ui_label_rect");
-        Object.assign( elem.style, {
-            position: "absolute", boxSizing: "border-box", pointerEvents: "auto", cursor: "move",
-            border: "2px solid rgba(0,255,255,0.9)", background: "rgba(0,255,255,0.08)"
-        });
+        Object.assign( elem.style, { position: "absolute", boxSizing: "border-box", pointerEvents: "auto", cursor: "move" });
+        let num = ui.createElement("DIV", "ui_label_number"); // dragging it moves the rect (it's a child)
         let tl = this.createHandle( "nwse-resize", { left: `${-LABEL_HANDLE_SIZE/2}px`, top: `${-LABEL_HANDLE_SIZE/2}px` });
         let br = this.createHandle( "nwse-resize", { right: `${-LABEL_HANDLE_SIZE/2}px`, bottom: `${-LABEL_HANDLE_SIZE/2}px` });
+        elem.appendChild( num);
         elem.appendChild( tl);
         elem.appendChild( br);
         this.overlay.appendChild( elem);
 
-        let label = { rect, elem, tl, br };
+        let label = { rect, elem, tl, br, num };
         elem.addEventListener("pointerdown", (e)=>this.dragStart( e, label, "move"));
         tl.addEventListener("pointerdown", (e)=>this.dragStart( e, label, "tl"));
         br.addEventListener("pointerdown", (e)=>this.dragStart( e, label, "br"));
 
         this.labels.push( label);
+        num.innerText = this.labels.length;
         this.updateLabel( label);
         return label;
     }
@@ -590,8 +673,7 @@ export class LabelImageWindow extends ImageWindow {
         let h = ui.createElement("DIV", "ui_label_handle");
         Object.assign( h.style, {
             position: "absolute", boxSizing: "border-box", pointerEvents: "auto", cursor,
-            width: `${LABEL_HANDLE_SIZE}px`, height: `${LABEL_HANDLE_SIZE}px`,
-            border: "1px solid black", background: "rgba(0,255,255,0.9)"
+            width: `${LABEL_HANDLE_SIZE}px`, height: `${LABEL_HANDLE_SIZE}px`
         }, pos);
         return h;
     }
@@ -601,9 +683,12 @@ export class LabelImageWindow extends ImageWindow {
         Object.assign( label.elem.style, {
             left: `${r.x0 * 100}%`, top: `${r.y0 * 100}%`, width: `${(r.x1 - r.x0) * 100}%`, height: `${(r.y1 - r.y0) * 100}%`
         });
+        // show the number inside of the rect if there is no room above it (would be clipped at the top image border)
+        let h = this.canvasRect().height;
+        label.num.classList.toggle( "inside", h > 1 && r.y0 * h < label.num.offsetHeight);
     }
 
-    select (label) {
+    selectLabel (label) {
         if (this.selected === label) return;
         if (this.selected) this.setLabelStyle( this.selected, false);
         this.selected = label;
@@ -611,18 +696,19 @@ export class LabelImageWindow extends ImageWindow {
             this.setLabelStyle( label, true);
             this.overlay.appendChild( label.elem); // on top of other rectangles
         }
-        this.updateButtons();
+        this.updateLabelButtons();
     }
 
     setLabelStyle (label, isSelected) {
-        let clr = isSelected ? "rgba(255,64,0,0.95)" : "rgba(0,255,255,0.9)";
-        label.elem.style.borderColor = clr;
-        label.elem.style.background = isSelected ? "rgba(255,64,0,0.10)" : "rgba(0,255,255,0.08)";
-        label.tl.style.background = clr;
-        label.br.style.background = clr;
+        label.elem.classList.toggle( "selected", isSelected); // colors are theme vars (see ui.css)
     }
 
-    updateButtons () {
+    // rectangle numbers are 1-based indices into our labels (they change if rectangles are deleted)
+    updateNumbers () {
+        this.labels.forEach( (l,i) => l.num.innerText = i+1);
+    }
+
+    updateLabelButtons () {
         ui.setButtonDisabled( this.delButton, !this.selected);
     }
 
@@ -631,7 +717,7 @@ export class LabelImageWindow extends ImageWindow {
         event.stopPropagation(); // handles are children of the rect, and rects should not deselect via the canvas
         event.preventDefault();
         this.element.focus( { preventScroll: true });
-        this.select( label);
+        this.selectLabel( label);
 
         let r = this.canvasRect();
         if (r.width <= 1 || r.height <= 1) return;
@@ -675,12 +761,122 @@ export class LabelImageWindow extends ImageWindow {
         document.removeEventListener("pointerup", this.onPointerUp);
     }
 
-    keyHandler (event) {
+    labelKeyHandler (event) {
+        if (isTextInput( event.target)) return; // don't delete rects while editing text (e.g. attributes)
         if ((event.key === "Delete" || event.key === "Backspace") && this.selected) {
             this.deleteSelected();
             event.preventDefault();
         }
     }
+}; // explicit semicolon: class expression (minifiers drop the newline)
+
+//--- save action
+
+// mixin that adds a "save" button which calls `opts.saveAction( this.saveData())`, i.e. the save action gets an object
+// with the image URI and the data of all other mixins (e.g. `rects` of LabeledImg, `attributes` of AttributedImg).
+// The save action can be async. Unless it returns (or resolves to) `false` the saved data becomes the new reference
+// for `isModified()`
+export const SaveableImg = (Base) => class extends Base {
+    constructor (...args) {
+        super( ...args);
+
+        this.saveAction = this.opts.saveAction;
+        this.addControls( ui.HorizontalSpacer(1), ui.Button("save", ()=>this.save()));
+    }
+
+    async save () {
+        if (this.saveAction) {
+            let data = this.saveData();
+            if ((await this.saveAction( data)) !== false) this.setUnmodified();
+        }
+    }
+}; // explicit semicolon: class expression (minifiers drop the newline)
+
+//--- attributes
+
+// mixin that adds an expandable "attributes" panel with a CodeInput underneath the controls (button row).
+// opts:
+//   `attributes`         : initial source text. The panel is initially collapsed if there is none
+//   `attributesTemplate` : CodeInput template (default "yaml-highlight", see ui_code_input.js)
+//   `attributesLang`     : CodeInput language (default "YAML")
+//   `attributesHeight`   : height of the CodeInput (default "8lh")
+//   `attributesPlaceholder` : grayed template text shown while the input is empty (Alt+Enter turns it into input)
+// Syntax highlighting requires the code-input library (`CodeService`), otherwise this falls back to a plain text area.
+// The current source text is added as `attributes` to the `saveData()` (see SaveableImg)
+export const AttributedImg = (Base) => class extends Base {
+    constructor (...args) {
+        super( ...args);
+
+        let opts = this.opts;
+        let src = opts.attributes;
+        this.attributesInput = code.CodeInput( null, opts.attributesTemplate || "yaml-highlight", opts.attributesLang || "YAML",
+                                               "100%", opts.attributesHeight || "8lh", opts.attributesPlaceholder);
+        this.attributesPanel = ui.Panel( "attributes", !!src)( this.attributesInput);
+        this.attributesPanel.style.width = "100%";
+
+        ui.getWindowContent( this.element).appendChild( this.attributesPanel);
+        ui.initializeElement( this.attributesPanel);
+        // the window content is a flex column - the image (canvas wrapper) should shrink, not the panel (or its header)
+        this.attributesPanel.style.flexShrink = "0";
+        let hdr = this.attributesPanel.previousElementSibling;
+        if (hdr && hdr.classList.contains("ui_panel_header")) hdr.style.flexShrink = "0";
+        this.attributesOrigin = "";
+        if (src) this.setAttributes( src);
+    }
+
+    getAttributes () {
+        return code.getCode( this.attributesInput) || "";
+    }
+
+    // set the attribute source text. This is not a modification (see isModified())
+    setAttributes (src) {
+        code.setCode( this.attributesInput, src || "");
+        this.attributesOrigin = src || "";
+    }
+
+    isModified () {
+        return super.isModified() || this.getAttributes() !== this.attributesOrigin;
+    }
+
+    setUnmodified () {
+        super.setUnmodified();
+        this.attributesOrigin = this.getAttributes();
+    }
+
+    saveData () {
+        return { ...super.saveData(), attributes: this.getAttributes() };
+    }
+}; // explicit semicolon: class expression (minifiers drop the newline)
+
+//--- concrete image window classes
+
+// an ImageWindow with labeling rectangles and a "save" button (see LabeledImg, SaveableImg). Note that `saveAction` is
+// called with the rectangles (not the whole saveData object)
+export class LabelImageWindow extends SaveableImg( LabeledImg( ImageWindow)) {
+    constructor (title, id, closeAction, imgUri, caption=undefined, rects=[], saveAction=undefined,
+                 viewerWidth=600, viewerHeight=500, x=undefined, y=undefined,
+                 minScale=0, maxScale=2.0, scaleStep=0.05) {
+        super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep,
+               { rects, saveAction: saveAction ? (data)=>saveAction( data.rects) : undefined });
+    }
+}
+
+// an ImageWindow to annotate images with viewpoint tracking, labeling rectangles, YAML attributes and a "save" button
+// that calls `opts.saveAction({image, rects, attributes})`. Supported opts are those of the respective mixins
+// (`trackAction`, `rects`, `saveAction`, `attributes`, `attributesTemplate`, `attributesLang`, `attributesHeight`,
+// `attributesPlaceholder`)
+export class AnnotationImageWindow extends AttributedImg( SaveableImg( LabeledImg( TrackableImg( ImageWindow)))) {
+    constructor (title, id, closeAction, imgUri, caption=undefined, opts={},
+                 viewerWidth=600, viewerHeight=600, x=undefined, y=undefined,
+                 minScale=0, maxScale=2.0, scaleStep=0.05) {
+        super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep,
+               { attributesTemplate: "yaml-highlight", attributesLang: "YAML", ...opts });
+    }
+}
+
+// is the element a text input (in which case we should not intercept keys)
+function isTextInput (e) {
+    return e && (e.tagName === "TEXTAREA" || e.tagName === "INPUT" || e.isContentEditable);
 }
 
 function clamp (v, min, max) {

@@ -89,7 +89,7 @@ async fn main ()->Result<()> {
             tilt.map( |t| format!("{t:.1}")).unwrap_or("-".into()), zoom.map( |z| format!("{z:.1}x")).unwrap_or("-".into()), fov, info.name);
 
         if let Some(dir) = &ARGS.images && let Some(camera) = &camera && let Some(url) = &camera.image_url {
-            let path = dir.join( odin_lookout::image_filename( &camera.id, camera.last_update));
+            let path = dir.join( odin_lookout::image_filename( camera));
             match download_url( &client, url, NO_HEADERS, &path).await {
                 Ok(len) => println!("    -> {path:?} ({len} bytes)"),
                 Err(e) => eprintln!("    failed to retrieve {url}: {e}")

@@ -41,6 +41,46 @@ fn test_config () {
     assert_eq!( cfg.retry_delay, Duration::from_secs(60));
     assert!( cfg.stations.contains( &"KMUX".to_string()));
     assert_eq!( NexradProduct::from_name("cref"), Some( NexradProduct::CompositeReflectivity));
+
+    // load bounds and regions
+    assert_eq!( (cfg.max_subscriptions, cfg.max_large_subscriptions, cfg.max_large_connections), (20, 200, 1));
+    assert_eq!( (cfg.max_active_stations, cfg.max_jobs, cfg.linger), (200, 4, Duration::from_secs(900)));
+    assert_eq!( cfg.default_region.as_deref(), Some("norcal"));
+    assert!( cfg.regions.iter().any( |r| r.name == "norcal"));
+    for r in &cfg.regions { assert!( r.stations.len() <= cfg.max_subscriptions, "region {} too large", r.name) }
+    let mc = cfg.mosaic.as_ref().unwrap();
+    assert!( !mc.include_tdwr && mc.max_regions > 0);
+
+    // defaults
+    let min: NexradConfig = ron::from_str( r#"NexradConfig( stations: [], max_downloads: 4, check_delay: "30s", retry_delay: "1m",
+                                                           wms: ( title: "t", max_cache: 1000, max_renders: 1, max_downsample: 8.0 ))"#).unwrap();
+    assert_eq!( (min.max_subscriptions, min.max_large_subscriptions, min.max_large_connections, min.max_active_stations), (20, 200, 1, 200));
+    assert!( min.include_tdwr && min.regions.is_empty() && min.default_region.is_none() && min.available.is_none());
+}
+
+/// all stations of example config regions have to be known (registry or CSV)
+#[test]
+fn test_config_stations () {
+    for cfg_src in [ include_str!("../configs/norcal_nexrad.ron"), include_str!("../configs/wa_nexrad.ron") ] {
+        let mut cfg: NexradConfig = ron::from_str( cfg_src).unwrap();
+        cfg.stations_csv = Some( odin_common::fs::EnvPathBuf( PathBuf::from( env!("CARGO_MANIFEST_DIR")).join("../../data/odin_nexrad/Weather_Radar_Stations.csv")));
+        let csv = csv_stations( &cfg);
+        if csv.is_empty() { println!("no station CSV - skipped"); return }
+
+        let available = available_stations( &cfg);
+        for r in &cfg.regions {
+            for id in &r.stations { assert!( available.iter().any( |s| s.id == *id), "unknown station {id} in region {}", r.name) }
+        }
+        let tden = available.iter().find( |s| s.id == "TDEN").unwrap();
+        assert_eq!( tden.kind, RadarKind::Tdwr);
+        assert!( available.iter().filter( |s| s.kind == RadarKind::Tdwr).count() > 40);
+        assert!( available.iter().filter( |s| s.kind == RadarKind::Wsr88d).count() > 150);
+        assert!( available.windows(2).all( |w| w[0].id < w[1].id)); // sorted, no duplicates
+
+        cfg.include_tdwr = false;
+        let wsr88d = available_stations( &cfg);
+        assert!( wsr88d.iter().all( |s| s.kind == RadarKind::Wsr88d || cfg.regions.iter().any( |r| r.stations.contains( &s.id))));
+    }
 }
 
 #[test]
@@ -104,9 +144,13 @@ fn test_stations () {
     let path = PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( "nexrad_stations.csv");
     std::fs::write( &path, "index,X,Y,OBJECTID,siteID,siteName,radarType,antennaElevation\n\
                             0,-98.41304599968552,45.45583300028834,1,KABR,ABERDEEN,NEXRAD,Unknown\n\
-                            1,127.0,37.0,2,RKSG,CAMP HUMPHREYS,NEXRAD,52\n").unwrap();
+                            1,127.0,37.0,2,RKSG,CAMP HUMPHREYS,NEXRAD,52\n\
+                            2,-82.71500000030883,40.0060000002574,163,TCMH,\"Columbus, OH\",TDWR,1148\n").unwrap();
     let csv = read_stations_csv( &path).unwrap();
-    assert_eq!( csv.len(), 2);
+    assert_eq!( csv.len(), 3);
+    assert_eq!( (csv[2].id.as_str(), csv[2].name.as_str(), csv[2].kind), ("TCMH", "Columbus, OH", RadarKind::Tdwr));
+    assert_eq!( csv[2].max_range_km(), RadarKind::Tdwr.max_range_km());
+    assert_eq!( kmux.kind, RadarKind::Wsr88d);
     assert_eq!( csv[0].elevation_m, None);
     let rksg = get_station( "RKSG", &csv).unwrap(); // not in registry
     assert_eq!( (rksg.latitude, rksg.longitude, rksg.elevation_m), (37.0, 127.0, Some(52.0)));

@@ -340,9 +340,12 @@ pub fn compute_hotspot_clusters (hotspots: &mut [Hotspot]) {
     for (k,&i) in idx.iter().enumerate() { hotspots[i].cluster = Some( sizes[&roots[k]]) }
 }
 
+/// max start time difference between a cached hotspot list and the overpass it is restored for
+const MAX_CACHED_START_DIFF: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
 /// overpass data containing hotspots
 /// note this structure can be used as a trampoline - if hotspots are empty the full data can be obtained from fname
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 #[public_struct]
 pub struct HotspotList {
     sat_id: u32,
@@ -371,9 +374,7 @@ fn default_complete()->bool { true }
 impl HotspotList {
     pub fn new (op: &Overpass, mut hotspots: Vec<Hotspot>)->Self {
         compute_hotspot_clusters( &mut hotspots);
-        let start = &op.start;
-        let fname = format!("{}_{:4}-{:02}-{:02}_{:02}{:02}_{}_hotspots.json",
-                            op.sat_id, start.year(), start.month(), start.day(), start.hour(), start.minute(), (op.end-start).num_minutes());
+        let fname = Self::filename( op);
 
         let mut high = 0;
         let mut nominal = 0;
@@ -406,9 +407,80 @@ impl HotspotList {
         self
     }
 
+    /// the (cache) filename of the hotspot list for the given overpass
+    pub fn filename (op: &Overpass)->String {
+        let start = &op.start;
+        format!("{}_{:4}-{:02}-{:02}_{:02}{:02}_{}_hotspots.json",
+                op.sat_id, start.year(), start.month(), start.day(), start.hour(), start.minute(), (op.end-start).num_minutes())
+    }
+
     pub fn save_to (&self, dir: impl AsRef<Path>)->Result<()> {
         set_filepath_contents( dir, &self.fname, self.to_full_json().as_bytes())?;
         Ok(())
+    }
+
+    /// load the hotspot list of the given overpass that was stored by [`HotspotList::save_to`] in `dir` (e.g. to
+    /// restore hotspots of a previous run after a restart). Returns `Ok(None)` if there is no such file.
+    /// Note the stored lists are lossy (rounded values), and clusters are restored as stored. Lists that were saved
+    /// without import status are restored as incomplete
+    pub fn load_from (dir: impl AsRef<Path>, op: &Overpass)->Result<Option<Self>> {
+        let path = dir.as_ref().join( Self::filename( op));
+        if !path.is_file() { return Ok(None) }
+
+        let json: serde_json::Value = serde_json::from_slice( &fs::read( &path)?)
+            .map_err( |e| op_failed!("invalid hotspot file {path:?}: {e}"))?;
+        Self::from_full_json( &json, op).map(Some).map_err( |e| op_failed!("invalid hotspot file {path:?}: {e}"))
+    }
+
+    fn from_full_json (json: &serde_json::Value, op: &Overpass)->Result<Self> {
+        use serde_json::Value;
+        fn num (v: &Value, key: &str)->Result<f64> { v.get(key).and_then( Value::as_f64).ok_or_else( || op_failed!("missing or invalid '{key}'")) }
+        fn opt_num (v: &Value, key: &str)->Option<f64> { v.get(key).and_then( Value::as_f64) }
+        fn cart3 (v: &Value)->Result<Cartesian3> { Ok( Cartesian3::new( num(v,"x")?, num(v,"y")?, num(v,"z")?)) }
+        fn date (v: &Value, key: &str)->Result<DateTime<Utc>> {
+            let millis = v.get(key).and_then( Value::as_i64).ok_or_else( || op_failed!("missing or invalid '{key}'"))?;
+            DateTime::from_timestamp_millis( millis).ok_or_else( || op_failed!("invalid '{key}' timestamp"))
+        }
+
+        // overpasses get re-computed with new TLEs, i.e. start times can differ slightly from the stored ones
+        let sat_id = num( json, "satId")? as u32;
+        if sat_id != op.sat_id || (date( json, "start")? - op.start).abs() > MAX_CACHED_START_DIFF {
+            return Err( op_failed!("overpass mismatch"))
+        }
+
+        let mut hotspots = Vec::new();
+        for h in json.get("hotspots").and_then( Value::as_array).ok_or_else( || op_failed!("missing 'hotspots'"))? {
+            let area = h.get("area").and_then( Value::as_array).filter( |a| a.len() == 4).ok_or_else( || op_failed!("missing or invalid 'area'"))?;
+            hotspots.push( Hotspot {
+                pos: cart3( h.get("pos").ok_or_else( || op_failed!("missing 'pos'"))?)?,
+                lon: Longitude::from_degrees( num(h,"lon")?),
+                lat: Latitude::from_degrees( num(h,"lat")?),
+                area: [ cart3(&area[0])?, cart3(&area[1])?, cart3(&area[2])?, cart3(&area[3])? ],
+                scan: Length::new::<meter>( num(h,"scan")?),
+                track: Length::new::<meter>( num(h,"track")?),
+                rot: Angle180::from_degrees( num(h,"rot")?),
+                dist: Length::new::<meter>( num(h,"dist")?),
+                date: date( h, "date")?,
+                conf: opt_num(h,"conf").and_then( |c| match c as u64 {
+                    0 => Some(HotspotConfidence::Low), 1 => Some(HotspotConfidence::Medium), 2 => Some(HotspotConfidence::High), _ => None
+                }),
+                temp: opt_num(h,"temp").map( |t| ThermodynamicTemperature::new::<kelvin>(t)),
+                frp: opt_num(h,"frp").map( |p| Power::new::<megawatt>(p)),
+                cluster: opt_num(h,"cluster").map( |c| c as u32),
+            });
+        }
+
+        let complete = json.get("complete").and_then( Value::as_bool).unwrap_or(false);
+        let progress = json.get("progress").and_then( Value::as_array).filter( |a| a.len() == 2).and_then( |a| {
+            Some( (a[0].as_u64()? as usize, a[1].as_u64().map( |n| n as usize)) )
+        });
+
+        Ok( HotspotList {
+            sat_id, start: op.start, end: op.end,
+            high: num( json, "high")? as usize, nominal: num( json, "nominal")? as usize, low: num( json, "low")? as usize,
+            fname: Self::filename( op),
+            hotspots, complete, progress
+        })
     }
 
     pub fn len (&self)->usize {
@@ -448,6 +520,11 @@ impl HotspotList {
         let mut w = JsonWriter::with_capacity(128 + self.len() * 128);
         w.write_object( |w|{
             self.write_common_json_fields_to(w);
+            w.write_field( "complete", self.complete); // import status, needed to restore cached lists
+            if let Some((done,expected)) = self.progress {
+                let expected = expected.map( |n| n.to_string()).unwrap_or( "null".to_string());
+                w.write_fmt_field( "progress", &format!("[{done},{expected}]"));
+            }
             w.write_field_with( "hotspots", |w| self.hotspots.write_json_to(w));
         });
         w.to_string()
@@ -497,6 +574,18 @@ pub trait HotspotImporter {
     /// does a retrieval also cover previous overpasses (e.g. FIRMS day files), i.e. can we skip retries if the next
     /// overpass ends soon. Importers that process each overpass separately return false
     fn covers_previous_overpasses (&self)->bool { true }
+
+    /// does the importer accept a cached hotspot list (from a previous run) for the given overpass, which is called
+    /// on startup with the restored list in `cop.data`. Importers that accept it have to update their own state
+    /// accordingly, i.e. they should not re-process overpasses with complete cached lists. Returning false drops the
+    /// list. The default is false since importers that retrieve whole data sets anyways (e.g. FIRMS) don't need it
+    fn restore (&mut self, cop: &CompletedOverpass<HotspotList>)->bool { false }
+
+    /// do we import hotspots for all completed overpasses on startup before we announce data (default). Importers
+    /// that process each overpass separately and potentially for a long time (e.g. Sentinel-2 tiles) should return
+    /// false, in which case data (e.g. restored hotspots) is announced right away and overpasses are processed by
+    /// normally scheduled retrievals
+    fn import_initially (&self)->bool { true }
 }
 
 /// this is a dummy HotspotImporter that does not import anything but does so right away
@@ -519,6 +608,7 @@ impl HotspotImporter for NoHotspotImporter {
 }
 
 /// aggregation of orbit segment and resulting instrument data (to be filled in once such data becomes available)
+#[derive(Clone)]
 #[public_struct]
 pub struct CompletedOverpass<T> {
     overpass: Arc<Overpass>, // the time & trajectory (shared with the OverpassActor and other data product actors)
@@ -574,6 +664,9 @@ pub fn satkit_data_dir ()->PathBuf {
     pkg_data_dir!().join("satkit")
 }
 
+/// name of the (empty) file in the satkit data dir whose modification time records the last `update_orbital_data()`
+const SATKIT_UPDATE_STAMP: &str = ".odin_last_update";
+
 #[constructor(0)]
 pub extern "C" fn init_orbital_data () {
     if let Ok(skip) = std::env::var("ODIN_SKIP_SATKIT_INIT") {
@@ -606,17 +699,23 @@ fn has_ephemeris (dir: &Path)->bool {
 /// update the satkit data files if they have not been updated within the last day or if `force` is set.
 /// Note that satkit only downloads static files (ephemeris, gravity models) if they are missing, and refreshes
 /// the regularly updated files (earth orientation and space weather) according to their publication cadence.
-/// In long running servers this should be called periodically (once per day)
+/// In long running servers this should be called periodically (once per day).
+///
+/// The time of the last update is kept in the modification time of a separate stamp file. We can't use the dir
+/// modification time since satkit (>= 0.24) creates and removes a write probe file in the data dir when resolving it,
+/// which made the dir look up-to-date on every call
 pub fn update_orbital_data (force: bool)->Result<()> {
     let dir = satkit::utils::datadir().map_err(|_| op_failed!("no satkit data dir set"))?;
-    let last_mod = get_modified_timestamp(&dir).ok_or( op_failed!( "no modified timestamp of satkit data dir"))?;
+    let stamp = dir.join(SATKIT_UPDATE_STAMP);
     let now = SystemTime::now();
-    let elapsed = now.duration_since(last_mod)
-        .map_err(|e| op_failed!("invalid modification timestamp of data dir {dir:?}: {e}"))?;
+    let is_outdated = match get_modified_timestamp(&stamp) {
+        Some(last_update) => now.duration_since(last_update).map(|d| d > days(1)).unwrap_or(true), // stamp in the future -> update
+        None => true
+    };
 
-    if force || elapsed > days(1) {
+    if force || is_outdated {
         satkit::utils::update_datafiles( None, false).map_err( |e| op_failed!("failed to update satkit data dir: {}", e))?;
-        set_modified_timestamp(&dir, now)?;
+        fs::write( &stamp, b"")?; // sets the modification time to now
     } else {
         println!("satkit data up-to-date");
     }

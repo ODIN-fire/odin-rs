@@ -16,12 +16,12 @@
 
 //! the store of available product time steps per station
 
-use std::{collections::VecDeque, path::{Path,PathBuf}};
+use std::{collections::{HashSet,VecDeque}, path::{Path,PathBuf}};
 use chrono::{DateTime, Utc};
 
 use crate::{
     NexradConfig, NexradEntry, NexradProduct, Station, entry_path, parse_date_tag,
-    product::{MAX_RANGE_KM, station_extent},
+    product::station_extent,
     mosaic::{NexradMosaic, MosaicUpdate},
 };
 
@@ -62,12 +62,22 @@ impl StationEntries {
         self.products.iter().any( |p| p.entries.iter().any( |e| e.scan_time == *scan_time))
     }
 
-    pub fn json_value (&self)->serde_json::Value {
-        let s = &self.station;
-        let extent = station_extent( s, MAX_RANGE_KM).ok();
-        let products: Vec<serde_json::Value> = self.products.iter().map( |p| p.json_value()).collect();
-        serde_json::json!({ "id": s.id, "name": s.name, "lat": s.latitude, "lon": s.longitude, "extent": extent, "products": products })
+    pub fn is_empty (&self)->bool {
+        self.products.iter().all( |p| p.entries.is_empty())
     }
+
+    /// station info and all product time steps
+    pub fn json_value (&self)->serde_json::Value {
+        let mut v = station_json( &self.station);
+        v["products"] = self.products.iter().map( |p| p.json_value()).collect();
+        v
+    }
+}
+
+/// station info (without product time steps): `{id, name, kind, lat, lon, extent}`
+pub fn station_json (s: &Station)->serde_json::Value {
+    let extent = station_extent( s, s.max_range_km()).ok();
+    serde_json::json!({ "id": s.id, "name": s.name, "kind": s.kind.name(), "lat": s.latitude, "lon": s.longitude, "extent": extent })
 }
 
 /// a change of the store - new time steps of a station and the ones that were dropped because of it
@@ -92,12 +102,12 @@ impl NexradUpdate {
     }
 }
 
-/// the product time steps of all configured stations
+/// the product time steps of all available stations (most of which are empty since they are not active)
 #[derive(Debug)]
 pub struct NexradStore {
     pub max_entries: usize,
     pub stations: Vec<StationEntries>,
-    pub mosaics: Vec<NexradMosaic>, // the mosaics (overview time steps) of all products, oldest first (if configured)
+    pub mosaics: Vec<NexradMosaic>, // the mosaics (overview time steps) of all regions and products, oldest first (if configured)
 }
 
 impl NexradStore {
@@ -116,6 +126,20 @@ impl NexradStore {
 
     pub fn entries (&self)->impl Iterator<Item=&NexradEntry> {
         self.stations.iter().flat_map( |s| s.products.iter().flat_map( |p| p.entries.iter()))
+    }
+
+    /// remove all time steps of a station (e.g. if it is not active anymore). Returns the removed entries
+    pub fn remove_station_entries (&mut self, id: &str)->NexradUpdate {
+        let mut update = NexradUpdate::new( id);
+        if let Some(se) = self.stations.iter_mut().find( |s| s.station.id == id) {
+            for pe in se.products.iter_mut() { update.removed.extend( pe.entries.drain(..)) }
+        }
+        update
+    }
+
+    /// the paths of all product time steps
+    pub fn entry_paths (&self)->HashSet<PathBuf> {
+        self.entries().map( |e| e.path.clone()).collect()
     }
 
     /// scan times of all time steps of a station (any product)
@@ -152,17 +176,19 @@ impl NexradStore {
         update
     }
 
-    /// add a new mosaic (replacing one of the same product and date), dropping the oldest ones of the same product above
-    /// max_mosaics. Mosaics are added in date order
+    /// add a new mosaic (replacing one of the same region, product and date), dropping the oldest ones of the same
+    /// region and product above max_mosaics. Mosaics have to be added in date order (per region and product)
     pub fn add_mosaic (&mut self, mosaic: NexradMosaic, max_mosaics: usize)->MosaicUpdate {
-        self.mosaics.retain( |m| !(m.product == mosaic.product && m.date == mosaic.date));
+        let same = |m: &NexradMosaic| m.region == mosaic.region && m.product == mosaic.product;
+        self.mosaics.retain( |m| !(same(m) && m.date == mosaic.date));
         self.mosaics.push( mosaic.clone());
+        self.mosaics.sort_by_key( |m| m.date);
 
-        let n = self.mosaics.iter().filter( |m| m.product == mosaic.product).count();
+        let n = self.mosaics.iter().filter( |m| same(m)).count();
         let mut n_drop = n.saturating_sub( max_mosaics.max(1));
         let mut removed = Vec::new();
         self.mosaics.retain( |m| {
-            if n_drop > 0 && m.product == mosaic.product { n_drop -= 1; removed.push( m.clone()); false } else { true }
+            if n_drop > 0 && same(m) { n_drop -= 1; removed.push( m.clone()); false } else { true }
         });
         MosaicUpdate { added: mosaic, removed }
     }
@@ -170,6 +196,18 @@ impl NexradStore {
     /// the mosaics of a product (oldest first)
     pub fn product_mosaics (&self, product: NexradProduct)->impl Iterator<Item=&NexradMosaic> {
         self.mosaics.iter().filter( move |m| m.product == product)
+    }
+
+    /// the mosaics of a region (oldest first)
+    pub fn region_mosaics<'a> (&'a self, region: &'a str)->impl Iterator<Item=&'a NexradMosaic> {
+        self.mosaics.iter().filter( move |m| m.region == region)
+    }
+
+    /// remove all mosaics of a region. Returns the removed mosaics
+    pub fn remove_region_mosaics (&mut self, region: &str)->Vec<NexradMosaic> {
+        let (removed, kept): (Vec<NexradMosaic>,Vec<NexradMosaic>) = self.mosaics.drain(..).partition( |m| m.region == region);
+        self.mosaics = kept;
+        removed
     }
 
     pub fn json_value (&self)->serde_json::Value {

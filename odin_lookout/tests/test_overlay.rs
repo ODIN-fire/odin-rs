@@ -14,11 +14,10 @@
  * limitations under the License.
  */
 
-//! tests for reading camera values from AlertCalifornia image overlays
+//! tests for reading camera values from ALERTWest (AlertCalifornia) image overlays
 
 use chrono::{TimeZone, Utc};
-use odin_alertca::overlay::{parse_image_overlay, parse_overlay_date, read_image_overlay};
-use odin_image::ocr::{create_default_ocr_engine, default_ocr_model_dir};
+use odin_lookout::overlay::{canonical_image_name, overlay_camera_name, parse_image_overlay, parse_overlay_date};
 
 #[test]
 fn test_parse_overlay () {
@@ -54,8 +53,12 @@ fn test_parse_overlay () {
     assert_eq!( parse_overlay_date( "2026/11/01 01:30:00.00"), Some( Utc.with_ymd_and_hms( 2026, 11, 1, 8, 30, 0).unwrap()));
 }
 
+#[cfg(feature="ocr")]
 #[test]
 fn test_ocr_overlay () {
+    use odin_lookout::overlay::read_image_overlay;
+    use odin_image::ocr::{create_default_ocr_engine, default_ocr_model_dir};
+
     // needs the OCR models (which are not part of the repository)
     if !default_ocr_model_dir().is_dir() {
         eprintln!("skipping OCR test - no models in {:?}", default_ocr_model_dir());
@@ -64,7 +67,7 @@ fn test_ocr_overlay () {
 
     let engine = create_default_ocr_engine().unwrap();
     let t0 = std::time::Instant::now();
-    let ov = read_image_overlay( &engine, "resources/blackmtscc-overlay.png").unwrap(); // bottom line of a 1920x1080 image
+    let ov = read_image_overlay( &engine, "tests/data/blackmtscc-overlay.png").unwrap(); // bottom line of a 1920x1080 image
     println!("{ov:?} in {:?}", t0.elapsed());
 
     assert_eq!( ov.camera, "blackmtscc");
@@ -72,4 +75,13 @@ fn test_ocr_overlay () {
     assert!( (ov.azimut - 305.12).abs() < 1e-9);
     assert_eq!( ov.tilt, -1.78);
     assert_eq!( ov.zoom, 1.0);
+}
+
+#[test]
+fn test_canonical_name () {
+    assert_eq!( overlay_camera_name( "Axis-MtChaul"), "mtchaul");
+    assert_eq!( overlay_camera_name( "Briones Tabletop"), "brionestabletop");
+
+    let date = Utc.with_ymd_and_hms( 2026, 11, 3, 21, 38, 53).unwrap(); // 13:38:53 PST
+    assert_eq!( canonical_image_name( "blackmtscc", &date, 12.6, 359.6), "blackmtscc__2026-11-03_133853__13__0");
 }

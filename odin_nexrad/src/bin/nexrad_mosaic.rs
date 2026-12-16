@@ -14,16 +14,16 @@
  * limitations under the License.
  */
 
-//! compute the overview mosaic of the cached product time steps (latest of each configured station) and show the
+//! compute the mosaic of the cached product time steps (latest of each configured station, as one region) and show the
 //! time spent in each step and the size of the result. This is used to tune mosaic parameters (see `mosaic` of the
 //! NexradConfig), command line options override config values
 
-use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 use clap::Parser;
 use anyhow::{Result, anyhow};
 use odin_nexrad::{
     CACHE_DIR, NexradConfig, configured_stations, load_config,
-    mosaic::{MosaicBuilder, MosaicConfig, StationGrid, blend, smooth, contour, mosaic_grid, mosaic_inputs},
+    mosaic::{MosaicBuilder, MosaicRegion, StationGrid, blend, smooth, contour, mosaic_inputs},
     store::load_cached_store,
 };
 
@@ -66,11 +66,7 @@ struct Args {
 fn main()->Result<()> {
     let args = Args::parse();
     let config: NexradConfig = load_config( &args.config)?;
-    let mut mc = config.mosaic.clone().unwrap_or_else( || MosaicConfig {
-        interval: Duration::from_secs(120), max_age: Duration::from_secs(900), max_mosaics: 12,
-        resolution_m: 1000.0, smooth_m: 1500.0, blend_m: 20000.0, simplify_m: 250.0, min_area_km2: 4.0,
-        levels: vec![10.0, 20.0, 30.0, 40.0, 50.0]
-    });
+    let mut mc = config.mosaic.clone().unwrap_or_default();
     if let Some(v) = args.resolution { mc.resolution_m = v }
     if let Some(v) = args.smooth { mc.smooth_m = v }
     if let Some(v) = args.blend { mc.blend_m = v }
@@ -81,7 +77,8 @@ fn main()->Result<()> {
 
     let stations = configured_stations( &config);
     let store = load_cached_store( stations.clone(), &config.products, usize::MAX, &CACHE_DIR);
-    let grid = mosaic_grid( &stations, mc.resolution_m)?;
+    let region = MosaicRegion::new( stations.clone(), mc.resolution_m, &[])?;
+    let grid = &region.grid;
     println!("mosaic grid: {}x{} cells", grid.width, grid.height);
     let no_echo = mc.no_echo_dbz();
 
@@ -101,7 +98,7 @@ fn main()->Result<()> {
         let t_read = t.elapsed();
 
         let t = Instant::now();
-        let mut values = blend( &grids, &grid, mc.blend_m, no_echo);
+        let mut values = blend( &grids, grid, mc.blend_m, no_echo);
         let t_blend = t.elapsed();
 
         let t = Instant::now();
@@ -112,10 +109,10 @@ fn main()->Result<()> {
         println!("  cells >= {} dBZ: {:.1}%", mc.levels[0], 100.0 * echo as f64 / values.len() as f64);
 
         let t = Instant::now();
-        let raw = contour( &values, &grid, &mc.levels, 0.0, 0.0)?;
+        let raw = contour( &values, grid, &mc.levels, 0.0, 0.0)?;
         let t_contour_raw = t.elapsed();
         let t = Instant::now();
-        let bands = contour( &values, &grid, &mc.levels, mc.simplify_m, mc.min_area_km2)?;
+        let bands = contour( &values, grid, &mc.levels, mc.simplify_m, mc.min_area_km2)?;
         let t_contour = t.elapsed();
 
         println!("  read+reduce {:?}, blend {:?}, smooth {:?}, contour {:?} (without simplification {:?})", t_read, t_blend, t_smooth, t_contour, t_contour_raw);
@@ -126,8 +123,8 @@ fn main()->Result<()> {
 
         //--- complete build (as done by the actor)
         let out_dir = args.out.clone().unwrap_or( CACHE_DIR.clone());
-        let mut builder = MosaicBuilder::new( mc.clone(), stations.clone(), config.min_dbz, &out_dir)?;
-        let m = builder.build( *product, &entries)?;
+        let mut builder = MosaicBuilder::new( mc.clone(), config.min_dbz, &out_dir);
+        let m = builder.build( &region, *product, &entries)?;
         let size = std::fs::metadata( &m.path)?.len();
         println!("  build: {:?}, {} polygons, {} vertices, {} bytes -> {:?}", m.compute_time, m.n_polygons, m.n_vertices, size, m.path);
     }

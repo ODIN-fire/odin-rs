@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-//! stand-alone NEXRAD Level II display server (imports configured stations into our cache dir and serves the products as WMS layers)
+//! stand-alone NEXRAD Level II display server (imports configured and subscribed stations into our cache dir and serves the products as WMS layers)
 
 use odin_actor::prelude::*;
 use odin_common::define_cli;
 use odin_server::prelude::*;
 use odin_nexrad::{
     load_config, NexradConfig,
-    actor::{NexradActor, server_init_action, server_update_action, server_mosaic_action},
+    actor::{NexradActor, server_init_action, server_update_action, server_send_action},
     service::{NexradService, NexradWms}
 };
 
@@ -39,8 +39,8 @@ run_actor_system!( actor_system => {
     let hnexrad = spawn_actor!( actor_system, actor_id, NexradActor::new(
         config,
         server_init_action( pre_server.to_actor_handle(), actor_id, wms.clone()),
-        server_update_action( pre_server.to_actor_handle(), wms.clone()),
-        server_mosaic_action( pre_server.to_actor_handle())
+        server_update_action( wms.clone()),
+        server_send_action( pre_server.to_actor_handle())
     ))?;
 
     let _hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(

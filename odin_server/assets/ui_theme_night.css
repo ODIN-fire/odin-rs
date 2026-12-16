@@ -72,6 +72,15 @@
     --window-padding: 0.3rem;
     --window-gap: var(--gap);
     --window-z: 50;
+    /* label rectangles of LabelImageWindows (at rest and while edited/selected) */
+    --label-rect-color: rgba(0,255,255,0.9);
+    --label-rect-background: rgba(0,255,255,0.08);
+    --label-rect-edit-color: rgba(255,64,0,0.95);
+    --label-rect-edit-background: rgba(255,64,0,0.10);
+    --label-number-font-size: 10pt;
+    --label-number-color: black;
+    --label-number-background: var(--label-rect-color);
+    --label-number-edit-background: var(--label-rect-edit-color);
     --spotlight-z: 100;
     --panel-padding-top: 6px;
     --panel-padding-bottom: 3px;

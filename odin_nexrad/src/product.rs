@@ -39,13 +39,30 @@ pub const MAX_RANGE_KM: f64 = 460.0;
 /// overview levels of product GeoTIFFs
 const OVERVIEWS: [i32;4] = [2, 4, 8, 16];
 
-/// the reflectivity sweep fields used for a product: the first (lowest elevation, longest range) reflectivity sweep for
-/// base reflectivity, all reflectivity sweeps for composite reflectivity
+/// max elevation difference \[deg\] of sweeps that are considered to be at the lowest elevation
+const BASE_ELEVATION_TOLERANCE: f32 = 0.25;
+
+/// the reflectivity sweep fields used for a product: all reflectivity sweeps for composite reflectivity. For base
+/// reflectivity the first sweep of each gate configuration (gate interval and range) at the lowest elevation. For WSR-88D
+/// this is the long range surveillance sweep (plus a shorter range Doppler cut if it has reflectivity, but not the
+/// repeated SAILS sweeps at the same elevation). For TDWR it is the 1° long range sweep (300m gates up to ~420km) plus the
+/// high resolution sweep (150m gates up to ~90km), i.e. we get the TDWR resolution close to the radar and the range of
+/// the long range sweep
 pub fn product_fields (scan: &Scan, product: NexradProduct)->Vec<SweepField> {
     match product {
-        NexradProduct::BaseReflectivity => scan.first_field( Product::Reflectivity).map( |(_,f)| vec![f]).unwrap_or_default(),
+        NexradProduct::BaseReflectivity => base_fields( scan.fields( Product::Reflectivity)),
         NexradProduct::CompositeReflectivity => scan.fields( Product::Reflectivity),
     }
+}
+
+fn base_fields (fields: Vec<SweepField>)->Vec<SweepField> {
+    let Some(min_elev) = fields.iter().map( |f| f.elevation_angle_degrees()).reduce( f32::min) else { return fields };
+    let mut configs: Vec<(i64,i64)> = Vec::new(); // (gate interval [m], max range [km]) of selected fields
+    fields.into_iter().filter( |f| {
+        if f.elevation_angle_degrees() - min_elev > BASE_ELEVATION_TOLERANCE { return false }
+        let cfg = ((f.gate_interval_km() * 1000.0).round() as i64, f.max_range_km().round() as i64);
+        if configs.contains( &cfg) { false } else { configs.push( cfg); true }
+    }).collect()
 }
 
 /// the radar coordinate system of a scan. If the volume does not have site metadata we use the station position

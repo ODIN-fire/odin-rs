@@ -42,7 +42,8 @@ use odin_common::{
 };
 use crate::{
     actor::{LookoutActorMsg, SourceUpdate}, errors::{op_failed, Result},
-    camera_key, image_dir, image_filename, ActiveCameras, Camera, CameraConnector, CameraInfo, CameraKind
+    camera_key, image_dir, image_filename, annotation_status, overlay::overlay_camera_name,
+    ActiveCameras, Camera, CameraConnector, CameraInfo, CameraKind
 };
 
 pub const ALERT_WEST: &str = "alert_west";
@@ -395,7 +396,8 @@ impl AlertWestData {
             azimut: Angle360::from_degrees( p.position.pan.unwrap_or(0.0)),
             tilt: p.position.tilt.map( Angle90::from_degrees),
             zoom,
-            image_url: p.image.url.clone(), image: None,
+            image_url: p.image.url.clone(), image_name: Arc::from( overlay_camera_name( &p.name)), image: None,
+            labels: false, attributes: false,
             height_above_ground: 0.0, tilt_offset: 0.0, // set by actor
         })
     }
@@ -413,7 +415,8 @@ impl AlertWestData {
             last_update: c.image_time()?, online: c.online,
             fov_dist: Length::new::<meter>( self.fov_dist), fov_angle: Angle90::from_degrees( c.fov),
             azimut: Angle360::from_degrees( c.pan), tilt: None, zoom: None,
-            image_url: c.image_url( &self.config.image_url), image: None,
+            image_url: c.image_url( &self.config.image_url), image_name: Arc::from( overlay_camera_name( &c.name)), image: None,
+            labels: false, attributes: false,
             height_above_ground: 0.0, tilt_offset: 0.0,
         })
     }
@@ -446,7 +449,7 @@ pub async fn retrieve_image (client: &Client, camera: &mut Camera)->bool {
     let dir = image_dir( &camera.source);
     if let Err(e) = ensure_writable_dir( &dir) { eprintln!("cannot write image dir {dir:?}: {e}"); return false }
 
-    let fname = image_filename( &camera.id, camera.last_update);
+    let fname = image_filename( camera);
     let path = dir.join( &fname);
     if !path.is_file() {
         match download_url( client, url, NO_HEADERS, &path).await {
@@ -455,6 +458,7 @@ pub async fn retrieve_image (client: &Client, camera: &mut Camera)->bool {
             Err(e) => { eprintln!("error retrieving image {url}: {e}"); let _ = std::fs::remove_file( &path); return false }
         }
     }
+    (camera.labels, camera.attributes) = annotation_status( &path); // in case the image was annotated before
     camera.image = Some( format!("{}/{}", crate::sanitize_filename( &camera.source), fname));
     true
 }

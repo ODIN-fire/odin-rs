@@ -4,9 +4,30 @@ NexradConfig (
     bucket: "unidata-nexrad-level2", // public AWS S3 bucket with Level II archive volumes
     region: "us-east-1",
 
-    // ICAO ids of imported stations (see `list_nexrad --stations` and `nexrad_timing --all`)
-    // (or look up interactively on https://www.weather.gov/nl2/NEXRADview)
+    // ICAO ids of pre-subscribed stations, which are always imported (see `list_nexrad --stations` and
+    // `nexrad_timing --all`, or look up interactively on https://www.weather.gov/nl2/NEXRADview)
     stations: [ "KMUX", "KDAX", "KBBX", "KHNX", "KBHX", "KRGX", "KMAX", "KVBX" ],
+
+    // stations clients can subscribe to: all known WSR-88D stations plus TDWR stations from the stations_csv
+    // (use `available: Some([..])` to restrict)
+    include_tdwr: true,
+
+    // named station sets clients can switch between (subscriptions of the client are replaced)
+    regions: [
+        ( name: "norcal", stations: [ "KMUX", "KDAX", "KBBX", "KHNX", "KBHX", "KRGX", "KMAX", "KVBX" ] ),
+        ( name: "socal", stations: [ "KVTX", "KSOX", "KNKX", "KEYX", "KVBX", "KHNX", "KYUX", "KESX" ] ),
+        ( name: "pnw", stations: [ "KATX", "KLGX", "KRTX", "KPDT", "KOTX", "KMAX" ] ),
+        ( name: "colorado", stations: [ "KFTG", "KPUX", "KGJX", "KCYS", "TDEN" ] ),
+    ],
+    default_region: Some("norcal"), // initial subscriptions of new clients (otherwise the pre-subscribed stations)
+
+    //--- load bounds (all optional, these are the defaults)
+    max_subscriptions: 20,         // stations per connection
+    max_large_subscriptions: 200,  // stations per "large" (e.g. CONUS) connection ..
+    max_large_connections: 1,      // .. of which we allow this many at a time (0: none)
+    max_active_stations: 200,      // imported stations (pre-subscribed, subscribed and lingering)
+    max_jobs: 4,                   // concurrently processed volumes
+    linger: "15m",                 // import continues for this long after the last subscriber is gone
 
     products: [ BaseReflectivity, CompositeReflectivity ],
     resolution_m: 250.0, // product grid cell size [m] (Level II gate interval). Grid extents are computed from max sweep ranges
@@ -20,19 +41,24 @@ NexradConfig (
     retry_delay: "1m",
 
     keep_volumes: false, // keep downloaded Level II volumes (for analysis of polar data)
-    stations_csv: Some("$ODIN_ROOT/data/odin_nexrad/Weather_Radar_Stations.csv"), // fallback station positions
+    stations_csv: Some("$ODIN_ROOT/data/odin_nexrad/Weather_Radar_Stations.csv"), // TDWR and fallback station positions
 
-    // overview mosaic of all stations (latest time steps), distributed as GeoJSON reflectivity band polygons
+    // mosaics of station regions (connected groups of subscribed stations), distributed as GeoJSON reflectivity
+    // band polygons
     mosaic: Some((
         interval: "2m",        // check for updates since the last mosaic
         max_age: "15m",        // max age of used station time steps relative to the newest one
-        max_mosaics: 12,       // mosaics (overview time steps) we keep per product
+        max_mosaics: 12,       // mosaics (time steps) we keep per region and product
         resolution_m: 1000.0,  // mosaic cell size [m]
         smooth_m: 1500.0,      // gaussian smoothing sigma [m]
         blend_m: 20000.0,      // transition zone between stations and towards the max range of stations [m]
         simplify_m: 250.0,     // polygon simplification tolerance [m]
         min_area_km2: 4.0,     // drop smaller polygons and holes
         levels: [ 10.0, 20.0, 30.0, 40.0, 50.0 ], // lower band bounds [dBZ]
+        region_link_m: 500000.0,  // stations closer than this are in the same region
+        max_regions: 8,           // max number of regions we compute mosaics for (most subscribed first)
+        max_region_stations: 200, // max number of stations of a region we compute mosaics for
+        include_tdwr: false,      // TDWR (C-band) attenuates in heavy precipitation
     )),
 
     wms: (

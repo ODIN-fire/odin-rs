@@ -21,7 +21,8 @@
 //! [`spawn_orbital_actors`] creates and connects the [`OverpassActor`]s and data product actors for a list of
 //! satellites, and [`OrbitalActors::add_services`] adds the respective micro services to a `SpaServiceList`
 
-use std::{collections::VecDeque, sync::Arc, time::Duration, path::{Path,PathBuf}};
+use std::{any::Any, collections::VecDeque, sync::Arc, time::Duration, path::{Path,PathBuf}};
+use bit_set::BitSet;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 
 use odin_build::pkg_cache_dir;
@@ -35,7 +36,7 @@ use odin_common::{
     json_writer::{JsonWritable, JsonWriter}
 };
 use crate::{
-    errors::{OdinOrbitalError, Result},
+    errors::{OdinOrbitalError, Result, op_failed},
     firms::{OliHotspotImporter, ViirsHotspotImporter, FirmsConfig},
     hotspot_service::{HotspotSat, OrbitalHotspotService},
     overpass_actor::{OverpassActor, OverpassActorMsg, OverpassStore, OverpassUpdate},
@@ -83,7 +84,7 @@ pub struct OrbitalHotspotActor <I,A,H>
         H: for <'a> DataAction<Vec<&'a HotspotList>>
 {
     sat_info: Arc<OrbitalSatelliteInfo>,
-    importer: I,
+    importer: Option<I>, // None while a retrieval task owns it (see [`RetrievalDone`])
     scheduler: JobScheduler,
     retrieval_job: Option<JobHandle>,
 
@@ -100,14 +101,14 @@ pub struct OrbitalHotspotActor <I,A,H>
 
 impl <I,A,H> OrbitalHotspotActor <I,A,H>
     where
-        I: HotspotImporter + Send,
+        I: HotspotImporter + Send + 'static,
         A: DataRefAction<HotspotActorData>,
         H: for <'a> DataAction<Vec<&'a HotspotList>>
 {
     pub fn new (sat_info: Arc<OrbitalSatelliteInfo>, importer: I, init_action: A, hotspot_action: H)->Self {
         let data = HotspotActorData { completed: VecDeque::with_capacity( sat_info.max_completed) };
         Self {
-            sat_info, importer, scheduler: JobScheduler::new(), retrieval_job: None,
+            sat_info, importer: Some(importer), scheduler: JobScheduler::new(), retrieval_job: None,
             data, upcoming: VecDeque::new(), last_retrieval: None, initialized: false, cache_dir: pkg_cache_dir!(),
             init_action, hotspot_action
         }
@@ -130,11 +131,16 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
         self.upcoming = msg.upcoming.into();
 
         if !self.initialized {
-            if !self.data.completed.is_empty() {
-                let retrieved = self.importer.import_hotspots( self.sat_info.back_days, &mut self.data.completed).await?;
-                info!("{} got {} initial hotspot lists", self.name(), retrieved.count());
-                save_retrieved_hotspots_to( &self.cache_dir, &retrieved, &self.data.completed)?;
-                self.last_retrieval = Some( datetime::utc_now());
+            self.restore_cached_hotspots();
+
+            // importers that don't import initially process overpasses in scheduled (background) retrievals
+            if let Some(importer) = self.importer.as_mut().filter( |imp| imp.import_initially()) {
+                if !self.data.completed.is_empty() {
+                    let retrieved = importer.import_hotspots( self.sat_info.back_days, &mut self.data.completed).await?;
+                    info!("{} got {} initial hotspot lists", self.name(), retrieved.count());
+                    save_retrieved_hotspots_to( &self.cache_dir, &retrieved, &self.data.completed)?;
+                    self.last_retrieval = Some( datetime::utc_now());
+                }
             }
             self.initialized = true;
             self.init_action.execute( &self.data).await;
@@ -142,6 +148,23 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
 
         self.schedule_next_retrieval( hself);
         Ok(())
+    }
+
+    /// set hotspot lists of completed overpasses without data from our cache dir (if the importer accepts them)
+    fn restore_cached_hotspots (&mut self) {
+        let Some(importer) = self.importer.as_mut() else { return };
+        let mut n_restored = 0;
+        for cop in self.data.completed.iter_mut().filter( |cop| cop.data.is_none()) {
+            match HotspotList::load_from( &self.cache_dir, &cop.overpass) {
+                Ok(Some(hs)) => {
+                    cop.data = Some(hs);
+                    if importer.restore( cop) { n_restored += 1 } else { cop.data = None }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("ignoring cached {} hotspots: {e}", self.sat_info.name)
+            }
+        }
+        if n_restored > 0 { println!("{} restored {n_restored} cached hotspot lists", self.sat_info.name) }
     }
 
     /// process an OverpassActor update
@@ -160,37 +183,38 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
     }
 
     /// when should we try to retrieve hotspots for the last completed overpass (if at all)
-    fn get_next_schedule (&self, now: DateTime<Utc>)->Option<DateTime<Utc>> {
-        if self.importer.covers_previous_overpasses() {
-            self.get_next_overpass_schedule( self.data.completed.back()?, now)
+    fn get_next_schedule (&self, importer: &I, now: DateTime<Utc>)->Option<DateTime<Utc>> {
+        if importer.covers_previous_overpasses() {
+            self.get_next_overpass_schedule( importer, self.data.completed.back()?, now)
         } else { // each overpass is retrieved separately - check all that are not complete yet
-            self.data.completed.iter().filter_map( |co| self.get_next_overpass_schedule( co, now)).min()
+            self.data.completed.iter().filter_map( |co| self.get_next_overpass_schedule( importer, co, now)).min()
         }
     }
 
     /// when should we try to retrieve hotspots for the given completed overpass (if at all)
-    fn get_next_overpass_schedule (&self, cop: &CompletedOverpass<HotspotList>, now: DateTime<Utc>)->Option<DateTime<Utc>> {
-        if self.importer.is_complete( cop) { return None } // we already have (all) data for this overpass
-        if self.importer.last_reported() >= cop.overpass.end { return None } // we got newer data but none for this overpass
+    fn get_next_overpass_schedule (&self, importer: &I, cop: &CompletedOverpass<HotspotList>, now: DateTime<Utc>)->Option<DateTime<Utc>> {
+        if importer.is_complete( cop) { return None } // we already have (all) data for this overpass
+        if importer.last_reported() >= cop.overpass.end { return None } // we got newer data but none for this overpass
 
-        let t_first = self.importer.get_download_schedule( cop.overpass.end);
+        let t_first = importer.get_download_schedule( cop.overpass.end);
         if now < t_first { return Some(t_first) } // first download not yet due
         if self.last_retrieval.map( |t| t < t_first).unwrap_or(true) { return Some(now) } // first download overdue
 
         // retries
-        if now - t_first > self.importer.max_retry_duration() { return None } // give up
-        if self.importer.covers_previous_overpasses() {
+        if now - t_first > importer.max_retry_duration() { return None } // give up
+        if importer.covers_previous_overpasses() {
             if let Some(next) = self.upcoming.front() {
                 if next.end - now < NEXT_OVERPASS_THRESHOLD { return None } // the next retrieval will cover it
             }
         }
-        Some( now + self.importer.retry_interval())
+        Some( now + importer.retry_interval())
     }
 
     fn schedule_next_retrieval (&mut self, hself: ActorHandle<OrbitalHotspotActorMsg>) {
         if let Some(jh) = self.retrieval_job.take() { self.scheduler.abort_job( jh); }
+        let Some(importer) = self.importer.as_ref() else { return }; // retrieval running - re-scheduled when done
 
-        if let Some(t) = self.get_next_schedule( datetime::utc_now()) {
+        if let Some(t) = self.get_next_schedule( importer, datetime::utc_now()) {
             info!("{} scheduled next hotspot retrieval at local {}", self.name(), DateTime::<Local>::from(t));
             match self.scheduler.schedule_at( &t, move |_ctx| {
                 hself.retry_send_msg( 3, Duration::from_secs(10), RetrieveData{}); // retry if queue is full
@@ -201,28 +225,66 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
         }
     }
 
-    async fn retrieve_data (&mut self, hself: ActorHandle<OrbitalHotspotActorMsg>)->Result<()> {
+    /// start a retrieval for incomplete overpasses. Since retrievals can take a long time (e.g. processing Sentinel-2
+    /// tiles) they run in a separate task that owns the importer and a copy of our completed overpasses, so that we can
+    /// still respond to snapshot requests. The task reports back with a [`RetrievalDone`] message
+    fn retrieve_data (&mut self, hself: ActorHandle<OrbitalHotspotActorMsg>)->Result<()> {
         self.retrieval_job = None;
+        let Some(importer) = self.importer.as_ref() else { return Ok(()) }; // already retrieving
 
-        let incomplete = if self.importer.covers_previous_overpasses() {
-            self.data.completed.back().map( |co| !self.importer.is_complete( co)).unwrap_or(false)
+        let incomplete = if importer.covers_previous_overpasses() {
+            self.data.completed.back().map( |co| !importer.is_complete( co)).unwrap_or(false)
         } else {
-            self.data.completed.iter().any( |co| !self.importer.is_complete( co))
+            self.data.completed.iter().any( |co| !importer.is_complete( co))
         };
-        if incomplete {
-            self.last_retrieval = Some( datetime::utc_now());
-            match self.importer.import_hotspots( 1, &mut self.data.completed).await {
-                Ok(retrieved) => {
-                    info!("{} retrieved {} hotspot lists", self.name(), retrieved.count());
-                    save_retrieved_hotspots_to( &self.cache_dir, &retrieved, &self.data.completed)?;
+        if !incomplete {
+            self.schedule_next_retrieval( hself);
+            return Ok(())
+        }
 
-                    let hotspots: Vec<&HotspotList> = retrieved.iter().filter_map( |i| self.data.completed[i].data.as_ref()).collect();
-                    if !hotspots.is_empty() {
-                        self.hotspot_action.execute( hotspots).await;
+        self.last_retrieval = Some( datetime::utc_now());
+        let mut importer = self.importer.take().unwrap();
+        let mut completed = self.data.completed.clone();
+        let task_name = format!("{}-hotspot-retrieval", self.name());
+
+        let res = spawn( &task_name, async move {
+            let res = importer.import_hotspots( 1, &mut completed).await.map_err( |e| e.to_string());
+            let result: Box<dyn Any + Send> = Box::new( RetrievalResult { importer, completed, res });
+            if let Err(e) = hself.send_msg( RetrievalDone(result)).await { error!("failed to report hotspot retrieval: {e}") }
+        });
+        if let Err(e) = res { // the importer is gone, we can't retrieve anymore
+            eprintln!("ERROR: failed to spawn {task_name} task, no further {} hotspot retrievals: {e}", self.name());
+            return Err( e.into())
+        }
+        Ok(())
+    }
+
+    /// merge the hotspot lists of a finished retrieval task, save and broadcast them and schedule the next retrieval
+    async fn retrieval_done (&mut self, msg: RetrievalDone, hself: ActorHandle<OrbitalHotspotActorMsg>)->Result<()> {
+        let result = msg.0.downcast::<RetrievalResult<I>>().map_err( |_| op_failed!("unexpected retrieval result type"))?;
+        let RetrievalResult { importer, completed, res } = *result;
+        self.importer = Some(importer);
+
+        match res {
+            Ok(retrieved) => {
+                // our completed overpasses might have changed while the task was running - match by overpass start
+                let mut merged = BitSet::new();
+                for (i, cop) in completed.into_iter().enumerate() {
+                    if !retrieved.contains(i) { continue }
+                    if let Some(j) = self.data.completed.iter().position( |co| co.overpass.start == cop.overpass.start) {
+                        self.data.completed[j].data = cop.data;
+                        merged.insert(j);
                     }
                 }
-                Err(e) => { error!("failed to retrieve hotspots for {}: {e}", self.name()) }
+                info!("{} retrieved {} hotspot lists", self.name(), merged.count());
+                save_retrieved_hotspots_to( &self.cache_dir, &merged, &self.data.completed)?;
+
+                let hotspots: Vec<&HotspotList> = merged.iter().filter_map( |i| self.data.completed[i].data.as_ref()).collect();
+                if !hotspots.is_empty() {
+                    self.hotspot_action.execute( hotspots).await;
+                }
             }
+            Err(e) => { error!("failed to retrieve hotspots for {}: {e}", self.name()) }
         }
 
         self.schedule_next_retrieval( hself);
@@ -250,11 +312,24 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
 /// external message to request current hotspots
 #[derive(Debug)] pub struct ExecSnapshotAction(pub DynDataRefAction<HotspotActorData>);
 
-define_actor_msg_set! { pub OrbitalHotspotActorMsg = SetOverpasses | AddOverpasses | RetrieveData | ExecSnapshotAction }
+/// internal message from a retrieval task that returns the importer and the retrieved hotspots. The payload is a
+/// type erased [`RetrievalResult`] since actor message sets can't be generic over the importer type
+pub struct RetrievalDone(Box<dyn Any + Send>);
+impl std::fmt::Debug for RetrievalDone {
+    fn fmt (&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result { write!( f, "RetrievalDone") }
+}
+
+struct RetrievalResult<I> {
+    importer: I,
+    completed: VecDeque<CompletedOverpass<HotspotList>>, // the task copy, `res` indices refer to this
+    res: std::result::Result<BitSet,String>,
+}
+
+define_actor_msg_set! { pub OrbitalHotspotActorMsg = SetOverpasses | AddOverpasses | RetrieveData | RetrievalDone | ExecSnapshotAction }
 
 impl_actor! { match msg for Actor<OrbitalHotspotActor<I,A,H>, OrbitalHotspotActorMsg>
     where
-        I: HotspotImporter + Send,
+        I: HotspotImporter + Send + 'static,
         A: DataRefAction<HotspotActorData>,
         H: for <'a> DataAction<Vec<&'a HotspotList>>
     as
@@ -279,7 +354,12 @@ impl_actor! { match msg for Actor<OrbitalHotspotActor<I,A,H>, OrbitalHotspotActo
 
     RetrieveData => cont! {
         let hself = self.hself.clone();
-        if let Err(e) = self.retrieve_data( hself).await { error!("{} hotspot retrieval failed: {e}", self.name()) }
+        if let Err(e) = self.retrieve_data( hself) { error!("{} hotspot retrieval failed: {e}", self.name()) }
+    }
+
+    RetrievalDone => cont! {
+        let hself = self.hself.clone();
+        if let Err(e) = self.retrieval_done( msg, hself).await { error!("{} hotspot retrieval failed: {e}", self.name()) }
     }
 
     _Terminate_ => stop! {

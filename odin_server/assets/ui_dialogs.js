@@ -20,8 +20,12 @@
 //
 //     if (await dialogs.confirm("remove entry?")) { ... }
 //
-// Note this is only meant for dialogs with simple elements (text, text input, buttons). Tooltips and popup menus
+// Note this is only meant for dialogs with simple elements (text, text input, buttons, lists). Tooltips and popup menus
 // of ui.js widgets are not rendered on top of modal dialogs.
+
+// note ui.js also imports this module - the cycle is safe since we only use ui functions when a dialog is shown
+import * as ui from "./ui.js";
+import * as data from "./ui_data.js";
 
 var openDialogs = [];
 
@@ -206,6 +210,102 @@ export async function saveFile (data, filename, opts={}) {
     setTimeout( () => URL.revokeObjectURL(url), 10000); // give the browser time to start the download
 
     return filename;
+}
+
+/// ask for a logical pathname of a file to be stored on the server (this is not a replacement for the native, client
+/// side file dialog - see `saveFile(..)` for that). The dialog shows a tree with the subdirectories of the logical
+/// `root`, which are obtained from the GetPaths endpoint of the server side `service` (`get-paths/<service>/<root>`,
+/// `service` being the MOD_PATH of the SpaService that provides the root, see `odin_server::add_get_paths_route`),
+/// and a text input for the
+/// filename (initialized with `filename`). The filename can have prepended path elements ("a/b/file.txt"), which are
+/// appended to the (optional) tree selection. Clicking on the root label (or Escape in the tree) clears the selection.
+/// Resolves to the root relative logical path ("<selected-dir>/<filename-dirs>/<filename>") or null if cancelled.
+/// `opts.title`, `opts.message` and `opts.rows` (max visible tree rows) are optional
+export async function savePath (service, root, filename="", opts={}) {
+    let contents = [];
+    if (opts.message) contents.push( createMessage( opts.message));
+
+    let error = createError("");
+    error.style.display = "none";
+    let showError = (msg) => { error.textContent = msg || ""; error.style.display = msg ? "" : "none"; };
+
+    let rootLabel = document.createElement("DIV");
+    rootLabel.classList.add("ui_dialog_path_root");
+    rootLabel.textContent = root + "/";
+    rootLabel.title = "click to clear directory selection";
+
+    let treeContainer = document.createElement("DIV");
+    treeContainer.classList.add("ui_dialog_path_tree");
+    let tree = ui.TreeList( null, opts.rows || 12, "100%");
+    treeContainer.appendChild( tree);
+
+    let file = createField( "file", "text", filename || "", "off");
+    let preview = document.createElement("DIV");
+    preview.classList.add("ui_dialog_path_preview");
+
+    contents.push( rootLabel, treeContainer, file.row, preview, error);
+
+    let saveButton = createButton("Save", "ok");
+    let dlg = createDialog( opts.title || "Save Path", contents, [createButton("Cancel", "cancel"), saveButton]);
+
+    let selectedDir = () => { let node = ui.getSelectedTreeNode( tree); return node ? node.data : null; };
+    let result = null;
+    let update = () => {
+        result = joinLogicalPath( selectedDir(), file.input.value);
+        let valid = typeof result === "string";
+        preview.textContent = valid ? `${root}/${result}` : result.error;
+        preview.classList.toggle( "invalid", !valid);
+        saveButton.disabled = !valid;
+    };
+
+    tree.addEventListener( "click", update);
+    tree.addEventListener( "selectionChanged", update);
+    tree.addEventListener( "keydown", (event) => {
+        if (event.key == "Escape") { // only clear the selection, don't cancel the dialog
+            event.preventDefault();
+            ui.clearSelectedListItem( tree);
+            update();
+        }
+    });
+    rootLabel.addEventListener( "click", () => { ui.clearSelectedListItem( tree); update(); });
+    file.input.addEventListener( "input", update);
+    file.input.addEventListener( "keydown", (e) => { if (e.key == "Enter" && !saveButton.disabled) dlg.close("ok"); });
+
+    ui.initializeElement( treeContainer); // ui.js lists need a parent to initialize (wrapper)
+    update();
+
+    let done = runDialog( dlg, file.input); // show it before we have the paths so that the user can already type
+    try {
+        let paths = await getPaths( service, root);
+        ui.setTree( tree, data.ExpandableTreeNode.from( paths, (p) => p, (p) => false, (p) => false, 0)); // only top level dirs shown
+    } catch (e) {
+        showError( `cannot get directories of '${root}': ${e.message}`);
+    }
+
+    return (await done) === "ok" && typeof result === "string" ? result : null;
+}
+
+/// fetch the subdirectory paths ('/' separated, relative to `root`) of a logical root of a server side `service`
+/// (MOD_PATH). Note the service is not URI encoded since route paths contain its literal "::" separators
+export async function getPaths (service, root) {
+    let response = await fetch( `./get-paths/${service}/${encodeURIComponent( root)}`);
+    if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+    return await response.json();
+}
+
+/// combine an (optional) directory and a filename with optional prepended path elements into a normalized logical
+/// path. Returns the path string or `{error: msg}` if the filename is empty or the path is not valid
+export function joinLogicalPath (dir, filename) {
+    let fn = (filename || "").trim();
+    if (!fn || fn.endsWith("/")) return { error: "no filename" };
+
+    let parts = [];
+    for (const s of [dir, fn]) {
+        if (s) parts.push( ...s.split("/").map( p => p.trim()).filter( p => p && p != "."));
+    }
+    if (parts.some( p => p == ".." || p.includes("\\"))) return { error: "invalid path element" };
+
+    return parts.join("/");
 }
 
 //--- internal functions

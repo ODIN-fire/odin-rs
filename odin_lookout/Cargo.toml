@@ -17,6 +17,7 @@ odin_macro = { workspace = true }
 odin_gdal = { workspace = true }
 odin_dem = { workspace = true }
 odin_scrub = { workspace = true }
+odin_image = { workspace = true }
 
 tokio = { workspace = true }
 reqwest = { workspace = true }
@@ -24,6 +25,9 @@ axum = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
+image = { workspace = true }
+regex = { workspace = true }
 uom = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
@@ -36,4 +40,11 @@ lazy_static = { workspace = true }
 odin_build = { workspace = true }
 
 [features]
+default = ["ocr"]
 embedded_resources = []
+## text recognition of image overlays (overlay::read_image_overlay). Requires the models in $ODIN_ROOT/data/odin_image/ocr
+ocr = ["odin_image/ocr"]
+
+[[bin]]
+name = "normalize_files"
+required-features = ["ocr"]

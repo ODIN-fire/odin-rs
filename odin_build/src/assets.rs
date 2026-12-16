@@ -255,7 +255,7 @@ pub fn process_asset (filename: &str, data: Vec<u8>) -> Result<Vec<u8>> {
             }
             "xml"  => process_xml(data),
             "csv"  => process_csv(data),
-            "txt"  => process_txt(data),
+            "txt" | "yaml" | "yml" => process_txt(data),
 
             "jpeg" | "png" | "webp" | "tif" | "mp4" | "mpeg" | "webm" | "weba" => Ok(data),
             "gz"  => Ok(data),
@@ -360,6 +360,7 @@ pub fn get_content_spec (pathname: &str)->ContentSpec {
             "xml"   => return ContentSpec { mime_type: "application/xml",  encoding: default_enc },
             "csv"   => return ContentSpec { mime_type: "text/csv",         encoding: default_enc },
             "txt"   => return ContentSpec { mime_type: "text/plain",       encoding: default_enc },
+            "yaml" | "yml" => return ContentSpec { mime_type: "application/yaml", encoding: default_enc },
 
             // uncompressed asset data types (those have content specific compression)
             "jpeg"  => return ContentSpec { mime_type: "image/jpeg",       encoding: None },

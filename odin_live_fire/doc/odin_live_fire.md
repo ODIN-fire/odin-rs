@@ -13,7 +13,7 @@ It only uses public data sources and includes the following services:
 - [`odin_landfire`](../odin_landfire/odin_landfire.md) landfire.gov seasonal fuel and vegetation data
 - [`odin_nfdrs`](../odin_nfdrs/odin_nfdrs.md) NFDRS fire danger rating system
 - [`odin_elmfire`](../odin_elmfire/odin_elmfire.md) ELMFIRE fire spread simulations
-- [`odin_alertca`](../odin_alertca/odin_alertca.md) [AlertCalifornia](https://alertcalifornia.org/) web cameras
+- [`odin_lookout`](../odin_lookout/odin_lookout.md) [ALERTWest](https://www.alertwest.org/) web cameras (on-demand subscriptions)
 
 It uses the same configuration files as `odin_live` for these services (`landfire.ron`, `lf_2025_conus.ron`,
 `nfdrs.ron`, `openmeteo.ron`, `elmfire.ron`, `sf_bay_area.ron`, `scrub.ron` and `spa_server.ron`). The server is reachable under the

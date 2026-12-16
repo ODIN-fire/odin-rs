@@ -19,6 +19,7 @@ odin_image = { workspace = true, features = ["ocr"] }
 odin_gdal = { workspace = true }
 odin_dem = { workspace = true }
 odin_scrub = { workspace = true }
+odin_lookout = { workspace = true, features = ["ocr"] }
 
 futures = { workspace = true }
 tokio = { workspace = true }

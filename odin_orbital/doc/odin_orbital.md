@@ -223,6 +223,18 @@ for the completed overpasses of a single satellite. It does not compute overpass
 is completed the actor schedules a retrieval at the importer specific download time, retrying every 10 min for up to one
 hour (unless the next overpass is imminent, in which case its retrieval also covers the previous one).
 
+Retrievals run in a separate task that owns the importer and a copy of the completed overpasses (reporting back with an
+internal `RetrievalDone` message), i.e. the actor still serves snapshot requests of new clients while a retrieval is
+running - which can take a long time for importers that process raw data such as Sentinel-2 tiles.
+
+On startup the actor restores hotspot lists from previous runs (the `<sat-id>_<date>_<duration>_hotspots.json` files in
+the cache dir) if the importer accepts them (`HotspotImporter::restore`). The stored lists include the import status
+(`complete`, `progress`) so that importers don't re-process overpasses with complete lists. Lists that were stored
+without status are restored as incomplete. Importers that import all completed overpasses on startup before they
+announce data (`HotspotImporter::import_initially`, e.g. FIRMS) don't restore cached lists, importers that process each
+overpass separately (Sentinel-2/3) announce restored lists right away and process the remaining overpasses in normally
+scheduled retrievals.
+
 The main application pattern is to instantiate `OverpassActor`s and data product actors so that their
 
 - init actions inform a `SpaServer` actor about initial data availability, and
@@ -533,7 +545,9 @@ missing the satellite has no hotspots, which is reported on the console):
 
 - processing of an overpass starts `initial_delay` (2h30m) after its end and is repeated every `poll_interval` (30m)
   until all tiles of the CDSE catalog have been processed or `max_poll_duration` (10h) is exceeded. Older overpasses
-  (e.g. after a restart) and night time overpasses are not processed
+  (e.g. after a restart) and night time overpasses are not processed, but hotspots of previous runs are restored from
+  the cache. Since processed tiles are not cached, incomplete restored lists of overpasses that are still within
+  `max_poll_duration` are re-processed from scratch (the restored list is shown until then)
 - each poll only processes new tile parts (up to `max_jobs` concurrently) and re-publishes the accumulated hotspot list
   of the overpass, i.e. hotspots become available early and are updated as tiles come in
 - detections of overlapping tiles are de-duplicated, detections at locations of previous detections (fire history in
@@ -866,4 +880,6 @@ Static files (ephemeris, gravity models) are only downloaded if they are missing
 refreshed according to their publication cadence. `--force` re-fetches all files, `--dir` stores files in an alternative directory.
 
 When `odin_orbital` is initialized it automatically retrieves the files if there is no ephemeris yet, and it updates them if the last
-update was more than a day ago. This can be suppressed by setting the `ODIN_SKIP_SATKIT_INIT=1` environment variable.
+update was more than a day ago. This can be suppressed by setting the `ODIN_SKIP_SATKIT_INIT=1` environment variable. The time of the
+last update is the modification time of the (empty) `.odin_last_update` file in the satkit data dir (the modification time of the dir
+itself can't be used since satkit creates and removes a write probe file in it when resolving the data dir).

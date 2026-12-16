@@ -35,7 +35,7 @@ export const config = {
     showLatest: true,  // initially show (and follow) the latest time step of the shown stations
     maxAge: 15,        // [min] initial max age of displayed time steps at the time cursor (display panel)
     nearestOnTop: true, // initially put the station closest to the view center on top where stations overlap (display panel)
-    overview: true,    // initially show server mosaics of all stations instead of station layers (avoids loading all WMS layers)
+    overview: true,    // initially show server mosaics of subscribed station regions instead of station layers (avoids loading all WMS layers)
     overviewUrl: "nexrad/mosaic", // where we get the mosaic GeoJSON files from
     // overview band fill colors as [dBZ, css-color] pairs (ascending). A band gets the color of the highest entry that is
     // <= its lower bound (server mosaic `levels`), bands below the first entry use the server default (station layer) color
@@ -47,7 +47,22 @@ export const config = {
         [50, "#ff3030"],
     ],
 
-    // station symbols
+    // station kinds (radar types) of available stations
+    kinds: {
+        nexrad: { symbol: "⚪︎", color: Cesium.Color.fromCssColorString("#00e0ff") }, // WSR-88D (S-band, 460km range)
+        tdwr: { symbol: "◇", color: Cesium.Color.fromCssColorString("#ff9020") },   // Terminal Doppler Weather Radar (C-band, near airports)
+    },
+
+    // map symbols of available (not subscribed) stations ("available stations" panel)
+    catalog: {
+        show: false, // initially show available stations on the map
+        pointSize: 6,
+        outlineColor: Cesium.Color.BLACK,
+        labelFont: "12px sans-serif",
+        labelDC: new Cesium.DistanceDisplayCondition( 0, 2000000),
+    },
+
+    // subscribed station symbols
     station: {
         color: Cesium.Color.fromCssColorString("#ff0000"),
         noDataColor: Cesium.Color.fromCssColorString("#808080"),

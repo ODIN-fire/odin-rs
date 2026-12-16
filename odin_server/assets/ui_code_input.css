@@ -14,6 +14,12 @@ code-input {
     --padding: 2px;
 }
 
+/* placeholder text (shown while the input is empty, not part of the value) */
+code-input textarea::placeholder, textarea.ui_code_input::placeholder {
+    color: var(--code-placeholder-color, var(--disabled-color));
+    opacity: 1;
+}
+
 code-input::selection {
     background-color: var(--text-selection-background);
     color: var(--text-selection-color);

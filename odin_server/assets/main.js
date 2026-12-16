@@ -733,11 +733,22 @@ export class Share {
         return this._sharedItems.get( key) != undefined;
     }
 
-    // this returns a list of SharedItem objects
+    // this returns a list of SharedItem objects with keys matching the provided regex
     getAllMatchingSharedItems (regex) {
         let matching = [];
         for (let sharedItem of this._sharedItems.values()) {
             if (sharedItem.key.match(regex)) matching.push(sharedItem);
+        }
+        matching.sort( (a,b) => a.key.localeCompare(b.key));
+        return matching;
+    }
+
+    getSharedItemsOfTypeName(sharedValueTypeName) {
+        let matching = [];
+        for (let sharedItem of this._sharedItems.values()) {
+            if (sharedItem.value.type === sharedValueTypeName) {
+                matching.push(sharedItem);
+            }
         }
         matching.sort( (a,b) => a.key.localeCompare(b.key));
         return matching;
@@ -838,6 +849,12 @@ export function getSharedItem (key) {
     return main.share.getSharedItem(key);
 }
 
+// valid typenames are GEO_POINT, GEO_RECT etc.
+export function getSharedItemsOfTypeName(sharedValueTypeName) {
+    return main.share.getSharedItemsOfTypeName(sharedValueTypeName);
+}
+
+// this matches shared item keys against the provided regex
 export function getAllMatchingSharedItems (regex) {
     return main.share.getAllMatchingSharedItems(regex);
 }
@@ -856,4 +873,9 @@ export function removeSharedItem (key) {
 
 export function publishCmd (cmd) {
     main.share.publishCmd(cmd);
+}
+
+export function getClass(obj) {
+  if (obj === null || typeof obj !== 'object') return undefined;
+  return Object.getPrototypeOf(obj)?.constructor;
 }

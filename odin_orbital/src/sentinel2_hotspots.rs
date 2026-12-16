@@ -221,4 +221,19 @@ impl HotspotImporter for Sentinel2HotspotImporter {
     }
 
     fn covers_previous_overpasses (&self)->bool { false }
+
+    /// complete cached lists are not processed again. Incomplete ones are shown until they are re-processed (we can't
+    /// restore which tiles were done, i.e. this starts again from scratch if the overpass is still in our poll window)
+    fn restore (&mut self, cop: &CompletedOverpass<HotspotList>)->bool {
+        if let Some(hs) = &cop.data {
+            if hs.complete {
+                let state = self.states.entry( cop.overpass.start).or_default();
+                state.complete = true;
+                state.n_expected = hs.progress.and_then( |(_,n)| n);
+            }
+        }
+        true
+    }
+
+    fn import_initially (&self)->bool { false } // processing L1C tiles can take a long time
 }

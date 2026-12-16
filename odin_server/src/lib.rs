@@ -38,6 +38,7 @@ pub mod delta_edge;
 pub mod access;
 pub mod ui_service;
 pub mod code_service;
+pub mod subscriptions;
 
 pub mod ws_service;
 pub use ws_service::{WsMsg,WsMsgParts};
@@ -203,6 +204,69 @@ pub async fn file_response<P: AsRef<Path>> (path: P, with_content_disposition: b
 
 pub fn server_error (msg: &str) -> impl IntoResponse {
     (AxStatusCode::INTERNAL_SERVER_ERROR, msg.to_string())
+}
+
+/// the '/' separated relative pathnames of all (non-hidden) subdirectories of `dir` up to `max_depth` levels, sorted
+/// so that parents precede their children. Directory symlinks are followed (`max_depth` also guards against cycles).
+/// Used to provide the directory choices of the client side `ui_dialogs.savePath(..)` dialog
+pub fn list_subdirs (dir: &Path, max_depth: usize) -> Vec<String> {
+    fn collect (dir: &Path, prefix: &str, depth: usize, max_depth: usize, list: &mut Vec<String>) {
+        if depth >= max_depth { return }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if !name.starts_with('.') {
+                            let rel_path = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+                            collect( &path, &rel_path, depth+1, max_depth, list);
+                            list.push( rel_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut list = Vec::new();
+    collect( dir, "", 0, max_depth, &mut list);
+    list.sort();
+    list
+}
+
+/// response for a `get-paths/<mod-path>/<root>` request: a JSON array with the subdirectories of the directory that is
+/// mapped to the logical `root` name (see [`list_subdirs`]). Unknown roots are answered with NOT_FOUND. This only
+/// exposes directory names below explicitly mapped roots, never the physical root path itself
+pub fn get_paths_response<'a> (roots: impl IntoIterator<Item=(&'a str,&'a Path)>, root: &str, max_depth: usize) -> Response {
+    if let Some((_,dir)) = roots.into_iter().find( |(name,_)| *name == root) {
+        axum::Json( list_subdirs( dir, max_depth)).into_response()
+    } else {
+        (AxStatusCode::NOT_FOUND, format!("unknown path root: {root}")).into_response()
+    }
+}
+
+/// add the GetPaths route `/<spa>/get-paths/<mod_path>/{root}` that provides the directory choices of client side
+/// `ui_dialogs.savePath(mod_path, root, ..)` dialogs. `mod_path` is the `SpaService::mod_path()` of the calling service,
+/// which keeps routes of different services in the same server apart. `roots` maps logical root names to directories,
+/// clients only see the logical names and the relative subdirectories (up to `max_depth` levels)
+pub fn add_get_paths_route (spa: &mut spa::SpaComponents, mod_path: &str, roots: Vec<(String,PathBuf)>, max_depth: usize) {
+    for (name, dir) in &roots {
+        if !dir.is_dir() { // not fatal (dirs might be created later) but users should know
+            odin_common::report_config_error( format!("{mod_path} path root '{name}' is not a directory: {dir:?}"));
+        }
+    }
+    let mod_path = mod_path.to_string();
+    let roots = std::sync::Arc::new( roots);
+    spa.add_route( move |router, spa_server_state| {
+        router.route( &format!("/{}/get-paths/{}/{{root}}", spa_server_state.name.as_str(), mod_path),
+            axum::routing::get( move |axum::extract::Path(root): axum::extract::Path<String>| {
+                let roots = roots.clone();
+                async move {
+                    let roots = roots.iter().map( |(name,dir)| (name.as_str(), dir.as_path()));
+                    get_paths_response( roots, &root, max_depth)
+                }
+            }))
+    });
 }
 
 // TODO - this should be merged with file_response()

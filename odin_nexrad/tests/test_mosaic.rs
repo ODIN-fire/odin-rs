@@ -23,7 +23,7 @@ use odin_nexrad::{*, product::*, mosaic::*};
 fn t (h: u32, m: u32, s: u32)->DateTime<Utc> { Utc.with_ymd_and_hms( 2026, 11, 18, h, m, s).unwrap() }
 
 fn station (id: &str, lat: f64, lon: f64)->Station {
-    Station { id: id.into(), name: id.into(), latitude: lat, longitude: lon, elevation_m: None }
+    Station { id: id.into(), name: id.into(), kind: RadarKind::Wsr88d, latitude: lat, longitude: lon, elevation_m: None }
 }
 
 /// a reduced station grid with a constant value and 1km cells
@@ -156,8 +156,8 @@ fn test_inputs () {
     assert!( mosaic_inputs( std::iter::empty(), Duration::from_secs(60)).is_empty());
 }
 
-fn mosaic (product: NexradProduct, date: DateTime<Utc>, dir: &std::path::Path)->NexradMosaic {
-    NexradMosaic { product, date, stations: vec![ ("KAAA".into(), date)], path: dir.join( mosaic_file_name( product, &date)),
+fn mosaic (region: &str, product: NexradProduct, date: DateTime<Utc>, dir: &std::path::Path)->NexradMosaic {
+    NexradMosaic { region: region.into(), product, date, stations: vec![ ("KAAA".into(), date)], path: dir.join( mosaic_file_name( region, product, &date)),
                    n_polygons: 0, n_vertices: 0, compute_time: Duration::ZERO }
 }
 
@@ -168,26 +168,37 @@ fn test_store_mosaics () {
     let (bref, cref) = (NexradProduct::BaseReflectivity, NexradProduct::CompositeReflectivity);
     let mut store = NexradStore::new( vec![], &[bref, cref], 12);
 
-    assert!( store.add_mosaic( mosaic( bref, t(12,0,0), dir), 2).removed.is_empty());
-    assert!( store.add_mosaic( mosaic( cref, t(12,0,0), dir), 2).removed.is_empty());
-    assert!( store.add_mosaic( mosaic( bref, t(12,5,0), dir), 2).removed.is_empty());
+    assert!( store.add_mosaic( mosaic( "r1", bref, t(12,0,0), dir), 2).removed.is_empty());
+    assert!( store.add_mosaic( mosaic( "r1", cref, t(12,0,0), dir), 2).removed.is_empty());
+    assert!( store.add_mosaic( mosaic( "r1", bref, t(12,5,0), dir), 2).removed.is_empty());
+    assert!( store.add_mosaic( mosaic( "r2", bref, t(12,1,0), dir), 2).removed.is_empty()); // other region
 
     // same date replaces (not reported as removed)
-    let mut m = mosaic( bref, t(12,5,0), dir);
+    let mut m = mosaic( "r1", bref, t(12,5,0), dir);
     m.stations.push( ("KBBB".into(), t(12,3,0)));
     assert!( store.add_mosaic( m, 2).removed.is_empty());
-    assert_eq!( store.product_mosaics( bref).count(), 2);
-    assert_eq!( store.product_mosaics( bref).last().unwrap().stations.len(), 2);
+    assert_eq!( store.region_mosaics( "r1").filter( |m| m.product == bref).count(), 2);
+    assert_eq!( store.region_mosaics( "r1").filter( |m| m.product == bref).last().unwrap().stations.len(), 2);
 
-    // dropping the oldest one of the same product
-    let update = store.add_mosaic( mosaic( bref, t(12,10,0), dir), 2);
+    // dropping the oldest one of the same region and product
+    let update = store.add_mosaic( mosaic( "r1", bref, t(12,10,0), dir), 2);
     assert_eq!( update.removed.iter().map( |m| m.date).collect::<Vec<_>>(), vec![ t(12,0,0)]);
-    assert_eq!( store.product_mosaics( bref).map( |m| m.date).collect::<Vec<_>>(), vec![ t(12,5,0), t(12,10,0)]);
+    assert_eq!( store.region_mosaics( "r1").filter( |m| m.product == bref).map( |m| m.date).collect::<Vec<_>>(), vec![ t(12,5,0), t(12,10,0)]);
     assert_eq!( store.product_mosaics( cref).count(), 1);
+    assert_eq!( store.region_mosaics( "r2").count(), 1);
 
     let v = update.json_value();
+    assert_eq!( v["region"], "r1");
     assert_eq!( v["removed"][0], t(12,0,0).timestamp_millis());
     assert_eq!( v["date"], t(12,10,0).timestamp_millis());
+
+    // history mosaics older than the kept ones are dropped immediately
+    let update = store.add_mosaic( mosaic( "r1", bref, t(11,0,0), dir), 2);
+    assert_eq!( update.removed.iter().map( |m| m.date).collect::<Vec<_>>(), vec![ t(11,0,0)]);
+
+    // removing regions
+    assert_eq!( store.remove_region_mosaics( "r1").len(), 3);
+    assert_eq!( store.mosaics.len(), 1);
 }
 
 #[test]
@@ -202,15 +213,94 @@ fn test_cached_mosaics () {
                        "geometry": { "type": "MultiPolygon", "coordinates": [[[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,0.0]]]] }}],
         "stations": [{ "id": "KAAA", "date": t(12,0,0).timestamp_millis() }]
     }).to_string();
-    for m in 0..4 { std::fs::write( dir.join( mosaic_file_name( bref, &t(12,m*5,0))), &gj).unwrap(); }
-    std::fs::write( dir.join( mosaic_file_name( bref, &t(13,0,0))), "garbage").unwrap();
+    for m in 0..4 { std::fs::write( dir.join( mosaic_file_name( "r1", bref, &t(12,m*5,0))), &gj).unwrap(); }
+    std::fs::write( dir.join( mosaic_file_name( "r1", bref, &t(13,0,0))), "garbage").unwrap();
+    std::fs::write( dir.join( mosaic_file_name( "rold", bref, &t(12,0,0))), &gj).unwrap(); // region that does not exist anymore
     std::fs::write( dir.join( "bref_mosaic_x.tmp"), "").unwrap();
 
-    let mosaics = load_cached_mosaics( &dir, &[bref], 3);
+    let mosaics = load_cached_mosaics( &dir, &["r1".to_string()], &[bref], 3);
     assert_eq!( mosaics.iter().map( |m| m.date).collect::<Vec<_>>(), vec![ t(12,5,0), t(12,10,0), t(12,15,0)]);
+    assert!( mosaics.iter().all( |m| m.region == "r1"));
     assert_eq!( mosaics[0].stations, vec![ ("KAAA".to_string(), t(12,0,0))]);
     assert_eq!( (mosaics[0].n_polygons, mosaics[0].n_vertices), (1, 4));
-    assert_eq!( std::fs::read_dir( &dir).unwrap().count(), 3); // dropped, unreadable and tmp files are removed
+    assert_eq!( std::fs::read_dir( &dir).unwrap().count(), 3); // dropped, unreadable, old region and tmp files are removed
 
     std::fs::remove_dir_all( &dir).unwrap();
+}
+
+/// the tile station index must not change blend results (compared with a brute force evaluation over all stations)
+#[test]
+fn test_blend_tiles () {
+    let lon_km = |lon0: f64, km: f64| lon0 + km * 1000.0 / (METERS_PER_DEG_LAT * 37f64.to_radians().cos());
+    let stations: Vec<Station> = (0..6).map( |i| station( &format!("K{i:03}"), 35.0 + (i % 2) as f64 * 2.5, lon_km( -122.0, i as f64 * 180.0))).collect();
+    let grids: Vec<Arc<StationGrid>> = stations.iter().enumerate().map( |(i,s)| const_grid( s, 230_000.0, 10.0 + 5.0 * i as f32)).collect();
+    let grid = mosaic_grid( &stations, 2000.0).unwrap();
+
+    let tiled = blend( &grids, &grid, 20_000.0, 5.0);
+    for (i,g) in grids.iter().enumerate() { // each station alone (no tile pruning possible)
+        let single = blend( &grids[i..i+1], &grid, 20_000.0, 5.0);
+        let pc = grid.cell_index( g.latitude, g.longitude).unwrap();
+        assert!( (single[pc] - g.dbz[0]).abs() < 1e-3);
+        assert!( (tiled[pc] - g.dbz[0]).abs() < 1e-3, "station {i}: {} != {}", tiled[pc], g.dbz[0]);
+    }
+
+    let (tiles_x, tiles) = tile_candidates( &grids, &grid);
+    assert!( tiles_x > 1 && tiles.len() > tiles_x);
+    assert!( tiles.iter().any( |c| c.len() < grids.len())); // the index actually prunes
+    assert!( tiles.iter().all( |c| c.len() <= grids.len()));
+}
+
+#[test]
+fn test_regions () {
+    let lon_km = |km: f64| -100.0 + km * 1000.0 / (METERS_PER_DEG_LAT * 37f64.to_radians().cos());
+    // chain A-B-C (300km apart, linked transitively), D isolated (1000km from C)
+    let stations = vec![ station( "KCCC", 37.0, lon_km(600.0)), station( "KAAA", 37.0, lon_km(0.0)),
+                         station( "KDDD", 37.0, lon_km(1600.0)), station( "KBBB", 37.0, lon_km(300.0)) ];
+    let groups = compute_regions( &stations, 500_000.0);
+    let ids: Vec<Vec<&str>> = groups.iter().map( |g| g.iter().map( |s| s.id.as_str()).collect()).collect();
+    assert_eq!( ids, vec![ vec!["KAAA", "KBBB", "KCCC"], vec!["KDDD"]]);
+
+    assert_eq!( compute_regions( &stations, 200_000.0).len(), 4);
+    assert!( compute_regions( &[], 500_000.0).is_empty());
+
+    // stable ids (independent of order) and labels
+    assert_eq!( region_id( &["KAAA","KBBB"]), region_id( &["KAAA","KBBB"]));
+    assert_ne!( region_id( &["KAAA","KBBB"]), region_id( &["KAAA","KBBC"]));
+    assert_ne!( region_id( &["KAA","AKBBB"]), region_id( &["KAAA","KBBB"])); // separator
+
+    let named = vec![ ("west".to_string(), vec!["KCCC".to_string(), "KAAA".to_string(), "KBBB".to_string()]) ];
+    let r = MosaicRegion::new( groups[0].clone(), 1000.0, &named).unwrap();
+    assert_eq!( r.label, "west");
+    assert_eq!( r.id, region_id( &["KAAA","KBBB","KCCC"]));
+    assert!( r.contains( "KBBB") && !r.contains( "KDDD"));
+    assert!( r.grid.width > r.grid.height); // covers the station chain
+
+    let r = MosaicRegion::new( vec![ stations[3].clone(), stations[1].clone()], 1000.0, &named).unwrap();
+    assert_eq!( r.label, "KAAA+1");
+    assert_eq!( r.station_ids(), vec!["KAAA", "KBBB"]);
+}
+
+#[test]
+fn test_history_inputs () {
+    let mk = |id: &str, h: u32, m: u32| NexradEntry::new( std::path::Path::new("/tmp"), id, NexradProduct::BaseReflectivity, t(h,m,0));
+    let a: Vec<NexradEntry> = (0..6).map( |i| mk( "KAAA", 12, i * 5)).collect(); // 12:00 .. 12:25
+    let b: Vec<NexradEntry> = (0..3).map( |i| mk( "KBBB", 12, 3 + i * 10)).collect(); // 12:03, 12:13, 12:23
+    let interval = Duration::from_secs( 5 * 60);
+    let max_age = Duration::from_secs( 15 * 60);
+
+    let sets = history_inputs( &[a.clone(), b.clone()], interval, max_age, 10);
+    let dates: Vec<Vec<(String,u32)>> = sets.iter().map( |s| s.iter().map( |e| (e.station.clone(), e.scan_time.format("%M").to_string().parse().unwrap())).collect()).collect();
+    println!("{dates:?}");
+
+    // oldest first, newest set has the latest entries of both stations
+    assert_eq!( *dates.last().unwrap(), vec![ ("KAAA".to_string(), 25), ("KBBB".to_string(), 23)]);
+    assert!( sets.windows(2).all( |w| w[0] != w[1])); // no duplicate input sets
+    for w in sets.windows(2) { // monotonic in time
+        let max = |s: &Vec<NexradEntry>| s.iter().map( |e| e.scan_time).max().unwrap();
+        assert!( max( &w[0]) < max( &w[1]));
+    }
+
+    let sets = history_inputs( &[a, b], interval, max_age, 2);
+    assert_eq!( sets.len(), 2);
+    assert!( history_inputs( &[], interval, max_age, 10).is_empty());
 }

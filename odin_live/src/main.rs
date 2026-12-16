@@ -32,7 +32,7 @@ use odin_wx::{WxServiceList,WxFileAvailable};
 use odin_wind::{self, WindActor,WindActorMsg, server_subscribe_action, server_update_action, WindService};
 use odin_adsb::{actor::AdsbActor,adsb_service::AdsbService, sbs::SbsConnector};
 use odin_n5::{self, n5_service::N5Service, actor::N5Actor, live_connector::LiveN5Connector};
-use odin_alertca::{self,actor::AlertCaActor, alertca_service::AlertCaService, live_connector::LiveAlertCaConnector, CameraStore, Camera};
+use odin_lookout::{self, actor::LookoutActor, lookout_service::LookoutService};
 use odin_fires::{fire_service::FireService};
 use odin_fems::{self, FemsStore, FemsStation, actor::FemsActor,service::FemsService};
 use odin_landfire::{service::LandfireService,LandfireConfig};
@@ -40,7 +40,7 @@ use odin_elmfire::{self,ElmfireRun, ElmfireService, actor::{ElmfireActor,Elmfire
 use odin_nfdrs::{self, NfdrsActor, NfdrsService};
 use odin_nexrad::{self, NexradConfig, actor::NexradActor, service::{NexradService, NexradWms}};
 use odin_openmeteo::ids::ModelId;
-use odin_common::auth::{AuthConfig, AuthMethod};
+use odin_common::{auth::{AuthConfig, AuthMethod}, report_config_error};
 use odin_server::ServerConfig;
 
 
@@ -119,15 +119,15 @@ run_actor_system!( actor_system => {
         })
     ).await? )?;
 
-    //--- spawn the NEXRAD weather radar importer (station WMS layers and overview mosaics)
+    //--- spawn the NEXRAD weather radar importer (subscribed station WMS layers and region mosaics)
     let nexrad_id = "nexrad";
     let nexrad_config: NexradConfig = odin_nexrad::load_config( "norcal_nexrad.ron")?;
     let nexrad_wms = NexradWms::new( &nexrad_config); // shared between the actor actions and the service
     let hnexrad = spawn_actor!( actor_system, nexrad_id, NexradActor::new(
         nexrad_config,
         odin_nexrad::actor::server_init_action( pre_server.to_actor_handle(), nexrad_id, nexrad_wms.clone()),
-        odin_nexrad::actor::server_update_action( pre_server.to_actor_handle(), nexrad_wms.clone()),
-        odin_nexrad::actor::server_mosaic_action( pre_server.to_actor_handle())
+        odin_nexrad::actor::server_update_action( nexrad_wms.clone()),
+        odin_nexrad::actor::server_send_action( pre_server.to_actor_handle())
     ))?;
     let svc_list = svc_list.add( build_service!( let hnexrad = hnexrad.clone(), let wms = nexrad_wms.clone() => NexradService::new( hnexrad, wms)));
 
@@ -152,17 +152,19 @@ run_actor_system!( actor_system => {
     let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, Some(mosaic_config), &orbital_sat_configs)?;
     let svc_list = orbital_actors.add_services( svc_list);
 
-    //--- spawn AlertCaActor
-    let sender_id = "alertca";
-    let aca_config: odin_alertca::AlertCaConfig = odin_alertca::load_config("sf_bay_area.ron")?;
-    let aca_dem = aca_config.dem.clone(); // for server side viewpoint tracking
-    let haca = spawn_actor!( actor_system, sender_id, AlertCaActor::new(
-        aca_config,
-        LiveAlertCaConnector::new,
-        odin_alertca::actor::server_init_action( pre_server.to_actor_handle(), sender_id),
-        odin_alertca::actor::server_update_action( pre_server.to_actor_handle())
+    //--- spawn LookoutActor (web cameras)
+    let lookout_config: odin_lookout::LookoutConfig = odin_lookout::load_config("lookout.ron")?;
+    if let Some(dem) = &lookout_config.dem && let Err(e) = dem.check() {
+        report_config_error( format!("DEM {dem:?} of lookout.ron not usable (no viewsheds or server side view tracking): {e}"));
+    }
+    let lookout_dem = lookout_config.dem.clone(); // for server side viewpoint tracking and viewsheds
+    let lookout_connectors = odin_lookout::create_connectors( &lookout_config);
+    let hlookout = spawn_actor!( actor_system, "lookout", LookoutActor::new(
+        lookout_config,
+        lookout_connectors,
+        odin_lookout::actor::server_send_action( pre_server.to_actor_handle())
     ))?;
-    let svc_list = svc_list.add( build_service!( let dem = aca_dem.clone() => AlertCaService::new( haca, dem)));
+    let svc_list = svc_list.add( build_service!( let dem = lookout_dem.clone() => LookoutService::new( hlookout, dem)));
 
     //--- spawn the sentinel actor
     #[cfg(feature="sentinel")]
