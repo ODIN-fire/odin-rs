@@ -15,9 +15,9 @@ import { config } from "./odin_orbital_config.js";
 
 import * as main from "../odin_server/main.js";
 import * as util from "../odin_server/ui_util.js";
-import * as data from "../odin_server/ui_data.js";
 import * as ui from "../odin_server/ui.js";
 import * as dialogs from "../odin_server/ui_dialogs.js";
+import * as wnd from "../odin_server/ui_windows.js";
 import * as ws from "../odin_server/ws.js";
 import * as odinCesium from "../odin_cesium/odin_cesium.js";
 
@@ -26,11 +26,12 @@ import * as odinCesium from "../odin_cesium/odin_cesium.js";
 const OVERPASS_MODULE_PATH = "odin_orbital::overpass_service::OrbitalOverpassService";
 const HOTSPOT_MODULE_PATH = "odin_orbital::hotspot_service::OrbitalHotspotService";
 const MOSAIC_MODULE_PATH = "odin_orbital::mosaic_service::OrbitalMosaicService";
+const SNAPSHOT_MODULE_PATH = "odin_orbital::snapshot_service::OrbitalSnapshotService";
 
 ws.addWsHandler( OVERPASS_MODULE_PATH, handleWsMessages);
 ws.addWsHandler( HOTSPOT_MODULE_PATH, handleWsMessages);
 ws.addWsHandler( MOSAIC_MODULE_PATH, handleWsMessages);
-main.addShareHandler( handleShareMessage);
+ws.addWsHandler( SNAPSHOT_MODULE_PATH, handleWsMessages);
 
 var lastInit = undefined; // epoch when we last got initialized through the websocket
 
@@ -60,7 +61,7 @@ var minClusterSize = (config.cluster && config.cluster.minSize) ? config.cluster
 var clusterChoice = undefined;
 
 var areaAsset = undefined;
-var area = undefined;  // bounds (as Rectangle) of on-demand region of interest
+var area = undefined;  // bounds (as Rectangle) of on-demand region of interest <<< TODO: replace, can be either overpass or image
 var areaVertices = [];
 
 var zoomHeight = 20000;
@@ -71,6 +72,15 @@ var hsPointPrimitive = undefined;   // the brightness/frp points
 var hsOutlinePrimitive = undefined; // the surface footprint polyline of a (small) hotspot
 
 var areaInfoText = undefined;
+
+// true color snapshots of Sentinel-2 overpasses (see snapshot section below)
+var snapshotConfig = undefined; // {maxSize, satIds} - set by the server if it supports snapshots
+var snapshotTree = undefined;   // stored snapshots and dataset paths (ui_windows.SnapshotTree)
+var snapshotPaths = { root: "snapshot", maxDepth: 2, paths: [] }; // dataset paths of the server
+var snapshotWindow = undefined; // the (transient) RectSnapshotWindow to enter capture area, dataset path and filename
+var snapshotAreaAsset = undefined;
+var snapshotPosAsset = undefined; // ground position of tracked snapshot image points
+var snapshotAttributesTemplate = undefined;
 
 function resetData () {
     completedEntries.forEach( oe => hideMosaic( oe));
@@ -158,7 +168,7 @@ var satelliteView = initSatelliteView();
 var upcomingView = initUpcomingView();
 var completedView = initPastView();
 var hotspotView = initHotspotView();
-var sharedAreasView = initAreasView();
+initSnapshotView();
 
 
 var dataSource = new Cesium.CustomDataSource("orbital");
@@ -196,13 +206,12 @@ function createWindow() {
     return ui.Window("Orbiting Satellites", "orbital", "./asset/odin_orbital/polar-sat-icon.svg")(
         ui.LayerPanel("orbital"),
         ui.Panel("area", false)(
-            (sharedAreasView = ui.TreeList("orbital.areas", 8, "28rem", setAreaFromSelection)),
-            ui.TextInput("area","orbital.bounds", "20rem", { placeHolder: "enter lat,lon bounds (WSEN order)", changeAction: setAreaFromInput, isFixed: true }),
-            ui.RowContainer()(
-              ui.Button("pick", pickArea),
-              ui.Button("clear", clearArea),
-              ui.Button( "zoom", zoomToArea)
-            ),
+            ui.GeoRectEntryGroup("orbital.bounds", {
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                keySuggestion: "rect/",
+                onChange: (rect) => { if (rect) setArea(rect); else clearArea(); },
+                zoom: zoomToArea
+            }),
             (areaInfoText = ui.VarText("", "orbital.bounds-info"))
         ),
         ui.Panel("satellite overpasses:", true)(
@@ -222,7 +231,7 @@ function createWindow() {
                 ui.ColumnContainer()(
                     ui.List("orbital.past", 6, selectCompleted),
                     ui.RowContainer()(
-                        (clusterChoice = ui.Choice("cluster", "orbital.cluster", selectMinClusterSize, "3.3rem")),
+                        (clusterChoice = ui.Choice("cluster", "orbital.cluster", selectMinClusterSize, "3.8rem")),
                         ui.HorizontalSpacer(2),
                         ui.ListControls("orbital.past",null,null,null,null,clearOrbits)
                     )
@@ -231,6 +240,14 @@ function createWindow() {
         ),
         ui.Panel("hotspots", false)(
             ui.List("orbital.hotspots", 10, null, null, null, zoomToHotspot)
+        ),
+        ui.Panel("snapshots", false)(
+            (snapshotTree = createSnapshotTree()).element,
+            ui.RowContainer("end")(
+                ui.CheckBox("draw hs", toggleDrawSnapshotHotspots, "orbital.snapshot.draw_hs"),
+                ui.HorizontalSpacer(1),
+                ui.Button("capture", openSnapshotWindow)
+            )
         ),
         ui.Panel("display parameters", false)(
             ui.Slider("max age [d]", "orbital.history", setOrbitalHistory),
@@ -263,7 +280,7 @@ function initUpcomingView() {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
             { name: "swt", tip: "show swath/ground track", width: "2rem", attrs: [], map: e => ui.createCheckBox(e.showSwath, toggleShowSwath) },
             { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => satName(e.satId) },
-            ui.listItemSpacerColumn(8),
+            ui.listItemSpacerColumn(9),
             { name: "date", tip: "overpass end date", width: "7rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.end) }        ]);
     }
     return view;
@@ -276,7 +293,7 @@ function initPastView() {
             { name: "swt", tip: "show swath/ground track", width: "2rem", attrs: [], map: e => ui.createCheckBox(e.showSwath, toggleShowSwath) },
             { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => satName(e.satId) },
             { name: "img", tip: "show true color mosaic ('-' if not available (yet))", width: "1.6rem", attrs: [], map: e => e.mosaic ? ui.createCheckBox(e.showMosaic, toggleShowMosaic) : "  -" },
-            { name: "hot", tip: "number of high-confidence / total hotspots", width: "5.5rem", attrs: ["fixed", "alignRight"], map: e => e.stats() },
+            { name: "hot", tip: "number of high-confidence / total hotspots", width: "6.5rem", attrs: ["fixed", "alignRight"], map: e => e.stats() },
             { name: "date", tip: "overpass end date", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.end) }
         ]);
     }
@@ -292,19 +309,6 @@ function initHotspotView() {
             { name: "frp", tip: "hotspot fire radiative power [MW]", width: "4.5rem", attrs: ["fixed", "alignRight"], map: e => util.f_2.format(e.frp) },
             { name: "lon", tip: "longitude", width:  "7rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.lon,4)},
             { name: "lat", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.lat,4)},
-        ]);
-    }
-    return view;
-}
-
-function initAreasView() {
-    let view = ui.getList("orbital.areas");
-    if (view) {
-        ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "west", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.west,3)},
-            { name: "south", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.south,3)},
-            { name: "east", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.east,3)},
-            { name: "north", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.north,3)},
         ]);
     }
     return view;
@@ -414,7 +418,7 @@ function hotspotClassifier (he) {
 }
 
 function initClusterChoice() {
-    let items = clusterSizes.map( n=> ({ label: (n <= 1) ? "all" : `≥${n}`, value: n }));
+    let items = clusterSizes.map( n=> ({ label: (n <= 1) ? "all" : `≥ ${n}`, value: n }));
     let idx = items.findIndex( it=> it.value == minClusterSize);
     if (idx < 0) { idx = 0; minClusterSize = items[0].value; }
     ui.setChoiceItems( clusterChoice, items, idx);
@@ -558,6 +562,16 @@ function handleWsMessages(msgType, msg) {
             handleMosaicsMessage(msg); break;
         case "mosaicUpdate":
             handleMosaicUpdateMessage(msg); break;
+        case "snapshots":
+            handleSnapshotsMessage(msg); break;
+        case "snapshot":
+            snapshotTree.updateEntry(msg); break;
+        case "snapshotRemoved":
+            snapshotTree.removeFile(msg.file); break;
+        case "snapshotPathRemoved":
+            snapshotTree.removePath(msg.path); break;
+        case "paths":
+            handleSnapshotPathsMessage(msg); break;
         default:
             console.log("unknown websock message ", msgType, " ignored");
             break;
@@ -1032,6 +1046,7 @@ function selectCompleted(event) {
     selCompleted = ui.getSelectedListItem(completedView);
     updateHotspots();
     showHotspots();
+    if (snapshotWindow) snapshotWindow.setFilename( snapshotFilenameSuggestion()); // includes satellite and date
 }
 
 function zoomToHotspot(event) {
@@ -1052,7 +1067,6 @@ function toggleShowHistory(event) {
 
 function clearArea() {
     if (area) {
-        ui.setField("orbital.bounds", null);
         area = undefined;
         areaVertices = undefined;
     }
@@ -1066,45 +1080,6 @@ function clearArea() {
     updateAll();
     showHotspots();
     odinCesium.requestRender();
-}
-
-function pickArea(event) { // mouse selection
-    odinCesium.enterGeoRect((rect) => {
-        if (rect) {
-            ui.setField("orbital.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
-            setArea(rect)
-        }
-    });
-}
-
-function setAreaFromInput(event) { // text field input (WSEN)
-    let input = event.target.value;
-    if (input && input.length > 0) {
-        let a = input.split(',');
-        let west = parseFloat(a[0]);
-        let south = parseFloat(a[1]);
-        let east = parseFloat(a[2]);
-        let north = parseFloat(a[3]);
-
-        if (isNaN(west) || isNaN(south) || isNaN(east) || isNaN(north)) {
-            dialogs.alert("invalid input (need west,south,east,north as comma separated degrees");
-        } else {
-            rect = new main.GeoRect( west,south,east,north);
-            setArea(rect)
-        }
-    }
-}
-
-function setAreaFromSelection(event){
-    let sharedItem = ui.getSelectedListItem(sharedAreasView);
-    if (sharedItem) {
-        let rect = sharedItem.value.data;
-        ui.setField("orbital.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
-        setArea( rect);
-
-    } else {
-        clearArea();
-    }
 }
 
 function setArea (rect) {
@@ -1146,7 +1121,7 @@ function setAreaAsset() {
 }
 
 
-function zoomToArea(event) {
+function zoomToArea(area) {
     if (area) {
         let rect = Cesium.Rectangle.fromDegrees( area.west, area.south, area.east, area.north);
         let cameraPos = odinCesium.viewer.camera.getRectangleCameraCoordinates(rect);
@@ -1349,36 +1324,338 @@ function removeImageryLayer (layer) {
     odinCesium.requestRender();
 }
 
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) { // we get that no matter what the share implementation is
-        updateSharedAreas();
+/* #region snapshots ***********************************************************************************************/
 
-    } else if (main.isShareInitialized()) { // otherwise we still get a SHARE_INITIALIZED
-        if (msg.setShared) {
-            let sharedItem = msg.setShared;
-            if (sharedItem.key.match(BBOX_PATTERN)) {
-                updateSharedAreas(); // TODO - don't do a sledge hammer approach (just add/delete items)
-            }
+// true color snapshots of user selected areas of Sentinel-2 overpasses at native (10m) resolution. Snapshots are
+// created and stored on the server (see odin_orbital::snapshot_service) and can be annotated with label rectangles and
+// YAML attributes, e.g. to collect training data for AI models. New snapshots and annotation changes are broadcast to
+// all clients
+
+function snapshotConf () { return config.snapshot || {}; }
+
+// the tree of stored snapshots and dataset paths (see ui_windows.SnapshotTree). Double clicking a snapshot opens a
+// SnapshotImageWindow, double clicking a directory its attributes window (`<dir>/_dir.yaml`)
+function createSnapshotTree() {
+    let sc = snapshotConf();
+    return new wnd.SnapshotTree( "orbital.snapshots", {
+        service: SNAPSHOT_MODULE_PATH,
+        annotationUrl: "./orbital-snapshot-annotation",
+        removeUrl: "./orbital-snapshot-remove",
+        labelsSymbol: sc.labelsSymbol,
+        attributesSymbol: sc.attributesSymbol,
+        dirAttributesTemplate: sc.dirAttributesTemplate,
+        dirAttributesHeight: sc.attributesHeight,
+        describe: (e) => `"${e.file}" (${e.satName} ${util.toLocalMDHMString( e.overpassEnd)})`,
+        createImageWindow: (entry, wopts) => new SnapshotImageWindow( entry, wopts),
+        onChange: () => { if (snapshotWindow) snapshotWindow.update(); } // filename might exist now
+    });
+}
+
+function initSnapshotView() {
+    snapshotTree.setColumns([
+        { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => e.satName },
+        { name: "date", tip: "overpass end date (local)", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.overpassEnd) }
+    ]);
+    loadSnapshotAttributesTemplate();
+}
+
+async function loadSnapshotAttributesTemplate() {
+    let url = snapshotConf().attributesTemplate;
+    if (url) {
+        try {
+            let response = await fetch( url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            snapshotAttributesTemplate = await response.text();
+        } catch (e) {
+            console.warn(`cannot load snapshot attributes template ${url}: ${e}`);
         }
     }
 }
 
-function updateSharedAreas() {
-    let areas = getSharedAreas();
-    let tree = data.ExpandableTreeNode.from( areas, e=>e.key );
-    ui.setTree( sharedAreasView, tree);
+function snapshotName (e) { return e.file.split('/').pop(); }
+
+//--- server messages
+
+// sent by the server for each new connection (only if it supports snapshots)
+function handleSnapshotsMessage (msg) {
+    snapshotConfig = { maxSize: msg.maxSize, satIds: msg.satIds || [] };
+    snapshotTree.setEntries( msg.snapshots);
 }
 
-const BBOX_PATTERN = util.glob2regexp("{bbox/**,**/bbox/**,**/bbox}"); // any pathname with 'bbox' in it
+// dataset paths and directory attribute stamps of the server (sent on connection and broadcast when changed)
+function handleSnapshotPathsMessage (msg) {
+    snapshotPaths = { root: msg.root, maxDepth: msg.maxDepth, paths: msg.paths || [] };
+    snapshotTree.setPaths( msg);
+    if (snapshotWindow) snapshotWindow.setPaths( snapshotPaths.paths, snapshotPaths.maxDepth);
+}
 
-function getSharedAreas() {
-    let areas = [];
-    let items = main.getAllMatchingSharedItems( BBOX_PATTERN);
-    for (let item of items) {
-        if (item.value.type == "GeoRect") {
-            areas.push( item);
+//--- snapshot window (capture area, dataset path and filename)
+
+function openSnapshotWindow (event) {
+    if (!snapshotConfig) return dialogs.alert("this server does not support snapshots", "Snapshot");
+
+    if (snapshotWindow && snapshotWindow.isOpen()) {
+        snapshotWindow.raise();
+    } else {
+        snapshotWindow = new wnd.RectSnapshotWindow( "Capture Snapshot", "orbital.snapshot", {
+            root: snapshotPaths.root,
+            paths: snapshotPaths.paths,
+            maxDepth: snapshotPaths.maxDepth,
+            filename: snapshotFilenameSuggestion(),
+            actionLabel: "capture",
+            action: captureSnapshot,
+            addPath: (path) => wnd.addSnapshotPath( SNAPSHOT_MODULE_PATH, snapshotPaths.root, path),
+            validateFilename: (path, filename) => snapshotTree.hasFile( `${path}/${filename}`) ? "file exists" : null,
+            area: {
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                keySuggestion: "rect/",
+                onChange: (rect) => setSnapshotArea( rect),
+                zoom: zoomToArea
+            },
+            closeAction: () => { snapshotWindow = undefined; },
+            x: event ? event.clientX + 10 : undefined,
+            y: event ? event.clientY - 300 : undefined
+        });
+    }
+}
+
+// `<event>__<overpass-end>__<sat>` following the data file name pattern convention (area name first, then UTC date).
+// The "<event>" placeholder has to be replaced by the user (it is not a valid filename)
+function snapshotFilenameSuggestion () {
+    let oe = selCompleted;
+    if (!oe || !isSnapshotSat( oe.satId)) return "";
+    let d = new Date( oe.end);
+    let p2 = (n) => n.toString().padStart( 2, "0");
+    let date = `${d.getUTCFullYear()}-${p2(d.getUTCMonth()+1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}Z`;
+    return `<event>__${date}__${satName( oe.satId)}`;
+}
+
+function setSnapshotArea (rect) {
+    if (snapshotAreaAsset) {
+        dataSource.entities.remove( snapshotAreaAsset);
+        snapshotAreaAsset = undefined;
+    }
+    if (rect) {
+        snapshotAreaAsset = new Cesium.Entity({
+            polyline: {
+                positions: odinCesium.cartesian3ArrayFromDegreesRect( rect),
+                clampToGround: true,
+                width: 2,
+                material: snapshotConf().areaColor || Cesium.Color.LIME
+            },
+            selectable: false
+        });
+        dataSource.entities.add( snapshotAreaAsset);
+    }
+    setSnapshotInfo( rect);
+    odinCesium.requestRender();
+}
+
+// [width,height] of a GeoRect in meters (max of the north/south edge widths)
+function geoRectSize (r) {
+    let w = Math.max( util.distanceBetweenGeoPos( r.west, r.north, r.east, r.north), util.distanceBetweenGeoPos( r.west, r.south, r.east, r.south));
+    let h = util.distanceBetweenGeoPos( r.west, r.north, r.west, r.south);
+    return [w, h];
+}
+
+function setSnapshotInfo (rect) {
+    if (!snapshotWindow) return;
+    let text = "";
+    if (rect) {
+        let [w, h] = geoRectSize( rect);
+        text = `${util.fmax_1.format(w/1000)} × ${util.fmax_1.format(h/1000)} km`;
+        if (snapshotConfig) text += ` (max ${util.fmax_0.format(snapshotConfig.maxSize/1000)})`;
+    }
+    snapshotWindow.setInfo( text);
+}
+
+//--- capture
+
+function isSnapshotSat (satId) {
+    return snapshotConfig && snapshotConfig.satIds.includes( satId);
+}
+
+// the fraction of the points of `area` (corners and center) that are within the swath of overpass `oe`
+function areaSwathCoverage (oe, area) {
+    let track = oe.track;
+    if (!track || track.length < 2) return undefined;
+
+    let pts = [ [area.west, area.south], [area.west, area.north], [area.east, area.north], [area.east, area.south],
+                [(area.west + area.east)/2, (area.south + area.north)/2] ];
+    let n = 0;
+    for (const [lon, lat] of pts) {
+        if (distanceToTrack( track, Cesium.Cartesian3.fromDegrees( lon, lat)) <= oe.meanSwathWidth) n++;
+    }
+    return n / pts.length;
+}
+
+// min distance [m] of ECEF point p to the polyline of track points
+function distanceToTrack (track, p) {
+    let minDist = Number.MAX_VALUE;
+    for (let i = 1; i < track.length; i++) {
+        let a = track[i-1], b = track[i];
+        let abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+        let apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
+        let ab2 = abx*abx + aby*aby + abz*abz;
+        let t = (ab2 > 0) ? Math.min( 1, Math.max( 0, (apx*abx + apy*aby + apz*abz) / ab2)) : 0;
+        let dx = apx - t*abx, dy = apy - t*aby, dz = apz - t*abz;
+        minDist = Math.min( minDist, Math.sqrt( dx*dx + dy*dy + dz*dz));
+    }
+    return minDist;
+}
+
+// action of the snapshot window: check the (currently) selected overpass and the capture area and send the capture
+// request. The new snapshot is broadcast by the server, errors are only reported to us
+async function captureSnapshot (path, filename, w) {
+    let oe = selCompleted;
+    if (!oe) return dialogs.alert("please select a completed overpass", "Snapshot");
+    if (!isSnapshotSat( oe.satId)) return dialogs.alert(`no true color snapshots for ${satName(oe.satId)}`, "Snapshot");
+    if (!oe.mosaic && !oe.hsList) {  // both are computed from the tiles of the overpass
+        return dialogs.alert(`no tiles available (yet) for the ${satName(oe.satId)} overpass ${util.toLocalMDHMString(oe.end)}`, "Snapshot");
+    }
+
+    let area = w.getArea();
+    if (!area) return dialogs.alert("please select a capture area", "Snapshot");
+    let [aw, ah] = geoRectSize( area);
+    if (aw > snapshotConfig.maxSize || ah > snapshotConfig.maxSize) {
+        return dialogs.alert(`capture area too large (max ${util.fmax_1.format(snapshotConfig.maxSize/1000)} km)`, "Snapshot");
+    }
+
+    let coverage = areaSwathCoverage( oe, area);
+    if (coverage === undefined) return dialogs.alert("overpass track not loaded yet", "Snapshot");
+    if (coverage == 0) return dialogs.alert("capture area is outside of the overpass swath", "Snapshot");
+    if (coverage < 1) {
+        if (!await dialogs.confirm("capture area is only partially within the overpass swath. Capture anyway?", "Snapshot")) return;
+    }
+
+    let req = { overpass: oe.fname, bbox: [area.west, area.south, area.east, area.north], path, filename };
+    w.setInfo( "capturing..");
+    try {
+        let entry = await postJson( "./orbital-snapshot", req);
+        snapshotTree.updateEntry( entry); // don't wait for the broadcast
+        snapshotTree.selectFile( entry.file);
+    } catch (e) {
+        dialogs.alert( `snapshot failed: ${e.message}`, "Snapshot");
+    } finally {
+        setSnapshotInfo( w.getArea());
+    }
+}
+
+async function postJson (url, data) {
+    let response = await fetch( url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+    return await response.json();
+}
+
+//--- snapshot windows
+
+// an AnnotationImageWindow for snapshots with a (toggled) overlay of the overpass hotspot footprints. `wopts` are the
+// window options of the SnapshotTree (rects, attributes, saveAction, closeAction, x, y)
+class SnapshotImageWindow extends wnd.AnnotationImageWindow {
+    constructor (entry, wopts) {
+        let sc = snapshotConf();
+        super( snapshotTitle( entry), null, () => { wopts.closeAction(); trackSnapshotPosition( entry, undefined); },
+            snapshotUrl( entry), "",
+            {
+                trackAction: (pos) => trackSnapshotPosition( entry, pos),
+                trackLabel: "show ground position",
+                rects: wopts.rects,
+                attributes: wopts.attributes,
+                attributesPlaceholder: snapshotAttributesTemplate,
+                attributesHeight: sc.attributesHeight,
+                saveAction: wopts.saveAction,
+            },
+            sc.imageWidth || 800, sc.imageHeight || 700, wopts.x, wopts.y, 0, sc.maxScale || 4.0
+        );
+
+        // the hotspot overlay goes below the label rectangles (so that it does not interfere with labeling)
+        this.hsOverlay = createHotspotOverlay( entry);
+        this.cc.insertBefore( this.hsOverlay, this.overlay);
+        this.showHotspots( ui.isCheckBoxSelected( "orbital.snapshot.draw_hs"));
+    }
+
+    imageRedrawn () {
+        super.imageRedrawn();
+        if (this.hsOverlay) {
+            let r = this.canvasRect();
+            Object.assign( this.hsOverlay.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
         }
     }
 
-    return areas;
+    showHotspots (cond) {
+        this.hsOverlay.style.display = cond ? "block" : "none";
+    }
 }
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// an SVG element with the hotspot footprints in relative image coordinates (scaled with the image)
+function createHotspotOverlay (entry) {
+    let colors = snapshotConf().hotspotColors || ["#00ffff", "#ffa000", "#ffff00"];
+    let svg = document.createElementNS( SVG_NS, "svg");
+    svg.setAttribute( "viewBox", "0 0 1 1");
+    svg.setAttribute( "preserveAspectRatio", "none");
+    Object.assign( svg.style, { position: "absolute", pointerEvents: "none", left: "0px", top: "0px", width: "0px", height: "0px", overflow: "visible" });
+
+    for (const h of (entry.hotspots || [])) {
+        if (h.footprint && h.footprint.length > 2) {
+            let poly = document.createElementNS( SVG_NS, "polygon");
+            poly.setAttribute( "points", h.footprint.map( p => `${p[0]},${p[1]}`).join(" "));
+            poly.setAttribute( "fill", "none");
+            poly.setAttribute( "stroke", colors[h.conf] || colors[colors.length-1]);
+            poly.setAttribute( "stroke-width", "1");
+            poly.setAttribute( "vector-effect", "non-scaling-stroke");
+            svg.appendChild( poly);
+        }
+    }
+    return svg;
+}
+
+function snapshotUrl (entry) { return "./" + entry.url; }
+
+function snapshotTitle (entry) {
+    return `${snapshotName( entry)} (${entry.satName} ${util.toLocalMDHMString( entry.overpassEnd)})`;
+}
+
+function toggleDrawSnapshotHotspots (event) {
+    let cond = ui.isCheckBoxSelected( "orbital.snapshot.draw_hs");
+    snapshotTree.openWindows().forEach( w => w.showHotspots( cond));
+}
+
+// show the ground position of a tracked snapshot image point (pos.x,y are in [-1,1] relative to the image center, y up).
+// Positions are bilinearly interpolated between the geographic image corners, which is accurate to a fraction of a
+// pixel for the max snapshot size
+function trackSnapshotPosition (entry, pos) {
+    if (!pos || !entry.corners) {
+        if (snapshotPosAsset) {
+            snapshotPosAsset.show = false;
+            odinCesium.requestRender();
+        }
+        return;
+    }
+
+    let u = (pos.x + 1) / 2;
+    let v = (1 - pos.y) / 2;
+    let [tl, tr, br, bl] = entry.corners;
+    let lon = (1-u)*(1-v)*tl[0] + u*(1-v)*tr[0] + u*v*br[0] + (1-u)*v*bl[0];
+    let lat = (1-u)*(1-v)*tl[1] + u*(1-v)*tr[1] + u*v*br[1] + (1-u)*v*bl[1];
+
+    if (!snapshotPosAsset) {
+        let clr = snapshotConf().positionColor || Cesium.Color.ORANGERED;
+        snapshotPosAsset = new Cesium.Entity({
+            point: { pixelSize: 8, color: clr, outlineColor: Cesium.Color.BLACK, outlineWidth: 1, heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+                     disableDepthTestDistance: Number.POSITIVE_INFINITY },
+            label: { font: config.font, fillColor: clr, showBackground: true, backgroundColor: Cesium.Color.BLACK.withAlpha(0.5),
+                     horizontalOrigin: Cesium.HorizontalOrigin.LEFT, pixelOffset: new Cesium.Cartesian2( 10, 0),
+                     heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY },
+            selectable: false
+        });
+        dataSource.entities.add( snapshotPosAsset);
+    }
+    snapshotPosAsset.position = Cesium.Cartesian3.fromDegrees( lon, lat);
+    snapshotPosAsset.label.text = `${util.formatFloat(lat,5)}, ${util.formatFloat(lon,5)}`;
+    snapshotPosAsset.show = true;
+    odinCesium.requestRender();
+}
+
+/* #endregion snapshots */

@@ -13,7 +13,6 @@
  */
 
  use thiserror::Error;
- use globset;
  use serde_json;
 
  pub type Result<T> = std::result::Result<T, OdinShareError>;
@@ -21,9 +20,6 @@
  
  #[derive(Error,Debug)]
  pub enum OdinShareError {
-    #[error("Glob error {0}")]
-    GlobError( #[from] globset::Error),
-
     #[error("I/O error {0}")]
     IOError( #[from] std::io::Error),
 
@@ -33,6 +29,21 @@
     #[error("actor error {0}")]
     ActorError( #[from] odin_actor::errors::OdinActorError),
 
+    #[error("database error {0}")]
+    Db( String ),
+
+    #[error("invalid key: {0}")]
+    InvalidKey( String ),
+
+    #[error("invalid value: {0}")]
+    InvalidValue( String ),
+
+    #[error("key exists: {0}")]
+    KeyExists( String ),
+
+    #[error("not found: {0}")]
+    NotFound( String ),
+
     // generic error
     #[error("operation failed: {0}")]
     OpFailed( String ),
@@ -40,4 +51,20 @@
 
 pub fn op_failed (msg: impl ToString)->OdinShareError {
     OdinShareError::OpFailed(msg.to_string())
+}
+impl From<rusqlite::Error> for OdinShareError {
+    fn from (e: rusqlite::Error)->Self { OdinShareError::Db( e.to_string()) }
+}
+
+impl From<tokio_rusqlite::Error<OdinShareError>> for OdinShareError {
+    fn from (e: tokio_rusqlite::Error<OdinShareError>)->Self {
+        match e {
+            tokio_rusqlite::Error::Error(e) => e,
+            e => OdinShareError::Db( e.to_string())
+        }
+    }
+}
+
+impl From<tokio_rusqlite::Error<rusqlite::Error>> for OdinShareError {
+    fn from (e: tokio_rusqlite::Error<rusqlite::Error>)->Self { OdinShareError::Db( e.to_string()) }
 }

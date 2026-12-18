@@ -93,7 +93,7 @@ pub struct MosaicTileSource {
 /// tiles are consistent), then apply a soft knee curve `(1-exp(-k·x))/(1-exp(-k))` that brightens mid-tones and
 /// compresses highlights instead of clipping them, followed by a `toe` exponent that keeps dark areas (water) dark.
 /// Nodata (0) is preserved, valid pixels are mapped to [1..255]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToneCorrection {
     pub dark: [u8;3],
     pub knee: f32,

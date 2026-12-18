@@ -78,6 +78,8 @@ pub mod sentinel2_l1c;
 pub mod biome;
 pub mod sentinel2_fire;
 pub mod sentinel2_hotspots;
+pub mod sentinel2_snapshot;
+pub mod snapshot_service;
 pub mod edge_hotspots;
 pub mod sentinel2_edge;
 pub mod mosaic_actor;

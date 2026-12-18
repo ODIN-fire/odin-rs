@@ -113,9 +113,24 @@ can or have to be provided. The programmatic API includes:
   `moveWindowLeft/Right/Top/Bottom(o)` (animated move to the respective viewport border)
 - stacking order: `raiseWindowToTop(o)`, `topWindow()`, `isTopWindow(w)` (e.g. to only process global keyboard or
   mouse events if the window is on top)
+- global window hotkeys (`Alt`+`X` close, `Alt`+`L/R/T/B/C` move, `Alt`+`N/P` cycle ..) are listed in
+  [Standard Hotkeys](#standard-hotkeys)
 - content: `setWindowTitle(o, title)`, `addWindowContent(o, ce)`, `getWindowContent(o)`, `getWindow(o)` (the window
   that contains the given element)
 - dynamic windows: `createWindow(title, isPermanent, closeAction, icon)` and `addWindow(w)`
+- spotlight windows: `setWindowSpotlight(o, isSpotlight)` (see below)
+
+**Spotlight windows** are transient windows that are created and used by other windows (or modules) to represent a
+task the user is supposed to complete, such as annotating an image or entering a geospatial object. They are not modal
+dialogs - at this point spotlight is only a display attribute, i.e. the user can still switch to other windows and use
+the normal [hotkeys](#standard-hotkeys). `setWindowSpotlight(o, true)` gives a window a distinct (theme specific)
+border, background and title bar (`--window-spotlight-*` and `--titlebar-spotlight-*` theme variables) and puts it
+into its own stacking hierarchy (starting at `--spotlight-z`), i.e. spotlight windows always stay on top of normal
+windows (raising a spotlight window only changes its order among other spotlight windows). Examples are all `ImageWindows`,
+`AttributesWindows` and `SnapshotWindows` of `ui_windows.js` (e.g. the `AnnotationImageWindow` used to label snapshots, see
+[Image and Snapshot Windows](#image-and-snapshot-windows-ui_windowsjs)) and the `Geo*` editor windows of
+`odin_cesium/assets/editor.js` (`PolyEditorWindow`, `RectEditorWindow`, `CircleEditorWindow` that are used to enter
+points, lines, polygons, rectangles and circles on the globe).
 
 
 #### `List`
@@ -214,7 +229,7 @@ set checkboxes that were created by column `map` functions.
 
 **Selection** - `setSelectedListItem(o, item)`, `setSelectedListItemIndex(o, idx)`, `selectFirst/Last/Next/PrevListItem(o)`,
 `clearSelectedListItem(o)`, `getSelectedListItem(o)` and `getSelectedListItemIndex(o)`. Lists also support keyboard
-navigation: arrow up/down move the selection and Escape clears it. `ListControls(listId, first, up, down, last, clear)`
+navigation: arrow up/down move the selection and Escape clears it (see [Standard Hotkeys](#standard-hotkeys)). `ListControls(listId, first, up, down, last, clear)`
 creates a row of buttons for the same operations (the optional function arguments replace the default behavior).
 
 The `List` widget has a rich API that supports many more functions, reflecting that ODIN data is generally dynamic in nature and we
@@ -476,7 +491,7 @@ Entries are composite fields for structured values:
 `TextArea(eid, width, height, opts)` is a multi-line text component. `opts` properties are `changeAction`,
 `isDisabled`, `readonly`, `isFixed` (monospaced font) and `isVResizable`. Content is accessed with
 `setTextAreaContent(o, text)`, `getTextAreaContent(o)` and `clearTextAreaContent(o)`. For source code input with
-syntax highlighting see the `code.js` module (`CodeInput`).
+syntax highlighting see [Code Input](#code-input-ui_code_inputjs) (`CodeInput`).
 
 
 #### `Clock` and `Timer`
@@ -526,6 +541,80 @@ values (e.g. for downloads and processing).
 - `stopAllOtherProcessing(event)`, `isShowing(e)`, `nearestParentWithClass(e, cls)` and `beep(duration, frequency, volume)`
 
 
+### Standard Hotkeys
+
+The following keyboard and mouse shortcuts are hardwired into the UI library, i.e. they are available in all ODIN
+web clients without module specific code. Modules should avoid using these keys for their own global key handlers.
+
+**Global window hotkeys** - these are processed by a `document` key handler and act on the top (most recently raised)
+window. They use physical key codes so that they also work on macOS (where `Option`+letter produces special
+characters) and with non-US keyboard layouts:
+
+| key                | action                                                                          |
+|--------------------|---------------------------------------------------------------------------------|
+| `Alt`+`X`, `Alt`+`E` | close the top window                                                          |
+| `Alt`+`L`          | move the top window to the left viewport border                                 |
+| `Alt`+`R`          | move the top window to the right viewport border                                |
+| `Alt`+`T`          | move the top window to the top viewport border                                  |
+| `Alt`+`B`          | move the top window to the bottom viewport border                               |
+| `Alt`+`C`          | center the top window                                                           |
+| `Alt`+`N`          | cycle windows: push the top window to the bottom of the stack (raises the next) |
+| `Alt`+`P`          | cycle windows backwards: raise the bottom-most window                           |
+| `Alt`+`U`          | clear all list selections in the top window                                     |
+
+`Alt`+click on a window title bar moves the window to the left viewport border.
+
+**Lists** (`List`, `TreeList`) - processed if the list has the keyboard focus (i.e. after clicking into it):
+
+| key                | action                                                                          |
+|--------------------|---------------------------------------------------------------------------------|
+| `↓` / `↑`          | select next / previous item (first / last item if there is no selection)       |
+| `Escape`           | clear the selection                                                             |
+| `>` / `<`          | increase / decrease the number of visible rows                                  |
+| `E` / `C`          | expand / collapse all nodes (`TreeList` only)                                   |
+
+`Alt`+double-click on a cell of an editable column (column `edit` function) starts inline editing, which is
+committed with `Enter` (or by leaving the cell) and cancelled with `Escape`. Clicks on `TreeList` node prefixes
+(expand/collapse symbols) can be modified: `Shift`+click on an expanded node expands all its children,
+`Meta`(`Cmd`)+click on an expanded node collapses all its children, and `Meta`+click on a collapsed node expands its
+whole subtree.
+
+**Popup menus and choices** - the innermost open popup gets the keys before any other handler:
+
+| key                | action                                                                          |
+|--------------------|---------------------------------------------------------------------------------|
+| `↓` / `↑`          | move the highlight to the next / previous enabled item                          |
+| `→`                | open the submenu of the highlighted item                                        |
+| `←`                | close the innermost submenu                                                     |
+| `Enter`            | activate the highlighted item                                                   |
+| `Escape`           | close all open popups                                                           |
+
+**Fields and entries**
+
+- `Enter` in a text input field commits the input (removes the focus, which triggers the `changeAction`)
+- `↑` / `↓` in hour or minute fields of `HMEntry` / `DTGEntry` increment / decrement the value (with wrap-around).
+  The mouse wheel can also be used
+- `Alt`+`Enter` in an empty `CodeInput` turns the (grayed) placeholder template into regular input that can then be
+  edited. This is the default `placeholderKey` of `CodeInput(..)`, which can be set to other key combinations (e.g.
+  `"Ctrl+Enter"`). It is used by all attribute (YAML) inputs of image and attribute windows
+- `Tab` / `Shift`+`Tab` in a `CodeInput` (with the code-input library) indent / unindent the current line or
+  selection, `Escape` followed by `Tab` moves the focus out of the input (see [Code Input](#code-input-ui_code_inputjs))
+
+**Image windows** (`ui_windows.js`, see [Image and Snapshot Windows](#image-and-snapshot-windows-ui_windowsjs))
+
+- `Escape` ends viewpoint tracking mode of image windows that track viewpoints (a click into the image freezes /
+  unfreezes the tracked position)
+- `Delete` or `Backspace` removes the selected label rectangle in label image windows (not while editing text)
+- `Enter` in the path or filename input of a `SnapshotWindow` adds the path / runs the (enabled) snapshot action,
+  `Escape` in its directory tree clears the selection
+- double click on a `SnapshotTree` entry opens the snapshot image window (files) or the attributes window
+  (directories), right click opens the context menu with "remove"
+
+**Modal dialogs** (see below) - `Tab` and `←` / `→` move between buttons, `Enter` activates the focused button (or
+confirms the text input), `Escape` cancels the dialog. In dialogs with directory trees (e.g. `saveFile`) `Escape` only
+clears the tree selection, in `selectShared` `Enter` in the tree selects the highlighted entry. Key events inside dialogs do not reach the global window hotkey handler.
+
+
 ### Modal Dialogs (`ui_dialogs.js`)
 
 The `ui_dialogs.js` module provides themed replacements for the native browser `alert()`, `confirm()` and `prompt()`
@@ -561,3 +650,164 @@ async function removeSelectedEntry (event) {
 
 Dialogs are only meant for simple content (text, text input, buttons) - tooltips and popup menus of `ui.js` widgets
 are not shown on top of modal dialogs.
+
+
+### Image and Snapshot Windows (`ui_windows.js`)
+
+The `ui_windows.js` module provides dynamically created, non-modal windows that are represented by JS objects (as
+opposed to the `ui.Window` constructor function): image windows, attribute windows and the windows and trees to manage
+server side snapshots. Each object has an `element` (the `ui.Window` DOM element) and supports `raise()`, `isOpen()`,
+`title()` and `close(force)`.
+
+```js
+import * as wnd from "../odin_server/ui_windows.js";
+...
+let w = new wnd.ImageWindow( "GOES-18 image", null, ()=>{ imgWindow = undefined }, url, "2026-12-18 10:00 UTC");
+```
+
+**Unsaved changes** - windows with editable data (label rectangles, attributes) implement `isModified()` and
+`setUnmodified()`. Closing a modified window (title bar close button or `close()`) has to be confirmed by the user
+(`close(true)` forces it, `close(..)` resolves to `true` if the window was closed). Reloading or closing the browser
+tab shows the browser "leave page" warning if any of these windows has unsaved changes.
+
+#### `ImageWindow`
+
+`new ImageWindow(title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep, opts)`
+shows an image in a resizable, scrollable window with an optional caption and a control row with a "scale" slider,
+"fit" (scale to window size), "1x" (native image size), "reset" (initial scale and window size) and "⬇" (download
+image). Image windows are [spotlight windows](#window). The image is loaded asynchronously, i.e. the window is shown once the image is loaded. If `opts.showBelow` is
+another (open) image window the new window is placed below it.
+
+- `setImage(newUri, newTitle, newCaption)` - replace the image (e.g. for image sequences) without changing window size,
+  scale and scroll position (unless in "fit" mode). The new image is shown once it is loaded
+- `setCaption(caption)` - add, change or remove the caption
+- `saveData()` - object passed to save actions (`{image}` plus the data of mixins, see below)
+
+Functionality is added by **mixins** (class expressions) that can be combined, e.g.
+`class MyWindow extends wnd.SaveableImg( wnd.LabeledImg( wnd.ImageWindow)) {..}`. Mixins add their controls in the
+order of application (innermost first) and get their parameters from the `opts` object (last constructor argument).
+Subclasses can override the hooks `imageRedrawn()` (re-scaled or new image - update overlays), `imageChanged()` (new
+image loaded) and `windowClosed()` (release document listeners), which always have to call their `super` method.
+`addControls(..elems)` and `addOverlay(elem)` add components to the control row or on top of the image.
+
+- `TrackableImg` - viewpoint tracking (opts `trackAction`, `trackLabel`). Adds a "track viewpoint" checkbox. If checked,
+  the mouse position over the image is shown with crosshair lines and reported as
+  `trackAction({x, y, width, height, isFrozen})` (x,y relative to the image center in [-1,1], y upwards). A click into
+  the image freezes / unfreezes the position, `Escape` ends tracking. `trackAction(undefined)` is called when tracking
+  stops or the mouse leaves the image. Without `trackAction` no tracking controls are added
+- `LabeledImg` - label rectangles, e.g. bounding boxes for YOLO training (opts `rects`). Rectangles have relative image
+  coordinates `{x0, y0, x1, y1, ..}` in [0,1] (origin is the top left corner, other properties such as class ids are
+  preserved) and are shown with their (1-based) number. "add" creates a new rectangle in the center of the visible
+  image area, "del" (or the `Delete` / `Backspace` key after clicking into the window) removes the selected rectangle
+  and "clear" removes all. A click selects a rectangle, dragging its corner handles resizes and dragging its interior
+  moves it. `setRects(rects)` / `getRects()` access the rectangles, which are added as `rects` to the `saveData()`.
+  Colors and number fonts are theme variables (`--label-rect-*`, `--label-number-*`) that can be changed in the UI
+  settings window
+- `SaveableImg` - adds a "save" button that calls the (async) `opts.saveAction(saveData)`. Unless it returns (or
+  resolves to) `false` the saved data becomes the new reference for `isModified()`
+- `AttributedImg` - adds an expandable "attributes" panel with a `CodeInput` underneath the controls (opts `attributes`,
+  `attributesTemplate` (default `"yaml-highlight"`), `attributesLang` (default `"YAML"`), `attributesHeight` (default
+  `"8lh"`) and `attributesPlaceholder`, a grayed template that is turned into input with `Alt`+`Enter`). Accessed with
+  `getAttributes()` / `setAttributes(src)`, added as `attributes` to the `saveData()`
+
+Concrete classes are:
+
+- `ViewPointImageWindow(.., scaleStep, trackAction)` - `TrackableImg`
+- `LabelImageWindow(title, id, closeAction, imgUri, caption, rects, saveAction, ..)` - `LabeledImg` + `SaveableImg`,
+  `saveAction` is called with the rectangles
+- `AnnotationImageWindow(title, id, closeAction, imgUri, caption, opts, ..)` - all mixins (tracking, labels, save and
+  YAML attributes), `opts.saveAction` is called with `{image, rects, attributes}`. This is the window that is used for
+  snapshot annotation
+
+#### `AttributesWindow`
+
+`new AttributesWindow(title, id, closeAction, opts)` is a window to edit text attributes (e.g. YAML descriptions of
+directories) with a `CodeInput` and a "save" button that calls the (async) `opts.saveAction(attributes)`. Other `opts`
+are `attributes` (initial text), `placeholder` (grayed template, `Alt`+`Enter` turns it into input), `template` (default
+`"yaml-highlight"`), `lang` (default `"YAML"`), `width` (default `"36rem"`), `height` (of the input, default `"16lh"`),
+`caption`, `x` and `y`. Like image windows it is a [spotlight window](#window). It supports `getAttributes()`, `setAttributes(src)`, `setCaption(caption)` and `save()`.
+
+#### `SnapshotWindow` and `RectSnapshotWindow`
+
+`new SnapshotWindow(title, id, opts)` is a [spotlight window](#window) to enter the target of a snapshot that is stored on the server as
+`<root>/<dataset-path>/<filename>.*` and to run the snapshot action, which can be repeated (e.g. with different
+filenames). It shows a tree of existing dataset paths, a "new path" input with an "add" button (new paths are added
+below the selected path - click on the root label or press `Escape` in the tree to clear the selection), a filename
+input and the resulting target path. Both inputs only accept canonical paths (`ui.PathInput`). `Enter` in the path
+input adds the path, `Enter` in the filename input runs the action (if enabled). `opts` are:
+
+- `root` - logical name of the server side snapshot dir (default `"snapshot"`)
+- `paths`, `maxDepth` - initial dataset paths and max path depth (default 2)
+- `filename`, `actionLabel` (default `"save"`)
+- `action(path, filename, w)` - the (async) snapshot action, the button is disabled while it runs
+- `addPath(path)` - (async) request to add a dataset path, usually `addSnapshotPath(service, root, path)`
+- `validateFilename(path, filename)` - optional check that returns an error string (e.g. `"file exists"`), which
+  disables the action
+- `closeAction()`, `x`, `y`
+
+Owning modules update the window with `setPaths(paths, maxDepth)` (e.g. from `paths` websocket messages),
+`setFilename(filename)` and `setInfo(text)`. `RectSnapshotWindow` adds a `ui.GeoRectEntryGroup` for the snapshot area
+(`opts.area`), which is required to run the action (`getArea()`, `setArea(rect)`).
+
+#### `SnapshotTree`
+
+`new SnapshotTree(id, opts)` is the client side of stored snapshots: a `TreeList` (`element`) of dataset paths and
+snapshots that opens `AnnotationImageWindows` for snapshots (double click on files) and `AttributesWindows` for
+directory attributes (`<dir>/_dir.yaml`, double click on directories). Its context menu (right click) has a "remove"
+item for snapshots and directories, which has to be confirmed. Directory rows show if there are directory attributes
+and how many of the snapshots below (all levels) are annotated. Owning modules forward the websocket messages of their
+service: `snapshots` → `setEntries(entries)`, `snapshot` → `updateEntry(entry)`, `paths` → `setPaths(msg)`,
+`snapshotRemoved` → `removeFile(file)` and `snapshotPathRemoved` → `removePath(path)`. `setColumns(columns)` adds
+module specific columns for snapshot rows (has to be called after the element is initialized), `hasFile(file)`,
+`selectFile(file)` and `openWindows()` complete the API. `opts` are:
+
+- `service` - `MOD_PATH` of the server side `SpaService` (for directory attribute routes)
+- `annotationUrl`, `removeUrl` - POST urls to store annotations and to remove snapshots or paths
+- `createImageWindow(entry, wopts)` - creates the `AnnotationImageWindow` (or subclass) for `entry`, `wopts` has to be
+  passed on
+- `describe(entry)` - text that identifies a snapshot in confirmation dialogs
+- `rows`, `width`, `labelsSymbol` (default `"◳"`), `attributesSymbol` (default `"✎"`)
+- `dirAttributesTemplate` - url of the placeholder template for directory attributes, `dirAttributesHeight`
+- `onChange()` - called when entries or paths changed (e.g. to update a `SnapshotWindow`)
+
+Since labeling is a group effort, open windows are synchronized with changes of other users: windows without local
+edits are reloaded, windows with unsaved changes show a notice and saving asks if the other changes should be
+overwritten. This uses `postWithStamp(url, body, stamp, what)`, which handles 409 (conflict) responses of the server
+(see `odin_server::store_snapshot_annotation`). Removing snapshots or paths only updates the tree (images are
+invariant, open windows stay open). `addSnapshotPath(service, root, path)` requests a new dataset path (see
+`odin_server::add_snapshot_path_routes`).
+
+
+### Code Input (`ui_code_input.js`)
+
+`ui_code_input.js` provides source code input with syntax highlighting, based on the
+[code-input](https://github.com/WebCoder49/code-input) library that is loaded by the `CodeService` of `odin_server`.
+The module can also be used without that service, in which case code inputs are plain text areas without highlighting
+(`isCodeInputAvailable()` tells which one is used).
+
+```js
+import * as code from "../odin_server/ui_code_input.js";
+...
+code.CodeInput( "mymod.attributes", "yaml-highlight", "YAML", "100%", "12lh", "description: ...")
+```
+
+`CodeInput(eid, template, lang, width, height, placeholder, placeholderKey)` creates the input for one of the
+registered templates:
+
+| template           | language                       | indentation              |
+|--------------------|--------------------------------|--------------------------|
+| `"yaml-highlight"` | YAML                           | 2 spaces, `{}` `[]` pairs |
+| `"json-highlight"` | JSON                           | 4 spaces, `{}` `[]` pairs |
+| `"nml-highlight"`  | Fortran namelists              | 4 spaces                 |
+| `"wkt-highlight"`  | WKT (well known text) geometry | -                        |
+
+`placeholder` is a grayed text that is shown while the input is empty (it is not part of the value), typically a
+template of the respective format. Typing `placeholderKey` (default `"Alt+Enter"`, other examples are `"Ctrl+Enter"` or
+`"Alt+Shift+P"`, modifiers are `Ctrl`, `Shift`, `Alt` and `Meta`/`Cmd`) into the empty input turns the placeholder into
+regular input that can then be edited. With the code-input library `Tab` / `Shift`+`Tab` indent / unindent lines (or
+the selection) and `Enter` keeps the indentation; since `Tab` is used for indentation, `Escape` followed by `Tab` moves
+the focus to the next element.
+
+Content is accessed with `setCode(o, code)`, `getCode(o)` and `clearCode(o)`, the placeholder with
+`setPlaceholder(o, placeholder)`, `getPlaceholder(o)` and `usePlaceholder(o)` (programmatic equivalent of the
+`placeholderKey`).

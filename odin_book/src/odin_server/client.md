@@ -174,7 +174,7 @@ const MOD_PATH = "odin_goesr::goesr_service::GoesrService";   // the name of the
 
 //--- 4. registering JS message handlers
 ws.addWsHandler( MOD_PATH, handleWsMessages);                 // incoming websocket messages for MOD_PATH
-main.addShareHandler( handleShareMessage);                    // if module uses shared data items
+main.watchShared( {key: "**/rect/**"}, handleShareChange); // if module uses shared data items
 main.addSyncHandler( handleSyncMessage);                      // if module supports synchronization commands
 
 //--- 5. data type definitions, module variable initialization
@@ -438,59 +438,101 @@ JS modules using this functionality have to add a respective import:
 ...
 import * as main from "../odin_server/main.js";
 ...
- ...main.getSharedItem(key)...
+ let item = await main.getShared( "incident/czu/origin");
 ```
 
 The shared types are 
 
 - `GeoPoint` and `GeoPoint3` for 2- and 3-dimensional geographic coordinates
 - `GeoLine` and `GeoLineString` for geographic polylines
-- `LineString3` for [ECEF](https://en.wikipedia.org/wiki/Earth-centered,_Earth-fixed_coordinate_system) (xyz) trajectories
+- `GeoPolyline3` for 3-dimensional geographic polylines
 - `GeoRect` for parallel/meridian aligned rectangles of geographic coordinates
 - `GeoPolygon` for general geographic coordinate polygons
-- `GeoCircle` and `GeoCylinder` for geographic circles and cylinders
+- `GeoCircle` and `GeoEllipse` for geographic circles and ellipses
 - `String` for text data
 - `I64` and `F64` for numeric integer and float values
-- `Json` for text data that is supposed to be parsed as [JSON](https://en.wikipedia.org/wiki/JSON), i.e. is a 
-  "catch-all" format for arbitrary objects
+- `Json` as a "catch-all" type for arbitrary [JSON](https://en.wikipedia.org/wiki/JSON) objects
 
 Each of these types has a respective type name constant (e.g. `GEO_LINE`) that can be used to identify the type.
 
-Instances of these types can be shared locally or globally, and are identified through an associated pathname (path elements
-separated by '/'). The basic abstraction for this is the `SharedItem(key,isLocal,value)`. Shared values can be further
-annotated by having a `comment` and an `owner`.
+Values are shared as *items*, which are plain objects `{ key, type, data, comment?, owner?, created, modified, isLocal? }`.
+Keys are pathnames (non-empty path elements separated by '/', e.g. `incident/czu/origin`). Items are either *local*
+(`isLocal: true`), i.e. only shared between the JS modules of the same browser document, or stored in a server side
+store if the application includes a service such as [`odin_share::ShareService`](../odin_share/odin_share.md) (which
+registers itself as the share backend of `main.js`). Local items shadow server items with the same key. Without a share
+backend all items are local.
 
-The abstract storage model for shared items is a general key/value store, i.e. `SharedItems` are identified through their
-respective keys (pathnames). 
+Items are selected with *queries* `{ key, types, bbox }`:
 
-The main API to access shared items is
+- `key` is a glob pattern: `*` and `**` match any sequence (including '/'), `**/` and `/**` also match zero path elements
+  (e.g. `**/rect/**` matches `rect/a` and `incident/czu/rect/b`), `?` a single character, `[..]` character classes and
+  `{a,b}` alternatives
+- `types` is an optional array of accepted type names
+- `bbox` is an optional `{west,south,east,north}` (degrees) area that geographic item values have to intersect
 
-- `getSharedItem (key)` - to get a specific shared item with known key
-- `getAllMatchingSharedItems (regex)` - to get a set of shared items through key patterns
-- `setSharedItem (key, valType, data, isLocal=false, comment=null)` - to create, store and share a value
-- `removeSharedItem(key)` - to purge a shared value from the store
+The API functions are asynchronous (server items have to be retrieved through the websocket):
 
-Changes to the shared item store are broadcasted to registered listeners, i.e. if a JS module needs to know of such
-changes it has to register:
+- `queryShared (query)` - resolves to the array of matching items (ordered by key)
+- `getShared (key)` - resolves to the item with that key (or null)
+- `getSharedChildren (prefix)` - resolves to the child nodes `{name, path, nItems, itemType?}` of a key prefix
+- `watchShared (query, onChange)` - resolves to `{items, unwatch()}`. `onChange` is called with `{op, key, type, item}`
+  objects (`op` is "set" or "remove") for subsequent changes of matching items, or with `{op: "reset", items}` if the
+  matching items had to be re-queried (e.g. after a websocket re-connect)
+- `putSharedItem (key, type, data, {isLocal, comment, overwrite})` - store an item, resolves to `{ok, key, isLocal, error?}`
+- `deleteSharedItem (key, isLocal)` - remove an item, resolves to `{ok, key, removed, error?}`
+
+Modules that need to know about item changes use watches:
 
 ```javascript
+let rects = new Map();
+let watch = await main.watchShared( { key: "**/rect/**", types: [main.GEO_RECT] }, handleShareChange);
+for (let item of watch.items) rects.set( item.key, item);
 ...
-main.addShareHandler( handleShareMessage);
-...
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) {...} 
-    else if (msg.setShared) {...}
-    else if (msg.removeShared) {...}
+function handleShareChange (change) {
+    switch (change.op) {
+        case "set": rects.set( change.key, change.item); break;
+        case "remove": rects.delete( change.key); break;
+        case "reset": rects = new Map( change.items.map( i => [i.key, i])); break;
+    }
 }
 ```
 
+For the common case of entering geographic values `ui.js` provides `GeoRectEntryGroup`, `GeoPointEntryGroup` and
+`GeoPoint3EntryGroup` components (a text field plus buttons to pick, select from shared items, save as shared item, clear
+and zoom), and `ui_dialogs.js` the underlying `selectShared(opts)` and `saveShared(opts)` dialogs. Since those don't depend
+on any rendering module, view related actions (e.g. picking a rectangle on the globe) are provided as callbacks.
+
+Modules that store files permanently on the server (e.g. labeled training images) use a common snapshot storage model:
+files are stored as `$ODIN_ROOT/data/<crate>/snapshot/<dataset-path>/<filename>.*`, with dataset paths of a module
+specific max depth. Paths and filenames are canonical relative paths (`[A-Za-z0-9_-]` names separated by '/'), which are
+entered with `ui.PathInput` fields (input normalization and validation, see `ui.checkCanonicalPath(s, maxDepth)`) and
+checked on the server with `odin_common::fs::is_canonical_rel_path(..)`. Servers register the path routes with
+`odin_server::add_snapshot_path_routes(..)` (list and add dataset paths, broadcast of a `paths` message) and send
+`paths_ws_msg(..)` on new connections. Clients enter snapshot targets through the non-modal `ui_windows.SnapshotWindow`
+(dataset path tree, "add" for new paths, filename input and a module provided action) or `RectSnapshotWindow` (with an
+additional `GeoRectEntryGroup` for the snapshot area). Clients keep a reference to their window to update paths
+(`setPaths(paths, maxDepth)`), the filename suggestion (`setFilename(..)`) and status (`setInfo(..)`).
+
+Stored snapshots are shown with a `ui_windows.SnapshotTree`, to which modules forward the `snapshots`, `snapshot`,
+`paths`, `snapshotRemoved` and `snapshotPathRemoved` messages of their service. The tree shows dataset paths (greyed,
+with directory attributes and annotated/total snapshot counts of all levels below) and snapshot entries (with module
+specific columns), has a context menu to remove snapshots or paths, and opens module provided `AnnotationImageWindow`s
+for snapshots and `AttributesWindow`s for directory attributes (`<dir>/_dir.yaml`, routes are added by
+`add_snapshot_path_routes`, placeholder text from an optional `dirAttributesTemplate` url). Existing snapshots are never
+overwritten by new captures or copies (`odin_server::check_new_snapshot`, 409) - stored snapshots only change through
+stamp checked annotation updates. Concurrent edits by several users are handled with change stamps (modification time of the
+annotation files): clients send the stamp of the version they loaded, the server rejects outdated updates with 409
+(`odin_server::store_snapshot_annotation` / `store_dir_attributes`), in which case `ui_windows.postWithStamp(..)` asks
+the user if the other changes should be overwritten. Open windows without unsaved changes are updated when the stamp
+changes, windows with unsaved changes show a notice.
+
 The sharing mechanism can also be used to synchronize operations such as view changes between users. This is done through
 `addSyncHandler( handleSyncMessage)` registration, respective `handleSyncMessage` handlers implementations and
-`publichCmd(cmd)` calls for relevant state changes. Since those only make sense / have an effect in a context of a
+`publishCmd(cmd)` calls for relevant state changes. Since those only make sense / have an effect in a context of a
 remote service such as `ShareService` please refer to details in [`odin_share`](../odin_share/odin_share.md).
 
 `main.js` also includes a `addShareEditor (dataType, label, editorFunc)` function that can be used by JS modules to 
-register interactove editors for share types such as 'GeoLineString` but this is more of a specialty.
+register interactive editors for share types such as `GeoLineString` but this is more of a specialty.
 
 Apart from providing the basic sharing API and types `main.js` can also be used to define document global data through its
 `exportFunctionToMain(f)` and `exportObjectToMain(o)` functions, which make their arguments globally available in the DOM

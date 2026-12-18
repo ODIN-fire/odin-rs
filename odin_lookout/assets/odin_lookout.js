@@ -34,7 +34,6 @@ const SUBS_KEY = "odin_lookout.subscriptions";   // localStorage key for dynamic
 const UNSUBS_KEY = "odin_lookout.unsubscribed";  // localStorage key for unsubscribed pre-configured cameras
 
 ws.addWsHandler( MOD_PATH, handleWsMessages);
-main.addShareHandler( handleShareMessage);
 
 /* #region types ***************************************************************************************/
 
@@ -270,9 +269,9 @@ var unsubscribed = loadKeySet( UNSUBS_KEY); // keys of pre-configured cameras we
 var cameraView = undefined;
 var selectedCameraEntry = null;
 var dataView = undefined;
+var snapshotTree = undefined; // tree of stored snapshots (`$ODIN_ROOT/data/odin_lookout/snapshot/..`)
 var catalogView = undefined;
 var catalogInfoText = undefined;
-var sharedAreasView = undefined;
 var showCatalogCb = undefined;
 
 var showLatestCb = undefined;
@@ -283,6 +282,8 @@ var latestFovEntry = undefined;
 var area = undefined;        // GeoRect of catalog query area
 var areaAsset = undefined;
 var catalogFilter = () => true;
+var namePattern = undefined;  // glob pattern of the "filter" field (to look up cameras from the whole catalog if there is no area)
+var queriedPattern = undefined; // the namePattern of the last area-less catalog query
 var serverInfo = { maxSubscriptions: undefined, hasDem: false };
 
 const TRACK_WIDTHS = [1, 1.5, 2, 3, 4, 5];
@@ -306,8 +307,8 @@ var catalogDataSource = odinCesium.createDataSource("lookout-catalog", false);
 
 initCameraView();
 initDataView();
+snapshotTree.setColumns();
 initCatalogView();
-initAreasView();
 initLayerParameters();
 
 odinCesium.setEntitySelectionHandler( entitySelection);
@@ -322,11 +323,17 @@ function createIcon() {
     return ui.Icon("./asset/odin_lookout/lookout.svg", (e)=> ui.toggleWindow(e,'lookout'), "lookout cameras");
 }
 
+// initial expanded state of panel `name` (configured in `config.panels`)
+function panelExpanded (name, defaultValue) {
+    let v = config.panels ? config.panels[name] : undefined;
+    return (v === undefined) ? defaultValue : v;
+}
+
 function createWindow() {
     return ui.Window("Lookout Cameras", "lookout", "./asset/odin_lookout/lookout.svg")(
         ui.LayerPanel("lookout"),
 
-        ui.Panel("subscribed cameras", true) (
+        ui.Panel("subscribed cameras", panelExpanded("subscribedCameras", true)) (
             (cameraView = ui.List("lookout.cameras", 10, selectCameraEntry, null, null, zoomToCamera)),
             ui.RowContainer()(
                 ui.Button("release", unsubscribeSelected),
@@ -336,7 +343,7 @@ function createWindow() {
                 ui.Button("release all", unsubscribeAll)
             )
         ),
-        ui.Panel("data", true)(
+        ui.Panel("data", panelExpanded("data", true))(
             (dataView = ui.List( "lookout.data", 8, null, null, null, dataViewDoubleClicked)),
             ui.RowContainer("start")(
                 (showLatestCb = ui.CheckBox("show latest", toggleShowLatest, "lookout.showLatest", false)),
@@ -344,16 +351,19 @@ function createWindow() {
                 (showFovCb = ui.CheckBox("show fov", toggleShowFovMode, "lookout.showFov", false))
             )
         ),
+        ui.Panel("snapshots", panelExpanded("snapshots", false))(
+            (snapshotTree = createSnapshotTree()).element
+        ),
         ui.Panel("available cameras", false, "lookout.catalogPanel",
                  (showCatalogCb = ui.CheckBox("show", toggleShowCatalog, "lookout.showCatalog", false)))(
-            (sharedAreasView = ui.TreeList("lookout.areas", 5, "28rem", setAreaFromSelection)),
-            ui.TextInput("area","lookout.bounds", "20rem", { placeHolder: "enter lat,lon bounds (WSEN order)", changeAction: setAreaFromInput, isFixed: true }),
-            ui.RowContainer()(
-                ui.Button("pick", pickArea),
-                ui.Button("view", setAreaFromView),
-                ui.Button("clear", clearArea),
-                ui.Button("zoom", zoomToArea)
-            ),
+            ui.GeoRectEntryGroup("lookout.bounds", {
+                width: "16rem",
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                extraButtons: [ { label: "view", action: viewRect } ],
+                keySuggestion: "rect/",
+                onChange: (rect) => { if (rect) setArea(rect); else clearArea(); },
+                zoom: zoomToArea
+            }),
             ui.RowContainer()(
                 ui.TextInput("filter", "lookout.filter", "12rem", { placeHolder: "name or key glob pattern", changeAction: catalogFilterChanged }),
                 ui.HorizontalSpacer(0.5),
@@ -904,9 +914,14 @@ function imageTitle (ce, d) {
 
 // label rectangles of images are stored on the server alongside the (cached) image as <img-basename>.txt (YOLO format),
 // attributes as <img-basename>.yaml. Saving an annotation first stores it in the cache (which is broadcast to all
-// clients) and then lets the user copy the image together with its annotation files to a server side dataset
+// clients) and then opens (or raises) the snapshot window through which the user can copy the image together with its
+// annotation files to a server side dataset (`snapshot/<dataset-path>/<filename>.*`). The snapshot window is non-modal
+// and refers to the last saved image, i.e. it can be kept open while annotating several images
 
 var attributesTemplate = undefined; // placeholder text for attributes (loaded from config.annotation.attributesTemplate)
+var snapshotPaths = { root: "snapshot", maxDepth: 2, paths: [] }; // dataset paths of the server ("paths" message)
+var snapshotWindow = undefined; // the SnapshotWindow to copy annotated images to datasets
+var snapshotImage = undefined;  // the image (camera data `image` reference) the snapshot window refers to
 loadAttributesTemplate();
 
 async function loadAttributesTemplate() {
@@ -938,6 +953,11 @@ function imageFileName (image) {
     return image.substring( image.lastIndexOf("/") + 1);
 }
 
+// the file name of an image without source dir and extension
+function imageStem (image) {
+    return imageFileName( imageBasePath( image));
+}
+
 // load existing annotations of camera data `d`. Resolves to { rects, attributes } (undefined if there are none)
 async function loadAnnotations (d) {
     let ann = { rects: undefined, attributes: undefined };
@@ -953,23 +973,10 @@ async function loadAnnotations (d) {
             d.labels ? getText( base + ".txt") : undefined,
             d.attributes ? getText( base + ".yaml") : undefined
         ]);
-        if (labels) ann.rects = parseYoloLabels( labels);
+        if (labels) ann.rects = wnd.parseYoloLabels( labels);
         ann.attributes = attributes;
     }
     return ann;
-}
-
-// YOLO lines "<class> <x-center> <y-center> <width> <height>" (relative coordinates) -> [{x0,y0,x1,y1,cls}]
-function parseYoloLabels (text) {
-    let rects = [];
-    for (const line of text.split("\n")) {
-        let v = line.trim().split(/\s+/).map( Number);
-        if (v.length >= 5 && v.every( Number.isFinite)) {
-            let [cls, cx, cy, w, h] = v;
-            rects.push( { x0: cx - w/2, y0: cy - h/2, x1: cx + w/2, y1: cy + h/2, cls });
-        }
-    }
-    return rects;
 }
 
 async function postJson (url, data) {
@@ -990,18 +997,55 @@ async function saveAnnotation (ce, d, data) {
         return false; // window keeps its modified state
     }
 
-    let path = await dialogs.savePath( MOD_PATH, config.annotation.datasetsRoot, imageFileName( d.image), {
-        title: "Copy to Dataset",
-        message: "copy image with labels/attributes to dataset (cancel to only keep annotation in cache)"
-    });
-    if (path) {
-        try {
-            let res = await postJson( "./lookout-dataset", { image: d.image, path });
-            console.log("copied annotated image to dataset: ", res.path);
-        } catch (e) {
-            dialogs.alert( `failed to copy to dataset: ${e.message}`);
-        }
+    showSnapshotWindow( d.image);
+}
+
+//--- snapshot window (copy annotated images to datasets)
+
+// open or raise the snapshot window for `image`. Without copying the annotation is only kept in the cache
+function showSnapshotWindow (image) {
+    snapshotImage = image;
+    let filename = imageStem( image);
+
+    if (snapshotWindow && snapshotWindow.isOpen()) {
+        snapshotWindow.setFilename( filename);
+        snapshotWindow.raise();
+    } else {
+        snapshotWindow = new wnd.SnapshotWindow( "Copy to Dataset", "lookout.snapshot", {
+            root: snapshotPaths.root,
+            paths: snapshotPaths.paths,
+            maxDepth: snapshotPaths.maxDepth,
+            filename,
+            actionLabel: "copy",
+            action: copySnapshot,
+            addPath: (path) => wnd.addSnapshotPath( MOD_PATH, snapshotPaths.root, path),
+            validateFilename: (path, filename) => snapshotTree.hasFile( `${path}/${filename}`) ? "file exists" : null,
+            closeAction: () => { snapshotWindow = undefined; }
+        });
     }
+    snapshotWindow.setInfo( `image: ${imageFileName( image)}`);
+}
+
+// action of the snapshot window: copy the image with its annotation files. Existing snapshots are never replaced (other
+// users might have annotated them), the server rejects them with 409
+async function copySnapshot (path, filename, w) {
+    if (!snapshotImage) return;
+    try {
+        let entry = await postJson( "./lookout-snapshot", { image: snapshotImage, path, filename });
+        console.log("copied annotated image to dataset: ", entry.file);
+        snapshotTree.updateEntry( entry); // don't wait for the broadcast
+        snapshotTree.selectFile( entry.file);
+        w.setInfo( `copied ${imageFileName( snapshotImage)}`);
+    } catch (e) {
+        dialogs.alert( `failed to copy to dataset: ${e.message}`, "Copy to Dataset");
+    }
+}
+
+// dataset paths of the server (sent on connection and when paths are added)
+function handlePathsMsg (msg) {
+    snapshotPaths = { root: msg.root, maxDepth: msg.maxDepth, paths: msg.paths || [] };
+    snapshotTree.setPaths( msg);
+    if (snapshotWindow) snapshotWindow.setPaths( snapshotPaths.paths, snapshotPaths.maxDepth);
 }
 
 // update annotation status of all camera data with `image`
@@ -1025,6 +1069,41 @@ function handleAnnotationMsg (msg) {
 }
 
 /* #endregion annotations */
+
+/* #region stored snapshots *****************************************************************************/
+
+// the "snapshots" panel shows the tree of dataset paths and stored snapshot images (`$ODIN_ROOT/data/odin_lookout/
+// snapshot/<dataset-path>/<filename>.*`), see `ui_windows.SnapshotTree`. Double clicking a snapshot opens an
+// AnnotationImageWindow on it (saving changes the annotation files of the stored snapshot, not the cache), double
+// clicking a directory opens its attributes window (`<dir>/_dir.yaml`). Snapshots and dataset paths can be removed
+// with the context menu of the tree
+
+function createSnapshotTree() {
+    return new wnd.SnapshotTree( "lookout.snapshots", {
+        service: MOD_PATH,
+        rows: config.snapshotRows || 8,
+        annotationUrl: "./lookout-snapshot-annotation",
+        removeUrl: "./lookout-snapshot-remove",
+        labelsSymbol: config.annotation.labelsSymbol,
+        attributesSymbol: config.annotation.attributesSymbol,
+        dirAttributesTemplate: config.annotation.dirAttributesTemplate,
+        dirAttributesHeight: config.annotation.attributesHeight,
+        onChange: () => { if (snapshotWindow) snapshotWindow.update(); }, // filename might exist now
+        createImageWindow: (entry, wopts) => new wnd.AnnotationImageWindow( // no viewpoint tracking (no camera info)
+            entry.file, null, wopts.closeAction, "./" + entry.url, "",
+            {
+                rects: wopts.rects,
+                attributes: wopts.attributes,
+                attributesPlaceholder: attributesTemplate,
+                attributesHeight: config.annotation.attributesHeight,
+                saveAction: wopts.saveAction
+            },
+            config.imageWidth, config.imageHeight, wopts.x, wopts.y
+        )
+    });
+}
+
+/* #endregion stored snapshots */
 
 function isShowFov() {
     return ui.isCheckBoxSelected( showFovCb);
@@ -1182,18 +1261,6 @@ function initCatalogView() {
     }
 }
 
-function initAreasView() {
-    let view = ui.getList("lookout.areas");
-    if (view) {
-        ui.setListItemDisplayColumns(view, ["fit", "header"], [
-            { name: "west", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.west,3)},
-            { name: "south", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.south,3)},
-            { name: "east", tip: "longitude", width:  "5.5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.east,3)},
-            { name: "north", tip: "latitude", width:  "5rem", attrs: ["fixed", "alignRight"], map: e => util.formatFloat(e.value.data.north,3)},
-        ]);
-    }
-}
-
 function isShowCatalog() {
     return ui.isCheckBoxSelected( showCatalogCb);
 }
@@ -1202,12 +1269,9 @@ function toggleShowCatalog (event) {
     if (event) event.stopPropagation(); // the checkbox is in the panel header - don't also expand/collapse the panel
     if (isShowCatalog()) {
         catalogDataSource.show = cameraDataSource.show;
-        if (area) {
-            queryCatalog();
-        } else {
-            ui.setVarText( catalogInfoText, "select area to query available cameras");
-        }
+        queryCatalog();
     } else {
+        queriedPattern = undefined;
         ws.sendWsMessage( MOD_PATH, "unwatchCameras", {});
         catalog.clear();
         catalogTotal = 0;
@@ -1217,12 +1281,27 @@ function toggleShowCatalog (event) {
     }
 }
 
-// query (and watch for changes of) available cameras in the current area. We always need an area since the global
-// catalog can contain many thousands of cameras
+// query (and watch for changes of) available cameras in the current area. Without area we look up the cameras of the
+// whole catalog that match the name/key pattern of the "filter" field. We don't query without area and pattern since
+// the global catalog can contain many thousands of cameras
 function queryCatalog() {
-    if (area && isShowCatalog()) {
+    if (!isShowCatalog()) return;
+
+    if (area) {
+        queriedPattern = undefined;
         ui.setVarText( catalogInfoText, "querying..");
         ws.sendWsMessage( MOD_PATH, "queryCameras", { bbox: area, watch: true });
+    } else if (namePattern) {
+        queriedPattern = namePattern;
+        ui.setVarText( catalogInfoText, "querying..");
+        ws.sendWsMessage( MOD_PATH, "queryCameras", { pattern: namePattern, watch: true });
+    } else {
+        queriedPattern = undefined;
+        ws.sendWsMessage( MOD_PATH, "unwatchCameras", {});
+        catalog.clear();
+        catalogTotal = 0;
+        refreshCatalogDisplay();
+        ui.setVarText( catalogInfoText, "select area or enter name filter");
     }
 }
 
@@ -1253,7 +1332,7 @@ function refreshCatalogDisplay() {
     if (sel && catalog.has( sel.key)) ui.setSelectedListItem( catalogView, catalog.get( sel.key));
 
     let shown = Math.min( list.length, config.catalog.maxListed);
-    let info = (catalog.size > 0 || catalogTotal > 0) ? `${shown} of ${list.length} matching, ${catalogTotal} in area` : "";
+    let info = (catalog.size > 0 || catalogTotal > 0) ? `${shown} of ${list.length} matching, ${catalogTotal} ${area ? "in area" : "with name"}` : "";
     if (catalogTotal > catalog.size) info += ` (query limited to ${catalog.size})`;
     ui.setVarText( catalogInfoText, info);
 
@@ -1355,12 +1434,22 @@ function zoomToCatalogInfo (event) {
     }
 }
 
-//--- catalog filter (glob pattern on name and key, camera types, online status)
+//--- catalog filter (glob pattern on name and key, camera types, online status). With an area this filters the
+// cameras of the area query, without area the pattern is used to look up cameras from the whole catalog
 
 function catalogFilterChanged (event) {
     let pattern = ui.getFieldValue( ui.getField("lookout.filter"));
-    let re = (pattern && pattern.trim().length > 0 && pattern.trim() != "*") ? util.glob2regexp( "*" + pattern.trim() + "*") : undefined;
-    if (re) re = new RegExp( re.source, "i"); // case insensitive
+    pattern = pattern ? pattern.trim() : "";
+    namePattern = (pattern.length > 0 && pattern != "*") ? "*" + pattern + "*" : undefined; // substring match
+    let re = undefined;
+    if (namePattern) {
+        try {
+            re = new RegExp( util.glob2regexp( namePattern).source, "i"); // case insensitive
+        } catch (e) {
+            ui.setVarText( catalogInfoText, `invalid filter pattern '${pattern}'`);
+            return; // keep the current filter and catalog
+        }
+    }
 
     let ptz = ui.isCheckBoxSelected( ui.getCheckBox("lookout.filter.ptz"));
     let stat = ui.isCheckBoxSelected( ui.getCheckBox("lookout.filter.static"));
@@ -1374,61 +1463,41 @@ function catalogFilterChanged (event) {
         if (onlineOnly && !c.online) return false;
         return !re || re.test( c.name) || re.test( c.key);
     };
-    refreshCatalogDisplay();
+
+    if (!area && namePattern != queriedPattern) { // name lookup from whole catalog
+        if (namePattern && !isShowCatalog()) { // like setting an area this implies we want to see available cameras
+            ui.setCheckBox( showCatalogCb, true);
+            catalogDataSource.show = cameraDataSource.show;
+        }
+        queryCatalog();
+    } else {
+        refreshCatalogDisplay();
+    }
 }
 
 //--- area selection (interactive, from text input, current view or shared GeoRect items)
 
 function clearArea() {
     area = undefined;
-    ui.setField("lookout.bounds", null);
     if (areaAsset) {
         odinCesium.removeEntity(areaAsset);
         areaAsset = undefined;
     }
-    if (isShowCatalog()) ws.sendWsMessage( MOD_PATH, "unwatchCameras", {});
     catalog.clear();
     catalogTotal = 0;
     refreshCatalogDisplay();
+    queryCatalog(); // name lookup if there is a filter pattern, otherwise just unwatch
 }
 
-function pickArea (event) {
-    odinCesium.enterGeoRect( (rect) => {
-        if (rect) setArea( rect);
-    });
-}
-
-function setAreaFromView (event) {
+// the GeoRect of the current view (if the globe is visible)
+function viewRect () {
     let r = odinCesium.viewer.camera.computeViewRectangle( odinCesium.viewer.scene.globe.ellipsoid);
-    if (r) {
-        setArea( new main.GeoRect( util.toDegrees(r.west), util.toDegrees(r.south), util.toDegrees(r.east), util.toDegrees(r.north)));
-    }
-}
-
-function setAreaFromInput (event) {
-    let input = event.target.value;
-    if (input && input.length > 0) {
-        let a = input.split(',').map( s => parseFloat(s));
-        if (a.length != 4 || a.some( isNaN)) {
-            dialogs.alert("invalid input (need west,south,east,north as comma separated degrees)");
-        } else {
-            setArea( new main.GeoRect( a[0], a[1], a[2], a[3]));
-        }
-    }
-}
-
-function setAreaFromSelection (event) {
-    let sharedItem = ui.getSelectedListItem( sharedAreasView);
-    if (sharedItem) {
-        setArea( sharedItem.value.data);
-    } else {
-        clearArea();
-    }
+    return r ? new main.GeoRect( util.toDegrees(r.west), util.toDegrees(r.south), util.toDegrees(r.east), util.toDegrees(r.north)) : null;
 }
 
 function setArea (rect) {
     area = { west: rect.west, south: rect.south, east: rect.east, north: rect.north };
-    ui.setField("lookout.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
+    ui.setGeoEntryValue("lookout.bounds", area); // in case it was set programmatically
 
     if (areaAsset) odinCesium.removeEntity(areaAsset);
     areaAsset = new Cesium.Entity({
@@ -1449,26 +1518,11 @@ function setArea (rect) {
     queryCatalog();
 }
 
-function zoomToArea (event) {
+function zoomToArea (area) {
     if (area) {
         let rect = Cesium.Rectangle.fromDegrees( area.west, area.south, area.east, area.north);
         odinCesium.zoomTo( odinCesium.viewer.camera.getRectangleCameraCoordinates(rect));
     }
-}
-
-const BBOX_PATTERN = util.glob2regexp("{bbox/**,**/bbox/**,**/bbox}"); // any pathname with 'bbox' in it
-
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) {
-        updateSharedAreas();
-    } else if (main.isShareInitialized()) {
-        if (msg.setShared && msg.setShared.key.match(BBOX_PATTERN)) updateSharedAreas();
-    }
-}
-
-function updateSharedAreas() {
-    let areas = main.getAllMatchingSharedItems( BBOX_PATTERN).filter( item => item.value.type == "GeoRect");
-    ui.setTree( sharedAreasView, data.ExpandableTreeNode.from( areas, e=>e.key));
 }
 
 /* #endregion available cameras (catalog) */
@@ -1484,6 +1538,11 @@ function handleWsMessages(msgType, msg) {
         case "catalogChanges": handleCatalogChangesMsg(msg); break;
         case "viewshed": handleViewshedMsg(msg); break;
         case "annotation": handleAnnotationMsg(msg); break;
+        case "paths": handlePathsMsg(msg); break;
+        case "snapshots": snapshotTree.setEntries(msg.snapshots); break;
+        case "snapshot": snapshotTree.updateEntry(msg); break;
+        case "snapshotRemoved": snapshotTree.removeFile(msg.file); break;
+        case "snapshotPathRemoved": snapshotTree.removePath(msg.path); break;
         case "error": handleErrorMsg(msg); break;
     }
 }

@@ -1,391 +1,106 @@
 /*
- * Copyright © 2024, United States Government, as represented by the Administrator of
- * the National Aeronautics and Space Administration. All rights reserved.
+ * Copyright 2026 Peter Mehlitz
  *
- * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License. You may obtain a copy
- * of the License at http://www.apache.org/licenses/LICENSE-2.0.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
  *
- * Unless required by applicable law or agreed to in writing, software distributed under
- * the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
- * either express or implied. See the License for the specific language governing permissions
- * and limitations under the License.
+ *    http://apache.org
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
-#![allow(unused)]
 
-//! the share_service module implements storage, update and distribution of typed data items and of selected user
-//! interactions across all micro-services of an application. Keeping with the general philosophy of odin-rs
-//! shareable items are statically typed
+//! [`SpaService`] that gives browser clients query based access to a [`SharedStore`], and that manages user roles
+//! with their published messages.
+//!
+//! There is no initial bulk transfer of items. Clients request what they need:
+//!
+//! | client → server                                         | server → client                                   |
+//! |---------------------------------------------------------|---------------------------------------------------|
+//! | `queryShared {id, query}`                               | `queryResult {id, items}`                         |
+//! | `childrenShared {id, prefix}`                           | `childrenResult {id, prefix, nodes}`              |
+//! | `watchShared {id, query}`                               | `queryResult {id, items}`, then `sharedChanged`   |
+//! | `unwatchShared {id}`                                    |                                                   |
+//! | `setShared {id?, key, type, data, comment?, overwrite?}`| `setResult {id, key, ok, error?}`                 |
+//! | `removeShared {id?, key}`                               | `removeResult {id, key, ok, removed, error?}`     |
+//!
+//! Watches push `sharedChanged {ids, op, key, type, item?}` messages for all store changes that match their query
+//! (including changes made by server components or external tools), and `watchReset {ids}` if changes were lost (clients
+//! should re-query). Failed requests are answered with `requestFailed {id, error}`.
+//!
+//! Item owners are set by the server (the name of the authenticated user, if the server uses authentication). Items
+//! that have an owner can only be modified or removed by the same user.
+//!
+//! Role messages (`requestRole`, `publishMsg`, ..) are the same as before. Published messages are appended to daily
+//! text log files (`messages-<date>.txt`).
 
-// TODO - this should be compatible with a potential future implementation of RACE/SHARE
-// https://nasarace.github.io/race/design/share.html which supports data distribution of tabular data within
-// network nodes with a tree topology
-
-use std::{any::type_name, collections::HashMap, fmt::Debug, fs::{self,File}, io::BufReader, net::SocketAddr, ops::Index, path::{Path, PathBuf}, sync::Arc};
-use serde::{Serialize,Deserialize};
-use serde_json::{Value as JsonValue, json};
-use axum::{
-    http::StatusCode,
-    routing::{Router,get},
-    response::{Response,IntoResponse}
-};
-use bytes::Bytes;
-use odin_cesium::CesiumService;
-use odin_server::{ errors::op_failed, prelude::*};
+use std::{collections::HashMap, fs::{self, OpenOptions}, io::Write, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use serde::{Serialize, Deserialize};
+use serde_json::{json, Value as JsonValue};
 use async_trait::async_trait;
+use tokio::{sync::{broadcast::error::RecvError, mpsc}, task::JoinHandle};
+use chrono::Utc;
+use odin_build::pkg_data_dir;
 use odin_actor::prelude::*;
-use odin_build::{pkg_data_dir, prelude::*};
-use odin_common::{define_serde_struct, geo::{GeoPoint, GeoPoint3, GeoLine, GeoLineString, GeoRect, GeoPolygon, GeoCircle}};
+use odin_server::prelude::*;
+use odin_cesium::CesiumService;
 use crate::{
-    actor::{ExecSnapshotAction, SetSharedStoreEntry, RemoveSharedStoreEntry, SharedStoreActor, SharedStoreActorMsg, SharedStoreChange, SharedStoreUpdate}, 
-    dyn_shared_store_action, load_asset, SharedStore, SharedStoreValueConstraints, shared_store_action, SharedStoreAction,
+    errors::{OdinShareError, Result},
+    load_asset,
+    store::{Change, ChangeOp, ItemMeta, Query, RawItem, SharedStore},
+    key::KeyPattern,
+    value::{is_geo_type, json_bounds},
 };
 
+/// the (stable) module path used by clients and ACL configs
+pub const MOD_PATH: &str = "odin_share::share_service::ShareService";
 
-/// the generic wrapper type for shared items. This is what we keep in a SharedStore
-/// the variants should eventually cover the GeoJSON types (the geo_types geometries), 3d points, the basic primitive types (String, f64 etc),
-/// and a generic Json type that just stores the value as a JSON string
-#[derive(Serialize,Deserialize,Clone,Debug)]
-#[serde(tag = "type")]
-pub enum SharedItemType {
-    // geospatial types
-    GeoPoint ( SharedItemValue<GeoPoint> ),
-    GeoPoint3 ( SharedItemValue<GeoPoint3> ),
-    GeoLine ( SharedItemValue<GeoLine> ),
-    GeoLineString ( SharedItemValue<GeoLineString> ),
-    GeoRect ( SharedItemValue<GeoRect> ),
-    GeoPolygon (SharedItemValue<GeoPolygon> ),
-    GeoCircle (SharedItemValue<GeoCircle> ),
+//--- incoming request payloads
 
-    // primitive types
-    U64 ( SharedItemValue<u64> ),
-    F64 ( SharedItemValue<f64> ),
-    String ( SharedItemValue<String> ),
-
-    /// a generic catch-all for structured data we only store as JSON source
-    Json ( SharedItemValue<String>) // TODO - should we store this as a serde_json::Value ? This would make it harder to clone
-
-    //... and more to follow
+#[derive(Debug,Deserialize)]
+pub struct QueryRequest {
+    pub id: String,
+    #[serde(default)]
+    pub query: Query,
 }
 
-/// this is the wrapper type that adds the common meta information to the payload, hence it is generic in the payload type
-/// Note that we don't store the key - SharedItemValues are always accessed through their containing store, i.e.
-/// storing the key would be redundant.
-/// Note also that we keep the data in an Arc so that values can be efficiently cloned and we don't suffer from potential
-/// enum variant size disparity
-#[derive(Serialize,Deserialize,Clone,Debug)]
-#[serde(bound = "T: for<'a> serde::Deserialize<'a>")]
-pub struct SharedItemValue <T> 
-    where T: SharedStoreValueConstraints
-{
-    pub comment: Option<String>,
-    pub owner: Option<String>,
-    pub data: Arc<T>
+#[derive(Debug,Deserialize)]
+pub struct ChildrenRequest {
+    pub id: String,
+    #[serde(default)]
+    pub prefix: String,
 }
 
-/// keep track of publisher/subscribers for user roles
-struct RoleEntry {
-    remote_addr: SocketAddr,
-    is_publishing: bool,
-    subscribers: Vec<SocketAddr>, // conceptually this is a HashSet but the main use is iteration and cloning
+#[derive(Debug,Deserialize)]
+pub struct UnwatchRequest {
+    pub id: String,
 }
 
-impl RoleEntry {
-    fn new (remote_addr: SocketAddr) -> Self {
-        RoleEntry { remote_addr, is_publishing: false, subscribers: Vec::new() }
-    }
-    fn add_subscriber (&mut self, remote_addr: SocketAddr) {
-        if !self.subscribers.contains( &remote_addr) {
-            self.subscribers.push(remote_addr);
-        }
-    }
-    fn remove_subscriber (&mut self, remote_addr: SocketAddr) {
-        self.subscribers.retain( |ar| *ar != remote_addr);
-    }
-
-    fn json_value (&self, role: &str) -> JsonValue {
-        json!({
-            "role": role,
-            "isPublishing": self.is_publishing,
-            "nSubscribers": self.subscribers.len()
-        })
-    }
-}
-
-/// micro service to share data between users and other micro-services. This is UI-less
-pub struct ShareService {
-    schema: Arc<String>, // (JS) asset filename for schema to use by client
-    hstore: ActorHandle<SharedStoreActorMsg<SharedItemType>>,
-    user_roles: HashMap<String,RoleEntry>,
-}
-
-impl ShareService {
-    pub fn new (schema: &str, hstore: ActorHandle<SharedStoreActorMsg<SharedItemType>>) -> Self {
-        //let data_dir = odin_build::data_dir().join("odin_server");
-        let user_roles = HashMap::new();
-        let schema = Arc::new(schema.to_owned());
-
-        ShareService { schema, hstore, user_roles }
-    }
-
-    fn get_user_roles_json (&self)->String {
-        let a = JsonValue::Array( self.user_roles.iter().map(|e| e.1.json_value(&e.0)).collect());
-        serde_json::to_string(&a).unwrap() // save to unwrap as we are explicitly constructing the JsonValue
-    }
-
-    /// the RoleEntry for `role` if it is owned by the connection with `remote_addr`. Requests for roles that
-    /// exist but are owned by another connection are logged and ignored
-    fn owned_role (&mut self, role: &str, remote_addr: &SocketAddr, op: &str) -> Option<&mut RoleEntry> {
-        match self.user_roles.get_mut(role) {
-            Some(e) if e.remote_addr == *remote_addr => Some(e),
-            Some(_) => {
-                warn!("rejected {op} of role '{role}' by non-owner {remote_addr}");
-                None
-            }
-            None => None
-        }
-    }
-
-    async fn schema_handler (schema: Arc<String>) -> Response {
-        if let Ok(data) = load_asset(schema.as_str()) {
-            get_asset_response(schema.as_str(), data)
-
-        } else {
-            (StatusCode::NOT_FOUND, "schema not found").into_response()
-        }
-    }
-}
-
-#[async_trait]
-impl SpaService for ShareService {
-    fn add_dependencies(&self, spa_builder: SpaServiceList) -> SpaServiceList {
-        spa_builder
-            .add( build_service!( => UiService::new()))
-            .add( build_service!( => WsService::new()))
-            .add( build_service!( => CesiumService::new()))
-    }
-
-    fn add_components(&self, spa: &mut SpaComponents) -> OdinServerResult<()> {
-        spa.add_module(asset_uri!("odin_share_config.js"));
-        spa.add_module(asset_uri!("odin_share_schema.js")); // this is a virtual module - the physical file name is configured
-        spa.add_module(asset_uri!("odin_share.js"));
-
-        let schema = self.schema.clone();
-        // note this is overlapping with our normal assets path so it has to be defined first
-        spa.add_route( |router, spa_server_state| {
-            router.route( &format!("/{}/asset/odin_share/odin_share_schema.js", spa_server_state.name.as_str()), get({
-                move || Self::schema_handler(schema.clone())
-            }))
-        });
-
-        spa.add_assets(self_crate!(), load_asset);
-
-        Ok(())
-    }
-
-    async fn init_connection( &mut self, hself: &ActorHandle<SpaServerMsg>, is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
-        // we provide the schema as JS code in the share_config.js module
-        if is_data_available {
-            let action = dyn_shared_store_action!( 
-                let hself: ActorHandle<SpaServerMsg> = hself.clone(),
-                // TODO - send current user_roles
-                let remote_addr: SocketAddr = conn.remote_addr => 
-                |store as &dyn SharedStore<SharedItemType>| {
-                    let json = store.to_json()?;
-                    let ws_msg = ws_msg_from_json(ShareService::mod_path(), "initSharedItems", &json);
-                    hself.try_send_msg( SendWsMsg{ remote_addr: *remote_addr, ws_msg});
-                    Ok(())
-                }
-            );
-
-            self.hstore.send_msg( ExecSnapshotAction(action)).await?
-        }
-
-        let ws_msg = ws_msg_from_json( ShareService::mod_path(), "initExtRoles", &self.get_user_roles_json());
-        hself.send_msg( SendWsMsg{remote_addr: conn.remote_addr, ws_msg}).await;
-
-        Ok(())
-    }
-
-    async fn remove_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr) -> OdinServerResult<()> {
-        let mut dropped_roles: Vec<String> = self.user_roles.iter().filter(|e| e.1.remote_addr == *remote_addr).map( |e| e.0.clone()).collect();
-        self.user_roles.retain( |kr,vr| vr.remote_addr != *remote_addr);
-
-        if !dropped_roles.is_empty() {
-            let ws_msg = WsMsg::json( ShareService::mod_path(), "rolesDropped", dropped_roles)?;
-            hself.send_msg( BroadcastWsMsg{ ws_msg}).await; // we can broadcast here since remote_addr is already removed from connections
-        }
-
-        // update the remaining roles that had remote_addr as a subscriber
-        // TODO - this is potentially sending lots of messages if the lost connections had many subscriptions
-        for e in self.user_roles.iter_mut() {
-            let role = e.0;
-            let mut role_entry = e.1;
-            if let Some(idx) = role_entry.subscribers.iter_mut().position( |a| *a == *remote_addr){
-                role_entry.subscribers.remove(idx);
-
-                let ws_msg = WsMsg::json( ShareService::mod_path(), "updateRole", role_entry.json_value(role))?;
-                hself.send_msg( SendWsMsg{ remote_addr: role_entry.remote_addr, ws_msg}).await;
-            }
-        }
-
-        Ok(())
-    }
-
-    // although it is unlikely the store will be initialized *after* we got connections we still want to support
-    // store types that are remote or have to be synced externally (which implies network latency)
-    async fn data_available (&mut self, hself: &ActorHandle<SpaServerMsg>, has_connections: bool,
-                             sender_id: &str, data_type: &str) -> OdinServerResult<bool> {
-        Ok(true) // TODO
-    }
-
-    // "setShared": { "key": "/incidents/czu/origin", "comment": "blah", "data": {"lat": 37.123, "lon": -122.12} }
-
-    /// this is how we get data from clients. Called from ws input task of respective connection
-    async fn handle_ws_msg (&mut self, 
-        hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr, ws_msg_parts: &WsMsgParts) -> OdinServerResult<WsMsgReaction> 
-    {
-        if ws_msg_parts.mod_path == ShareService::mod_path() {
-            match ws_msg_parts.msg_type {
-                "setShared" => {
-                    match serde_json::from_str::<SetShared>(ws_msg_parts.payload) {
-                        Ok(set_shared) => {
-                            self.hstore.send_msg( SetSharedStoreEntry::from(set_shared)).await;
-                        }
-                        Err(e) => {
-                            println!("SetShared payload failed to parse: {e}");
-                        }
-                    }
-                }
-                "removeShared" => {
-                    if let Ok(remove_shared) = serde_json::from_str::<RemoveShared>( ws_msg_parts.payload) {
-                        self.hstore.send_msg( RemoveSharedStoreEntry::from(remove_shared)).await;
-                    }
-                }
-                "requestRole" => { // { "requestRole": "<new_role>" }
-                    if let Ok(new_role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if !self.user_roles.contains_key(&new_role) {  // TODO - this could check authorization here
-                            let role_entry = RoleEntry::new( *remote_addr);
-                            let jv = role_entry.json_value( &new_role);
-
-                            self.user_roles.insert( new_role.clone(), role_entry);
-
-                            // notify owner of new role
-                            let ws_msg = WsMsg::json(ShareService::mod_path(), "roleAccepted", jv.clone())?;
-                            hself.send_msg( SendWsMsg{ remote_addr: *remote_addr, ws_msg}).await;
-
-                            // notify all others
-                            let ws_msg = WsMsg::json( ShareService::mod_path(), "extRoleAdded", jv)?;
-                            hself.send_msg( SendAllOthersWsMsg{ except_addr: *remote_addr, ws_msg}).await;
-                            
-                        } else {
-                            // TODO - should we give a reason here?
-                            let ws_msg = WsMsg::json(ShareService::mod_path(), "roleRejected", new_role)?;
-                            hself.send_msg( SendWsMsg{ remote_addr: *remote_addr, ws_msg}).await;
-                        }
-                    }
-                }
-                "releaseRoles" => {
-                    if let Ok(roles) = serde_json::from_str::<Vec<String>>( ws_msg_parts.payload) {
-                        let released_roles: Vec<String> = roles.into_iter().filter(|r| self.owned_role(r, remote_addr, "release").is_some()).collect();
-                        if !released_roles.is_empty() {
-                            for role in &released_roles {
-                                self.user_roles.remove(role);
-                            }
-
-                            let ws_msg = WsMsg::json( ShareService::mod_path(), "rolesDropped", released_roles)?;
-                            hself.send_msg( BroadcastWsMsg{ ws_msg}).await;
-                        }
-                    }
-                }
-                "startPublishRole" => {
-                    if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.owned_role(&role, remote_addr, "startPublish") {
-                            e.is_publishing = true;
-                            let ws_msg = WsMsg::json( ShareService::mod_path(), "startPublish", role)?;
-                            hself.send_msg( SendAllOthersWsMsg{except_addr: *remote_addr, ws_msg}).await;
-                        }
-                    }
-                }
-                "stopPublishRole" => {
-                    if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.owned_role(&role, remote_addr, "stopPublish") {
-                            e.is_publishing = false;
-                            let ws_msg = WsMsg::json( ShareService::mod_path(), "stopPublish", role)?;
-                            hself.send_msg( SendAllOthersWsMsg{except_addr: *remote_addr, ws_msg}).await;
-                        }
-                    }
-                }
-                "publishCmd" => { // pass msg verbatim to all subscribers of the publishing role
-                    if let Ok(publish_cmd) = serde_json::from_str::<PublishCmd>( ws_msg_parts.payload) {
-                        if let Some(e) = self.owned_role(&publish_cmd.role, remote_addr, "publishCmd") {
-                            hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await;
-                        }
-                    }
-                }
-                "publishMsg" => { // pass to all subscribers
-                    if let Ok(publish_msg) = serde_json::from_str::<PublishMsg>( ws_msg_parts.payload) {
-                        if let Some(e) = self.owned_role(&publish_msg.role, remote_addr, "publishMsg") {
-                            // TODO - we could log messages here
-                            hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await;
-                        }     
-                    }
-                }
-                "subscribeRole" => {
-                    if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get_mut(&role) {
-                            if !e.subscribers.contains( remote_addr) {
-                                e.subscribers.push( *remote_addr);
-                                let ws_msg = WsMsg::json( ShareService::mod_path(), "updateRole", e.json_value(&role))?;
-                                hself.send_msg( BroadcastWsMsg{ws_msg}).await;
-                            }
-                        }
-                    }
-                }
-                "unsubscribeRole" => {
-                    if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
-                        if let Some(e) = self.user_roles.get_mut(&role) {
-                            if let Some(idx) = e.subscribers.iter().position(|rar| *rar == *remote_addr) {
-                                e.subscribers.remove( idx);
-                                let ws_msg = WsMsg::json( ShareService::mod_path(), "updateRole", e.json_value(&role))?;
-                                hself.send_msg( BroadcastWsMsg{ws_msg}).await;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    warn!("ignoring unknown websocket message {}", ws_msg_parts.msg_type)
-                }
-            }
-        }
-
-        Ok( WsMsgReaction::None )
-    }
-}
-
-//--- the serde types that correspond to the websocket messages we receive (together with their SharedStoreActor message mapping) or send
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SetShared {
+#[derive(Debug,Deserialize)]
+pub struct SetRequest {
+    #[serde(default)]
+    pub id: Option<String>,
     pub key: String,
-    pub value: SharedItemType
+    #[serde(rename="type")]
+    pub item_type: String,
+    pub data: JsonValue,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default="default_true")]
+    pub overwrite: bool,
 }
 
-impl From<SetShared> for SetSharedStoreEntry<SharedItemType> {
-    fn from(ss: SetShared) -> Self {
-        SetSharedStoreEntry{ key: ss.key, value: ss.value }
-    }
-}
+fn default_true()->bool { true }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RemoveShared {
-    pub key: String
-}
-
-impl From<RemoveShared> for RemoveSharedStoreEntry {
-    fn from(rs: RemoveShared) -> Self {
-        RemoveSharedStoreEntry{ key: rs.key }
-    }
+#[derive(Debug,Deserialize)]
+pub struct RemoveRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub key: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -402,3 +117,550 @@ pub struct PublishMsg {
     pub content: Option<String>, // optional (multi-line) message content
 }
 
+//--- watches and request processing (independent of the server actor so that it can be tested and reused)
+
+struct Watch {
+    query: Query,
+    pattern: Option<KeyPattern>,
+}
+
+type Watches = HashMap<SocketAddr, HashMap<String,Watch>>;
+
+/// processes shared item requests and computes the messages for store changes. Clones share the same watches
+#[derive(Clone)]
+pub struct SharedItemHandler {
+    store: SharedStore,
+    watches: Arc<Mutex<Watches>>,
+}
+
+impl SharedItemHandler {
+    pub fn new (store: SharedStore)->Self {
+        SharedItemHandler { store, watches: Arc::new( Mutex::new( HashMap::new())) }
+    }
+
+    pub fn store (&self)->&SharedStore { &self.store }
+
+    /// is `msg_type` one of the shared item requests handled by [`SharedItemHandler::handle_request`]
+    pub fn is_item_request (msg_type: &str)->bool {
+        matches!( msg_type, "queryShared" | "childrenShared" | "watchShared" | "unwatchShared" | "setShared" | "removeShared")
+    }
+
+    /// process an item request from `remote_addr` (authenticated as `user`), returning the response message (if any)
+    pub async fn handle_request (&self, remote_addr: SocketAddr, user: Option<&str>, msg_type: &str, payload: &str)->Option<String> {
+        let res = match msg_type {
+            "queryShared" => self.query( payload).await,
+            "childrenShared" => self.children( payload).await,
+            "watchShared" => self.watch( remote_addr, payload).await,
+            "unwatchShared" => self.unwatch( remote_addr, payload),
+            "setShared" => self.set( user, payload).await,
+            "removeShared" => self.remove( user, payload).await,
+            _ => return None
+        };
+        match res {
+            Ok(response) => response,
+            Err(e) => { // payload did not parse or query failed
+                let id = serde_json::from_str::<JsonValue>( payload).ok().and_then( |v| v.get("id").cloned()).unwrap_or(JsonValue::Null);
+                warn!("shared item request {msg_type} from {remote_addr} failed: {e}");
+                ws_json( "requestFailed", json!({ "id": id, "error": e.to_string() }))
+            }
+        }
+    }
+
+    async fn query (&self, payload: &str)->Result<Option<String>> {
+        let req: QueryRequest = serde_json::from_str( payload)?;
+        let items = self.store.query_raw( &req.query).await?;
+        Ok( ws_json( "queryResult", json!({ "id": req.id, "items": items })))
+    }
+
+    async fn children (&self, payload: &str)->Result<Option<String>> {
+        let req: ChildrenRequest = serde_json::from_str( payload)?;
+        let nodes = self.store.children( &req.prefix).await?;
+        Ok( ws_json( "childrenResult", json!({ "id": req.id, "prefix": req.prefix, "nodes": nodes })))
+    }
+
+    async fn watch (&self, remote_addr: SocketAddr, payload: &str)->Result<Option<String>> {
+        let req: QueryRequest = serde_json::from_str( payload)?;
+        let pattern = req.query.key_pattern()?;
+        // register before querying so that we don't miss changes in between (worst case they are reported twice)
+        self.watches.lock().unwrap().entry( remote_addr).or_default()
+            .insert( req.id.clone(), Watch { query: req.query.clone(), pattern });
+
+        match self.store.query_raw( &req.query).await {
+            Ok(items) => Ok( ws_json( "queryResult", json!({ "id": req.id, "items": items }))),
+            Err(e) => {
+                self.remove_watch( remote_addr, &req.id);
+                Err(e)
+            }
+        }
+    }
+
+    fn unwatch (&self, remote_addr: SocketAddr, payload: &str)->Result<Option<String>> {
+        let req: UnwatchRequest = serde_json::from_str( payload)?;
+        self.remove_watch( remote_addr, &req.id);
+        Ok(None)
+    }
+
+    fn remove_watch (&self, remote_addr: SocketAddr, id: &str) {
+        let mut watches = self.watches.lock().unwrap();
+        if let Some(conn_watches) = watches.get_mut( &remote_addr) {
+            conn_watches.remove( id);
+            if conn_watches.is_empty() { watches.remove( &remote_addr); }
+        }
+    }
+
+    /// drop all watches of a closed connection
+    pub fn remove_connection (&self, remote_addr: &SocketAddr) {
+        self.watches.lock().unwrap().remove( remote_addr);
+    }
+
+    pub fn n_watches (&self)->usize {
+        self.watches.lock().unwrap().values().map( |w| w.len()).sum()
+    }
+
+    /// check if `user` is allowed to modify the existing item with given key
+    async fn check_owner (&self, key: &str, user: Option<&str>)->Result<()> {
+        if let Some(item) = self.store.get_raw( key).await? {
+            if let Some(owner) = &item.owner {
+                if Some(owner.as_str()) != user {
+                    return Err( OdinShareError::OpFailed( format!("item '{}' is owned by '{owner}'", item.key)))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn set (&self, user: Option<&str>, payload: &str)->Result<Option<String>> {
+        let req: SetRequest = serde_json::from_str( payload)?;
+        let res = async {
+            if req.overwrite { self.check_owner( &req.key, user).await? }
+            let meta = ItemMeta::new( req.comment.clone(), user.map( |u| u.to_string()));
+            self.store.set_raw( &req.key, &req.item_type, req.data, meta, req.overwrite).await
+        }.await;
+
+        Ok( ws_json( "setResult", match res {
+            Ok(()) => json!({ "id": req.id, "key": req.key, "ok": true }),
+            Err(e) => json!({ "id": req.id, "key": req.key, "ok": false, "error": e.to_string() })
+        }))
+    }
+
+    async fn remove (&self, user: Option<&str>, payload: &str)->Result<Option<String>> {
+        let req: RemoveRequest = serde_json::from_str( payload)?;
+        let res = async {
+            self.check_owner( &req.key, user).await?;
+            self.store.remove( &req.key).await
+        }.await;
+
+        Ok( ws_json( "removeResult", match res {
+            Ok(removed) => json!({ "id": req.id, "key": req.key, "ok": true, "removed": removed }),
+            Err(e) => json!({ "id": req.id, "key": req.key, "ok": false, "error": e.to_string() })
+        }))
+    }
+
+    /// compute the `sharedChanged` messages for a store change as (receivers, ws_msg) pairs
+    pub async fn change_msgs (&self, change: &Change)->Vec<(Vec<SocketAddr>,String)> {
+        // collect matching watch ids per connection without holding the lock across awaits
+        let matches: Vec<(SocketAddr, Vec<(String,bool)>)> = { // (watch id, has bbox constraint)
+            let watches = self.watches.lock().unwrap();
+            watches.iter().filter_map( |(addr, conn_watches)| {
+                let ids: Vec<(String,bool)> = conn_watches.iter()
+                    .filter( |(_,w)| w.query.matches_change( w.pattern.as_ref(), change))
+                    .map( |(id,w)| (id.clone(), w.query.bbox.is_some()))
+                    .collect();
+                if ids.is_empty() { None } else { Some( (*addr, ids)) }
+            }).collect()
+        };
+        if matches.is_empty() { return Vec::new() }
+
+        let item: Option<RawItem> = if change.op == ChangeOp::Set {
+            match self.store.get_raw( &change.key).await {
+                Ok(Some(item)) => Some(item),
+                Ok(None) => return Vec::new(), // already removed again - the remove change will follow
+                Err(e) => { warn!("failed to retrieve changed item {}: {e}", change.key); return Vec::new() }
+            }
+        } else { None };
+        let bounds = item.as_ref().filter( |i| is_geo_type( &i.item_type)).and_then( |i| json_bounds( &i.data));
+
+        let mut msgs = Vec::new();
+        for (addr, ids) in matches {
+            let (mut set_ids, mut remove_ids) = (Vec::new(), Vec::new());
+            {
+                let watches = self.watches.lock().unwrap();
+                let Some(conn_watches) = watches.get( &addr) else { continue }; // connection gone in the meantime
+                for (id, has_bbox) in ids {
+                    let in_area = !has_bbox || match (conn_watches.get( &id).and_then( |w| w.query.bbox), bounds) {
+                        (Some(bbox), Some(b)) => bbox.intersects( &b),
+                        (Some(_), None) => false,
+                        _ => true
+                    };
+                    if item.is_some() && in_area { set_ids.push(id) } else { remove_ids.push(id) }
+                }
+            }
+            if !set_ids.is_empty() {
+                if let Some(msg) = ws_json( "sharedChanged", json!({ "ids": set_ids, "op": "set", "key": change.key, "type": change.item_type, "item": item })) {
+                    msgs.push( (vec![addr], msg));
+                }
+            }
+            if !remove_ids.is_empty() {
+                if let Some(msg) = ws_json( "sharedChanged", json!({ "ids": remove_ids, "op": "remove", "key": change.key, "type": change.item_type })) {
+                    msgs.push( (vec![addr], msg));
+                }
+            }
+        }
+        msgs
+    }
+
+    /// `watchReset` messages for all watches (sent if changes were lost)
+    pub fn reset_msgs (&self)->Vec<(Vec<SocketAddr>,String)> {
+        let watches = self.watches.lock().unwrap();
+        watches.iter().filter_map( |(addr, conn_watches)| {
+            let ids: Vec<&String> = conn_watches.keys().collect();
+            ws_json( "watchReset", json!({ "ids": ids })).map( |msg| (vec![*addr], msg))
+        }).collect()
+    }
+}
+
+fn ws_json (msg_type: &'static str, payload: JsonValue)->Option<String> {
+    WsMsg::json( MOD_PATH, msg_type, payload).ok()
+}
+
+//--- message log
+
+/// appends published role messages to daily text files in a directory
+#[derive(Debug,Clone)]
+pub struct MessageLog {
+    dir: PathBuf,
+}
+
+impl MessageLog {
+    pub fn new (dir: impl Into<PathBuf>)->Self { MessageLog { dir: dir.into() } }
+
+    pub fn default_dir ()->PathBuf { pkg_data_dir!().join("logs") }
+
+    pub fn dir (&self)->&Path { &self.dir }
+
+    /// the log file for the current (UTC) date
+    pub fn current_file (&self)->PathBuf {
+        self.dir.join( format!("messages-{}.txt", Utc::now().format("%Y-%m-%d")))
+    }
+
+    /// append a message. Content lines are indented
+    pub fn log (&self, role: &str, user: Option<&str>, msg: &str, content: Option<&str>)->std::io::Result<()> {
+        fs::create_dir_all( &self.dir)?;
+        let mut file = OpenOptions::new().create(true).append(true).open( self.current_file())?;
+        let time = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        let user = user.map( |u| format!(" ({u})")).unwrap_or_default();
+        let mut text = format!("{time} [{role}]{user} {msg}\n");
+        if let Some(content) = content {
+            for line in content.lines() { text.push_str("    "); text.push_str( line); text.push('\n'); }
+        }
+        file.write_all( text.as_bytes())
+    }
+}
+
+//--- user roles
+
+/// keep track of publisher/subscribers for user roles
+struct RoleEntry {
+    remote_addr: SocketAddr,
+    is_publishing: bool,
+    subscribers: Vec<SocketAddr>, // conceptually this is a HashSet but the main use is iteration and cloning
+}
+
+impl RoleEntry {
+    fn new (remote_addr: SocketAddr)->Self {
+        RoleEntry { remote_addr, is_publishing: false, subscribers: Vec::new() }
+    }
+
+    fn json_value (&self, role: &str)->JsonValue {
+        json!({ "role": role, "isPublishing": self.is_publishing, "nSubscribers": self.subscribers.len() })
+    }
+}
+
+//--- the service
+
+/// micro service to share data between users and other micro-services, backed by a [`SharedStore`].
+/// The (Cesium based) data/role UI is included by default and can be turned off with [`ShareService::with_ui`]
+pub struct ShareService {
+    handler: SharedItemHandler,
+    with_ui: bool,
+    users: HashMap<SocketAddr,Option<Arc<str>>>, // authenticated user names of connections
+    user_roles: HashMap<String,RoleEntry>,
+    msg_log: Option<MessageLog>,
+    tasks: Option<ServiceTasks>,
+}
+
+/// item requests are processed sequentially (in order of arrival) by a worker task so that db access does not block the
+/// server actor but requests of the same client are not reordered
+enum WorkItem {
+    Request { remote_addr: SocketAddr, user: Option<Arc<str>>, msg_type: String, payload: String },
+    RemoveConnection( SocketAddr ),
+}
+
+struct ServiceTasks {
+    work_tx: mpsc::UnboundedSender<WorkItem>,
+    worker: JoinHandle<()>,
+    change_task: JoinHandle<()>,
+}
+
+impl ShareService {
+    /// a new service for the given store that logs published messages into the default dir
+    pub fn new (store: SharedStore)->Self {
+        ShareService {
+            handler: SharedItemHandler::new( store),
+            with_ui: true,
+            users: HashMap::new(),
+            user_roles: HashMap::new(),
+            msg_log: Some( MessageLog::new( MessageLog::default_dir())),
+            tasks: None,
+        }
+    }
+
+    /// set the message log (None disables logging)
+    pub fn with_message_log (mut self, msg_log: Option<MessageLog>)->Self { self.msg_log = msg_log; self }
+
+    /// include (default) or omit the data/role UI (odin_share.js), which requires the CesiumService. Without UI the
+    /// service only provides the client side backend for the shared item API in main.js
+    pub fn with_ui (mut self, with_ui: bool)->Self { self.with_ui = with_ui; self }
+
+    pub fn store (&self)->&SharedStore { self.handler.store() }
+
+    fn get_user_roles_json (&self)->JsonValue {
+        JsonValue::Array( self.user_roles.iter().map( |(role,e)| e.json_value( role)).collect())
+    }
+
+    /// the RoleEntry for `role` if it is owned by the connection with `remote_addr`. Requests for roles that
+    /// exist but are owned by another connection are logged and ignored
+    fn owned_role (&mut self, role: &str, remote_addr: &SocketAddr, op: &str)->Option<&mut RoleEntry> {
+        match self.user_roles.get_mut( role) {
+            Some(e) if e.remote_addr == *remote_addr => Some(e),
+            Some(_) => {
+                warn!("rejected {op} of role '{role}' by non-owner {remote_addr}");
+                None
+            }
+            None => None
+        }
+    }
+
+    fn user (&self, remote_addr: &SocketAddr)->Option<Arc<str>> {
+        self.users.get( remote_addr).cloned().flatten()
+    }
+
+    /// start the worker task for item requests and the task that turns store changes into ws messages for watching
+    /// clients (once we have a server handle)
+    fn ensure_tasks (&mut self, hself: &ActorHandle<SpaServerMsg>) {
+        if self.tasks.is_some() { return }
+
+        let (work_tx, mut work_rx) = mpsc::unbounded_channel::<WorkItem>();
+        let worker = {
+            let handler = self.handler.clone();
+            let hself = hself.clone();
+            tokio::spawn( async move {
+                while let Some(item) = work_rx.recv().await {
+                    match item {
+                        WorkItem::Request { remote_addr, user, msg_type, payload } => {
+                            if let Some(ws_msg) = handler.handle_request( remote_addr, user.as_deref(), &msg_type, &payload).await {
+                                if hself.send_msg( SendWsMsg{ remote_addr, ws_msg }).await.is_err() { break } // server is gone
+                            }
+                        }
+                        WorkItem::RemoveConnection(remote_addr) => handler.remove_connection( &remote_addr)
+                    }
+                }
+            })
+        };
+
+        let change_task = {
+            let handler = self.handler.clone();
+            let hself = hself.clone();
+            let mut rx = handler.store().subscribe();
+            tokio::spawn( async move {
+                loop {
+                    let batch = match rx.recv().await {
+                        Ok(change) => handler.change_msgs( &change).await,
+                        Err(RecvError::Lagged(n)) => {
+                            warn!("share service missed {n} store changes, resetting watches");
+                            handler.reset_msgs()
+                        }
+                        Err(RecvError::Closed) => break
+                    };
+                    if !batch.is_empty() {
+                        if hself.send_msg( SendWsMsgBatch{ batch }).await.is_err() { break } // server is gone
+                    }
+                }
+            })
+        };
+
+        self.tasks = Some( ServiceTasks { work_tx, worker, change_task });
+    }
+
+    fn queue_work (&self, item: WorkItem) {
+        if let Some(tasks) = &self.tasks {
+            if tasks.work_tx.send( item).is_err() { warn!("share service worker terminated") }
+        }
+    }
+
+    async fn handle_role_msg (&mut self, hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr, ws_msg_parts: &WsMsgParts<'_>)->OdinServerResult<()> {
+        match ws_msg_parts.msg_type {
+            "requestRole" => {
+                if let Ok(new_role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
+                    if !self.user_roles.contains_key( &new_role) {
+                        let role_entry = RoleEntry::new( *remote_addr);
+                        let jv = role_entry.json_value( &new_role);
+                        self.user_roles.insert( new_role.clone(), role_entry);
+
+                        let ws_msg = WsMsg::json( MOD_PATH, "roleAccepted", jv.clone())?;
+                        hself.send_msg( SendWsMsg{ remote_addr: *remote_addr, ws_msg}).await?;
+
+                        let ws_msg = WsMsg::json( MOD_PATH, "extRoleAdded", jv)?;
+                        hself.send_msg( SendAllOthersWsMsg{ except_addr: *remote_addr, ws_msg}).await?;
+                    } else {
+                        let ws_msg = WsMsg::json( MOD_PATH, "roleRejected", new_role)?;
+                        hself.send_msg( SendWsMsg{ remote_addr: *remote_addr, ws_msg}).await?;
+                    }
+                }
+            }
+            "releaseRoles" => {
+                if let Ok(roles) = serde_json::from_str::<Vec<String>>( ws_msg_parts.payload) {
+                    let released_roles: Vec<String> = roles.into_iter().filter( |r| self.owned_role( r, remote_addr, "release").is_some()).collect();
+                    if !released_roles.is_empty() {
+                        for role in &released_roles { self.user_roles.remove( role); }
+                        let ws_msg = WsMsg::json( MOD_PATH, "rolesDropped", released_roles)?;
+                        hself.send_msg( BroadcastWsMsg{ ws_msg}).await?;
+                    }
+                }
+            }
+            "startPublishRole" | "stopPublishRole" => {
+                let start = ws_msg_parts.msg_type == "startPublishRole";
+                if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
+                    if let Some(e) = self.owned_role( &role, remote_addr, ws_msg_parts.msg_type) {
+                        e.is_publishing = start;
+                        let ws_msg = WsMsg::json( MOD_PATH, if start { "startPublish" } else { "stopPublish" }, role)?;
+                        hself.send_msg( SendAllOthersWsMsg{ except_addr: *remote_addr, ws_msg}).await?;
+                    }
+                }
+            }
+            "publishCmd" => { // pass msg verbatim to all subscribers of the publishing role
+                if let Ok(publish_cmd) = serde_json::from_str::<PublishCmd>( ws_msg_parts.payload) {
+                    if let Some(e) = self.owned_role( &publish_cmd.role, remote_addr, "publishCmd") {
+                        hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await?;
+                    }
+                }
+            }
+            "publishMsg" => { // pass to all subscribers and log
+                if let Ok(publish_msg) = serde_json::from_str::<PublishMsg>( ws_msg_parts.payload) {
+                    let user = self.user( remote_addr);
+                    let msg_log = self.msg_log.clone();
+                    if let Some(e) = self.owned_role( &publish_msg.role, remote_addr, "publishMsg") {
+                        hself.send_msg( SendGroupWsMsg{ addr_group: e.subscribers.clone(), ws_msg: ws_msg_parts.ws_msg.to_string() }).await?;
+                        if let Some(msg_log) = msg_log {
+                            if let Err(err) = msg_log.log( &publish_msg.role, user.as_deref(), &publish_msg.msg, publish_msg.content.as_deref()) {
+                                eprintln!("failed to log shared message to {:?}: {err}", msg_log.current_file());
+                            }
+                        }
+                    }
+                }
+            }
+            "subscribeRole" | "unsubscribeRole" => {
+                let subscribe = ws_msg_parts.msg_type == "subscribeRole";
+                if let Ok(role) = serde_json::from_str::<String>( ws_msg_parts.payload) {
+                    if let Some(e) = self.user_roles.get_mut( &role) {
+                        let idx = e.subscribers.iter().position( |a| *a == *remote_addr);
+                        let changed = match (subscribe, idx) {
+                            (true, None) => { e.subscribers.push( *remote_addr); true }
+                            (false, Some(i)) => { e.subscribers.remove(i); true }
+                            _ => false
+                        };
+                        if changed {
+                            let ws_msg = WsMsg::json( MOD_PATH, "updateRole", e.json_value( &role))?;
+                            hself.send_msg( BroadcastWsMsg{ ws_msg}).await?;
+                        }
+                    }
+                }
+            }
+            other => warn!("ignoring unknown websocket message {other}")
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SpaService for ShareService {
+    fn mod_path ()->&'static str { MOD_PATH }
+    fn get_mod_path (&self)->&str { MOD_PATH }
+
+    fn add_dependencies (&self, spa_builder: SpaServiceList)->SpaServiceList {
+        let spa_builder = spa_builder
+            .add( build_service!( => UiService::new()))
+            .add( build_service!( => WsService::new()));
+        if self.with_ui {
+            spa_builder.add( build_service!( => CesiumService::new()))
+        } else {
+            spa_builder
+        }
+    }
+
+    fn add_components (&self, spa: &mut SpaComponents)->OdinServerResult<()> {
+        // the client side item API is part of odin_server (main.js) - this module registers the server store as its backend
+        spa.add_module( asset_uri!("odin_share_store.js"));
+        if self.with_ui {
+            spa.add_module( asset_uri!("odin_share_config.js"));
+            spa.add_module( asset_uri!("odin_share.js"));
+        }
+        spa.add_assets( self_crate!(), load_asset);
+        Ok(())
+    }
+
+    async fn init_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, _is_data_available: bool, conn: &mut WsConnection)->OdinServerResult<()> {
+        self.ensure_tasks( hself);
+        self.users.insert( conn.remote_addr, conn.user.as_ref().map( |u| u.name.clone()));
+
+        // we are called from within the server actor - send directly through the connection (see SpaService doc)
+        let ws_msg = WsMsg::json( MOD_PATH, "initExtRoles", self.get_user_roles_json())?;
+        if let Err(e) = conn.send( ws_msg).await { warn!("failed to send initExtRoles to {}: {e}", conn.remote_addr) }
+        Ok(())
+    }
+
+    async fn remove_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr)->OdinServerResult<()> {
+        self.queue_work( WorkItem::RemoveConnection( *remote_addr)); // after pending requests of this connection
+        self.users.remove( remote_addr);
+
+        let dropped_roles: Vec<String> = self.user_roles.iter().filter( |(_,e)| e.remote_addr == *remote_addr).map( |(r,_)| r.clone()).collect();
+        self.user_roles.retain( |_,e| e.remote_addr != *remote_addr);
+        if !dropped_roles.is_empty() {
+            let ws_msg = WsMsg::json( MOD_PATH, "rolesDropped", dropped_roles)?;
+            hself.send_msg( BroadcastWsMsg{ ws_msg}).await?; // remote_addr is already removed from connections
+        }
+
+        // update the remaining roles that had remote_addr as a subscriber
+        for (role, e) in self.user_roles.iter_mut() {
+            if let Some(idx) = e.subscribers.iter().position( |a| *a == *remote_addr) {
+                e.subscribers.remove( idx);
+                let ws_msg = WsMsg::json( MOD_PATH, "updateRole", e.json_value( role))?;
+                hself.send_msg( SendWsMsg{ remote_addr: e.remote_addr, ws_msg}).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_ws_msg (&mut self, hself: &ActorHandle<SpaServerMsg>, remote_addr: &SocketAddr, ws_msg_parts: &WsMsgParts)->OdinServerResult<WsMsgReaction> {
+        if ws_msg_parts.mod_path == MOD_PATH {
+            if SharedItemHandler::is_item_request( ws_msg_parts.msg_type) {
+                self.queue_work( WorkItem::Request {
+                    remote_addr: *remote_addr,
+                    user: self.user( remote_addr),
+                    msg_type: ws_msg_parts.msg_type.to_string(),
+                    payload: ws_msg_parts.payload.to_string()
+                });
+            } else {
+                self.handle_role_msg( hself, remote_addr, ws_msg_parts).await?;
+            }
+        }
+        Ok( WsMsgReaction::None)
+    }
+
+    fn terminate_service (&mut self) {
+        if let Some(tasks) = self.tasks.take() {
+            tasks.worker.abort();
+            tasks.change_task.abort();
+        }
+    }
+}

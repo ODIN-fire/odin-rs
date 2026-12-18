@@ -236,6 +236,36 @@ impl Overpass {
         w.to_string()
     }
 
+    /// parse the JSON produced by [`Overpass::to_full_json`] (e.g. cache files of computed overpasses)
+    pub fn from_full_json (s: &str)->Result<Overpass> {
+        let v: serde_json::Value = serde_json::from_str( s).map_err( |e| op_failed!("invalid overpass JSON: {e}"))?;
+        let f64_field = |k: &str| v.get(k).and_then( |x| x.as_f64().or_else( || x.as_str().and_then( |s| s.parse().ok())))
+                                     .ok_or_else( || op_failed!("missing or invalid overpass field {k}"));
+        let i64_field = |k: &str| v.get(k).and_then( |x| x.as_i64()).ok_or_else( || op_failed!("missing or invalid overpass field {k}"));
+
+        let track: Vec<Cartesian3> = match v.get("track").and_then( |t| t.as_array()) {
+            Some(pts) => pts.iter().map( |p| {
+                let c = |k: &str| p.get(k).and_then( |x| x.as_f64()).ok_or_else( || op_failed!("invalid overpass track point"));
+                Ok( Cartesian3 { x: c("x")?, y: c("y")?, z: c("z")? })
+            }).collect::<Result<Vec<_>>>()?,
+            None => Vec::new()
+        };
+
+        Ok( Overpass {
+            sat_id: i64_field("satId")? as u32,
+            max_scan_angle: Angle90::from_degrees( f64_field("maxScanAngle")?),
+            mean_swath_width: Length::new::<meter>( f64_field("meanSwathWidth")?),
+            mean_height: Length::new::<meter>( f64_field("meanHeight")?),
+            mean_orbit_duration: secs_f64( f64_field("meanOrbitDuration")?),
+            mean_gp_dist: Length::new::<meter>( f64_field("meanGpDist")?),
+            start: from_epoch_millis( i64_field("start")?),
+            end: from_epoch_millis( i64_field("end")?),
+            time_step: secs_f64( f64_field("timeStep")?),
+            fname: v.get("fname").and_then( |x| x.as_str()).unwrap_or_default().to_string(),
+            track
+        })
+    }
+
     pub fn collapse (&mut self) {
         self.track = empty_vec();
     }

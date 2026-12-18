@@ -25,7 +25,7 @@ import * as ws from "../odin_server/ws.js";
 import * as settings from "../odin_server/ui_settings.js";
 
 const MOD_PATH = "odin_cesium::CesiumService";
-const VIEW_PATTERN = util.glob2regexp("{view/**,**/view/**,**/view}");
+const VIEW_KEY = "**/view/**"; // shared GeoPoint3 items with "view" in their key are camera views
 
 
 const UI_POSITIONS = "race-ui-positions";
@@ -43,7 +43,6 @@ const cp3 = new Cesium.Cartesian3(); // ecef
 ws.addWsHandler( MOD_PATH, handleWsMessages);
 
 // initialize share interface of this module
-main.addShareHandler( handleShareMessage);
 main.addShareEditor( "GeoPoint3", "current view", withCurrentCameraPosition);
 main.addSyncHandler( handleSyncMessage);
 
@@ -175,7 +174,6 @@ let pointerElev = ui.getField("view.pointer.elevation");
 let pointerUtmN = ui.getField("view.pointer.utmN");
 let pointerUtmE = ui.getField("view.pointer.utmE");
 let pointerUtmZ = ui.getField("view.pointer.utmZ");
-let cameraName = ui.getField("view.camera.name");
 
 setInitialViewPositions();
 if (requestRenderMode) ui.setCheckBox("view.rm", true);
@@ -650,12 +648,19 @@ function createViewWindow() {
             ui.TextInput("", "view.camera.altitude", "5.5rem", {changeAction: setViewFromFields, isFixed: true}),
             ui.HorizontalSpacer(0.4)
           ),
-          (positionsView = ui.TreeList("view.positions", 10, "30rem", setCameraFromSelection, setCameraName)),
+          (positionsView = ui.TreeList("view.positions", 10, "30rem", setCameraFromSelection, setViewEntryFromSelection)),
+          // new views are entered here and become part of the positions list once they are saved as shared GeoPoint3 items
+          ui.GeoPoint3EntryGroup("view.position", {
+            label: "view",
+            width: "14rem",
+            pick: pickViewPoint,
+            extraButtons: [ { label: "current", action: currentViewPoint } ],
+            key: VIEW_KEY,
+            keySuggestion: "view/",
+            zoom: (p) => setCamera(p)
+          }),
           ui.RowContainer()(
-            ui.TextInput("name", "view.camera.name", "15rem", {isFixed: true, placeHolder: 'enter path of new view'}),
-            ui.Button("pick", pickViewPoint),
-            ui.Button("current", addCurrentView),
-            ui.Button("del", removeView)
+            ui.Button("remove selected local view", removeView)
           ),
           ui.Panel("view parameters", false)(
             ui.CheckBox("render on-demand", toggleRequestRenderMode, "view.rm"),
@@ -790,85 +795,33 @@ function toggleShowPosition(event) {
     }
 }
 
-function addCurrentView() {
-    let lon = Number.parseFloat(ui.getFieldValue("view.camera.longitude"));
-    let lat = Number.parseFloat(ui.getFieldValue("view.camera.latitude"));
-    let alt = Number.parseFloat(ui.getFieldValue("view.camera.altitude"));
-
-    if (isNaN(lat) || isNaN(lon) || isNaN(alt)){
-        dialogs.alert("please enter valid latitude, longitude and altitude");
-        return;
-    }
-
-    let key = ui.getFieldValue(cameraName);
-    if (key && isValidViewKey(key)) {
-        main.setSharedItem( key, "GeoPoint3", new main.GeoPoint3( lon, lat, alt), true); // we add this as a locally shared var and update from the sharedHandler
-    } else dialogs.alert("please enter valid view name: " + VIEW_PATTERN);
+// GeoPoint3 entry: current camera position
+function currentViewPoint() {
+    let pos = viewer.camera.positionCartographic;
+    return new main.GeoPoint3( Math.round( Cesium.Math.toDegrees(pos.longitude) * 10000) / 10000,
+                               Math.round( Cesium.Math.toDegrees(pos.latitude) * 10000) / 10000,
+                               Math.round( pos.height));
 }
 
-function pickViewPoint() {
-    let btn = ui.getButton("view.pickPos");
-    ui.setElementColors( btn, ui.getRootVar("--selected-data-color"), ui.getRootVar("--selection-background"));
-
-    // system prompt blocks DOM manipulation so we need to defer the action
-    setTimeout( ()=> {
-        let key = sanitizeViewKey( ui.getFieldValue( cameraName));
-        if (key && isValidViewKey(key)) {
-            enterGeoPoint( (cp) => {
-                if (cp) {
-                    cp.alt = Number.parseFloat( ui.getFieldValue("view.camera.altitude"));
-
-                    ui.setField("view.pointer.latitude", cp.lat);
-                    ui.setField("view.pointer.longitude", cp.lon);
-
-                    main.setSharedItem( key, "GeoPoint3", cp, true);
-
-                }
-                ui.resetElementColors(btn);
-            });
-        } else {
-            dialogs.alert("please enter valid view name: " + VIEW_PATTERN);
-            ui.resetElementColors(btn);
-        }
-    }, 100);
+// GeoPoint3 entry: pick ground point, use current camera altitude
+function pickViewPoint (setValue) {
+    enterGeoPoint( (cp) => {
+        if (cp) setValue( new main.GeoPoint3( cp.lon, cp.lat, Math.round( viewer.camera.positionCartographic.height)));
+    });
 }
 
-function sanitizeViewKey(key) {
-    if (key && key.startsWith("/")) {
-        return key.substring(1);
-    } else {
-        return key;
-    }
-}
-
-function isValidViewKey(key) {
-    return key.match( VIEW_PATTERN);
-}
-
-function removeView() {
+async function removeView() {
     let pos = ui.getSelectedListItem(positionsView);
     if (pos) {
         if (pos.isLocal) {
-            main.removeSharedItem( pos.key);
+            let res = await main.deleteSharedItem( pos.key, true);
+            if (!res.ok) dialogs.alert( `failed to remove view: ${res.error}`);
         } else dialogs.alert("only local views can be removed here");
     } else dialogs.alert( "please select view to remove");
 }
 
 function getConfigViews() {
     return config.defaultViews.map( p=> new CameraPosition( p.key, p.default.lon, p.default.lat, p.default.alt, true, p.home));
-}
-
-function getSharedViews() {
-    let views = [];
-    let items = main.getAllMatchingSharedItems( VIEW_PATTERN);
-    for (let item of items) {
-        if (item.value.type == "GeoPoint3") {
-            let p = item.value.data;
-            views.push( new CameraPosition( item.key, p.lon, p.lat, p.alt, item.isLocal));
-        }
-    }
-
-    return views;
 }
 
 function getQueryView() {
@@ -913,33 +866,61 @@ function setInitialViewPositions() {
         vps.push(queryView);
     }
 
-    // add all configured views as locally shared items (if they are not overriding existing shared items)
-    vps.forEach( p => {
-        if (!main.getSharedItem(p.key)) {
-            main.setSharedItem(p.key, "GeoPoint3", new main.GeoPoint3( p.lon, p.lat, p.alt), true)
-        }
-    });
-
     positions = new Map();
     vps.forEach( p=> positions.set(p.key, p));
+    updatePositionsView();
 
-    let tree = data.ExpandableTreeNode.from( vps, e=>e.key );
-    ui.setTree( positionsView, tree);
+    initSharedViewPositions( vps); // async
 }
 
-function updateSharedViewPositions() {
-    let vps = getSharedViews();
+// add configured views as local shared items (if they don't override existing items) and watch shared views
+async function initSharedViewPositions (configViews) {
+    try {
+        for (const p of configViews) {
+            if (!(await main.getShared(p.key))) {
+                await main.putSharedItem( p.key, main.GEO_POINT3, new main.GeoPoint3( p.lon, p.lat, p.alt), { isLocal: true, overwrite: false });
+            }
+        }
+        let w = await main.watchShared( { key: VIEW_KEY, types: [main.GEO_POINT3] }, handleSharedViewChange);
+        w.items.forEach( setSharedViewPosition);
+    } catch (e) {
+        console.error("failed to get shared view positions: ", e);
+    }
+}
 
-    let newPositions = new Map();
-    vps.forEach( p=> newPositions.set(p.key, p));
-    positions = newPositions;
+function handleSharedViewChange (change) {
+    switch (change.op) {
+        case "set": setSharedViewPosition( change.item); break;
+        case "remove": removeSharedViewPosition( change.key); break;
+        case "reset": change.items.forEach( setSharedViewPosition); break;
+    }
+}
 
-    updatePositionsView();
+function setSharedViewPosition (item) {
+    let p = item.data;
+    let old = positions.get( item.key);
+    let pos = new CameraPosition( item.key, p.lon, p.lat, p.alt, item.isLocal, old ? old.home : false);
+    if (old && old.asset) clearPositionAsset( old);
+
+    positions.set( item.key, pos);
+    if (old) {
+        updatePositionsView(); // replace (view lists are small)
+    } else {
+        ui.sortInTreeItem( positionsView, pos, item.key);
+    }
+}
+
+function removeSharedViewPosition (key) {
+    let old = positions.get( key);
+    if (old) {
+        if (old.asset) clearPositionAsset( old);
+        positions.delete( key);
+        ui.removeTreeItemPath( positionsView, key);
+    }
 }
 
 function updatePositionsView() {
-    let tree = data.ExpandableTreeNode.from( positions, e=>e.key );
-    //let tree = data.ExpandableTreeNode.from( positions.values(), e=>e.key );
+    let tree = data.ExpandableTreeNode.from( positions.values(), e=>e.key );
     ui.setTree( positionsView, tree);
 }
 
@@ -2021,12 +2002,9 @@ function setCameraFromSelection(event){
     }
 }
 
-function setCameraName(event) {
-    let node = ui.getSelectedTreeNode( positionsView);
-    if (node) {
-        let path = node.collectNamesUp('/');
-        ui.setField( cameraName, path);
-    }
+function setViewEntryFromSelection(event) {
+    let p = ui.getSelectedListItem( positionsView);
+    if (p) ui.setGeoEntryValue( "view.position", new main.GeoPoint3( p.lon, p.lat, p.alt));
 }
 
 var minCameraHeight = 50000;
@@ -2678,35 +2656,6 @@ function keepPolylineWorkersAlive () {
 }
 
 /* #region share interface ***********************************************************************************/
-
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) { // we get that no matter what the share implementation is
-        updateSharedViewPositions();
-
-    } else if (main.isShareInitialized()) { // otherwise we still get a SHARE_INITIALIZED
-        if (msg.setShared) {
-            let sharedItem = msg.setShared;
-            if (sharedItem.key.match(VIEW_PATTERN)) {
-                let sharedVal = sharedItem.value;
-                if (sharedVal.type == "GeoPoint3") {
-                    let p = sharedVal.data;
-                    let newPos = new CameraPosition( sharedItem.key, p.lon, p.lat, p.alt, sharedItem.isLocal);
-
-                    positions.set( sharedItem.key, newPos);
-                    ui.sortInTreeItem( positionsView, newPos, sharedItem.key);
-                    //updatePositionsView();
-                }
-            }
-        } else if (msg.removeShared) {
-            let key = msg.removeShared;
-            if (positions.has(key)) {
-                positions.delete(key);
-                ui.removeTreeItemPath( positionsView, key);
-                //updatePositionsView();
-            }
-        }
-    }
-}
 
 function handleSyncMessage (msg) {
     if (msg.updateCamera) {

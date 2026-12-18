@@ -17,11 +17,10 @@
 // tests use trimmed ALERTWest responses from Dec 2026 (tests/data)
 
 use std::{sync::Arc, fs};
-use odin_common::{datetime::EpochMillis, json_writer::JsonWritable};
+use odin_common::{BoundingBox, datetime::EpochMillis, json_writer::JsonWritable};
 use odin_lookout::{
     alert_west::{calibrate_fov, parse_catalog, parse_ptz_cameras, AlertWestConfig, AlertWestData},
-    viewshed::dem_area, CameraKind, CameraStore, LookoutConfig, SourceConfig, image_filename, sanitize_filename, split_camera_key,
-    LabelRect, yolo_labels, parse_yolo_labels, annotation_paths
+    viewshed::dem_area, CameraInfo, CameraKind, CameraStore, CatalogQuery, LookoutConfig, SourceConfig, image_filename, split_camera_key
 };
 
 const CATALOG: &str = "tests/data/alertwest_byloc.json";
@@ -225,34 +224,49 @@ fn test_dem_area () {
 
 #[test]
 fn test_filenames () {
-    assert_eq!( sanitize_filename( "alert_west"), "alert_west");
-    assert_eq!( sanitize_filename( "a/b c"), "a_b_c");
-
     // image names follow the normalize_files convention <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut> (Pacific Time)
     let camera = aw_data().camera( &Arc::from("2154")).unwrap(); // Axis-MtChaul, 2026-12-09T21:50:48Z, pan 292.83, zoom 1
     let fname = image_filename( &camera);
     println!("{fname}");
     assert_eq!( fname, "mtchaul__2026-12-09_135048__1__293.jpg");
+}
 
-    let (labels, attrs) = annotation_paths( std::path::Path::new("cache/alert_west/mtchaul__2026-12-09_135048__1__293.jpg"));
-    assert_eq!( labels.to_str().unwrap(), "cache/alert_west/mtchaul__2026-12-09_135048__1__293.txt");
-    assert_eq!( attrs.to_str().unwrap(), "cache/alert_west/mtchaul__2026-12-09_135048__1__293.yaml");
+
+fn info (id: &str, name: &str, lon: f64, lat: f64)->CameraInfo {
+    let source: Arc<str> = Arc::from("test");
+    CameraInfo {
+        key: Arc::from( format!("test/{id}")), source, id: Arc::from(id), kind: CameraKind::Ptz,
+        name: name.to_string(), provider: None, lon, lat, alt: 0.0, online: true, azimut: None, max_fov: 0.0,
+        last_update: EpochMillis::new(0)
+    }
 }
 
 #[test]
-fn test_yolo_labels () {
-    let rects = vec![
-        LabelRect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6, cls: 0 },
-        LabelRect { x0: 0.9, y0: 0.8, x1: 0.5, y1: 0.4, cls: 2 }, // unordered corners
-    ];
-    let s = yolo_labels( &rects);
-    println!("{s}");
-    assert_eq!( s, "0 0.200000 0.400000 0.200000 0.400000\n2 0.700000 0.600000 0.400000 0.400000\n");
+fn test_catalog_query () {
+    let a = info( "axn-ridge-1", "Ridge Peak 1", -122.0, 37.0);
+    let b = info( "bxn-valley", "Valley View", -120.0, 39.0);
 
-    let parsed = parse_yolo_labels( &format!("{s}invalid line\n"));
-    assert_eq!( parsed.len(), 2);
-    for (p, r) in parsed.iter().zip( [(0.1,0.2,0.3,0.6,0), (0.5,0.4,0.9,0.8,2)]) {
-        assert!( (p.x0 - r.0).abs() < 1e-6 && (p.y0 - r.1).abs() < 1e-6 && (p.x1 - r.2).abs() < 1e-6 && (p.y1 - r.3).abs() < 1e-6);
-        assert_eq!( p.cls, r.4);
-    }
+    let q = CatalogQuery::new( None, None).unwrap(); // no constraints
+    assert!( q.matches( &a) && q.matches( &b));
+
+    let q = CatalogQuery::new( None, Some("*ridge*")).unwrap(); // case insensitive name match
+    assert!( q.matches( &a) && !q.matches( &b));
+
+    let q = CatalogQuery::new( None, Some("test/bxn-*")).unwrap(); // key match
+    assert!( !q.matches( &a) && q.matches( &b));
+
+    let q = CatalogQuery::new( None, Some("*{peak,view}*")).unwrap(); // alternatives
+    assert!( q.matches( &a) && q.matches( &b));
+
+    let q = CatalogQuery::new( None, Some("  ")).unwrap(); // blank pattern is no pattern
+    assert!( q.pattern.is_none());
+
+    let bbox = BoundingBox::new( -123.0, 36.0, -121.0, 38.0);
+    let q = CatalogQuery::new( Some(bbox), None).unwrap();
+    assert!( q.matches( &a) && !q.matches( &b));
+
+    let q = CatalogQuery::new( Some(bbox), Some("*valley*")).unwrap(); // both have to match
+    assert!( !q.matches( &a) && !q.matches( &b));
+
+    assert!( CatalogQuery::new( None, Some("*{ridge")).is_err()); // unclosed alternatives
 }

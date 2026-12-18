@@ -8,7 +8,6 @@ build = "../build_resources.rs"
 # our ODIN crates
 odin_build = { workspace = true }
 odin_common = { workspace = true }
-odin_action = { workspace = true }
 odin_actor = { workspace = true }
 odin_server = { workspace = true }
 odin_cesium = { workspace = true }
@@ -17,15 +16,14 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
+rusqlite = { workspace = true }
+tokio-rusqlite = { workspace = true }
+chrono = { workspace = true }
 ron = { workspace = true }
 thiserror = { workspace = true }
-axum = { workspace = true }
-trait-set = { workspace = true }
 
-globset = { workspace = true }
-regex = {workspace = true }
 anyhow = { workspace = true }
-bytes = { workspace = true }
+clap = { workspace = true }
 
 
 [build-dependencies]

@@ -29,7 +29,7 @@ use serde::{Deserialize,Serialize};
 use tokio::task::JoinHandle;
 
 use odin_build::prelude::*;
-use odin_common::{fs::{self, get_filename_extension}, if_let, net, strings};
+use odin_common::{fs::{self, get_filename_extension}, if_let, label, net, strings};
 pub use odin_common::net::ServerAddr;
 
 pub mod prelude;
@@ -264,6 +264,240 @@ pub fn add_get_paths_route (spa: &mut spa::SpaComponents, mod_path: &str, roots:
                 async move {
                     let roots = roots.iter().map( |(name,dir)| (name.as_str(), dir.as_path()));
                     get_paths_response( roots, &root, max_depth)
+                }
+            }))
+    });
+}
+
+//--- snapshot paths (user extensible directory trees for permanently stored files such as snapshots and datasets)
+
+/// the logical root name of permanently stored snapshots (`$ODIN_ROOT/data/<crate>/snapshot/<dataset-path>/<filename>.*`)
+pub const SNAPSHOT_ROOT: &str = "snapshot";
+
+/// the snapshot dir relative `<path>/<filename>` (without extension) of a snapshot if `path` is a canonical relative
+/// directory path with max `max_path_depth` levels and `filename` is a canonical filename stem (see
+/// [`odin_common::fs::is_canonical_rel_path`]) other than the reserved [`DIR_ATTRIBUTES_STEM`], None otherwise
+pub fn snapshot_file (path: &str, filename: &str, max_path_depth: usize)->Option<String> {
+    (fs::is_canonical_rel_path( path, max_path_depth) && fs::is_canonical_rel_path( filename, 1) && filename != DIR_ATTRIBUTES_STEM)
+        .then( || format!("{path}/{filename}"))
+}
+
+/// is `file` a valid snapshot file reference (`<path>/<filename>`, see [`snapshot_file`])
+pub fn is_snapshot_file (file: &str, max_path_depth: usize)->bool {
+    match file.rsplit_once('/') {
+        Some((path, filename)) => snapshot_file( path, filename, max_path_depth).is_some(),
+        None => false
+    }
+}
+
+/// check that there is no stored snapshot `file` (`<path>/<filename>`) below `dir`, i.e. no file `<filename>.*` (any
+/// extension) in `<dir>/<path>`. Snapshots are never overwritten - their images are invariant and their annotations
+/// might have been edited by other users (which is only done through stamp checked updates, see
+/// [`store_snapshot_annotation`]). Returns a 409 (CONFLICT) error if the snapshot exists
+pub fn check_new_snapshot (dir: &Path, file: &str)->std::result::Result<(),(AxStatusCode,String)> {
+    let Some((path, filename)) = file.rsplit_once('/') else { return Err( (AxStatusCode::BAD_REQUEST, format!("invalid snapshot {file}"))) };
+    let exists = std::fs::read_dir( dir.join( path)).map( |rd| rd.flatten().any( |e| {
+        let p = e.path();
+        p.is_file() && p.file_stem().map( |s| s == filename).unwrap_or(false)
+    })).unwrap_or(false);
+    if exists { Err( (AxStatusCode::CONFLICT, format!("snapshot {file} already exists"))) } else { Ok(()) }
+}
+
+/// is `file_ext` a valid snapshot file reference with one of the extensions `exts` (`<path>/<filename>.<ext>`)
+pub fn is_snapshot_file_with_ext (file_ext: &str, max_path_depth: usize, exts: &[&str])->bool {
+    file_ext.rsplit_once('.')
+        .map( |(file,ext)| exts.contains( &ext) && is_snapshot_file( file, max_path_depth))
+        .unwrap_or(false)
+}
+
+/// the snapshot files `(<path>/<filename>, <ext>)` below `dir` (max `max_path_depth` dataset levels) that have one of
+/// the extensions `exts`. Files with non-canonical paths or names (e.g. manually copied or "._*" files of external
+/// drives) are ignored. This is blocking
+pub fn list_snapshot_files (dir: &Path, max_path_depth: usize, exts: &[&str])->Vec<(String,String)> {
+    fn collect (dir: &Path, prefix: &str, depth: usize, max_depth: usize, exts: &[&str], list: &mut Vec<(String,String)>) {
+        let Ok(rd) = std::fs::read_dir( dir) else { return };
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            if fname.starts_with('.') { continue }
+            let rel = if prefix.is_empty() { fname } else { format!("{prefix}/{fname}") };
+            let path = e.path();
+
+            if path.is_dir() {
+                if depth < max_depth { collect( &path, &rel, depth+1, max_depth, exts, list) }
+            } else if depth > 0 && is_snapshot_file_with_ext( &rel, max_depth, exts) {
+                if let Some((file,ext)) = rel.rsplit_once('.') { list.push( (file.to_string(), ext.to_string())) }
+            }
+        }
+    }
+    let mut list = Vec::new();
+    collect( dir, "", 0, max_path_depth, exts, &mut list);
+    list.sort();
+    list
+}
+
+/// the reserved filename stem of directory attribute files (`<dir>/_dir.yaml`, e.g. to describe the event of a dataset
+/// path). This is not a valid snapshot filename (see [`snapshot_file`]). Keeping the file inside of the directory makes
+/// sure it is not lost if the directory is copied or moved
+pub const DIR_ATTRIBUTES_STEM: &str = "_dir";
+pub const DIR_ATTRIBUTES_FILE: &str = "_dir.yaml";
+
+/// the stamps (see [`odin_common::label::file_stamp`]) of all directories below `dir` (max `max_depth` levels) that
+/// have attributes (a [`DIR_ATTRIBUTES_FILE`]), as JSON object `{<rel-dir>: <stamp>,..}`
+pub fn dir_attribute_stamps (dir: &Path, max_depth: usize)->serde_json::Map<String,serde_json::Value> {
+    list_subdirs( dir, max_depth).into_iter()
+        .filter_map( |p| {
+            let stamp = label::file_stamp( &dir.join( &p).join( DIR_ATTRIBUTES_FILE));
+            (stamp > 0).then( || (p, stamp.into()))
+        })
+        .collect()
+}
+
+/// the client representation of the directories of a logical `root` that is mapped to `dir`:
+/// `{root, maxDepth, paths:[<rel-dir>,..], attributes:{<rel-dir>:<stamp>,..}}`
+pub fn paths_payload (root: &str, dir: &Path, max_depth: usize)->serde_json::Value {
+    serde_json::json!({ "root": root, "maxDepth": max_depth, "paths": list_subdirs( dir, max_depth), "attributes": dir_attribute_stamps( dir, max_depth) })
+}
+
+/// the websocket message (of service `mod_path`) that notifies clients about changed directories of a logical `root`:
+/// `{"mod":<mod_path>,"paths":<paths_payload>}` (see [`paths_payload`]). Services send this on new connections, it is
+/// broadcast if paths or directory attributes were added, changed or removed
+pub fn paths_ws_msg (mod_path: &str, root: &str, dir: &Path, max_depth: usize)->String {
+    let payload = paths_payload( root, dir, max_depth);
+    format!(r#"{{"mod":{mod_path:?},"paths":{payload}}}"#)
+}
+
+/// broadcast the current directories of a logical `root` to all clients (e.g. after a directory was added or removed)
+pub async fn broadcast_paths (hserver: &odin_actor::prelude::ActorHandle<spa::SpaServerMsg>, mod_path: &str, root: &str, dir: &Path, max_depth: usize) {
+    let ws_msg = paths_ws_msg( mod_path, root, dir, max_depth);
+    if let Err(e) = hserver.send_msg( spa::BroadcastWsMsg{ws_msg}).await { eprintln!("failed to broadcast {root} paths: {e:?}") }
+}
+
+/// create the directory for a (canonical, see [`odin_common::fs::is_canonical_rel_path`]) relative `path` below `dir`
+pub async fn add_path (dir: &Path, path: &str, max_depth: usize)->std::result::Result<(),(AxStatusCode,String)> {
+    if !fs::is_canonical_rel_path( path, max_depth) {
+        return Err( (AxStatusCode::BAD_REQUEST, format!("invalid path '{path}' (max {max_depth} levels of [A-Za-z0-9_-] names)")))
+    }
+    tokio::fs::create_dir_all( dir.join( path)).await
+        .map_err( |e| (AxStatusCode::INTERNAL_SERVER_ERROR, format!("failed to create path '{path}': {e}")))
+}
+
+/// remove the directory of a (canonical) relative `path` below `dir` with all its contents. Callers have to make sure
+/// there are no pending operations on its contents
+pub async fn remove_path (dir: &Path, path: &str, max_depth: usize)->std::result::Result<(),(AxStatusCode,String)> {
+    if !fs::is_canonical_rel_path( path, max_depth) { return Err( (AxStatusCode::BAD_REQUEST, format!("invalid path '{path}'"))) }
+    let path_dir = dir.join( path);
+    if !path_dir.is_dir() { return Err( (AxStatusCode::NOT_FOUND, format!("unknown path '{path}'"))) }
+    tokio::fs::remove_dir_all( &path_dir).await
+        .map_err( |e| (AxStatusCode::INTERNAL_SERVER_ERROR, format!("failed to remove path '{path}': {e}")))
+}
+
+//--- stamp checked annotation updates (concurrent edits of snapshot annotations by several users)
+
+/// serializes stamp check and update of annotation files so that concurrent saves can't both pass the check
+static ANNOTATION_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new( || tokio::sync::Mutex::new(()));
+
+/// the 409 (CONFLICT) response for an update of `what` that was based on an outdated stamp: `{error, stamp}` with the
+/// current stamp, which clients can send to overwrite the changes of the other user
+pub fn stamp_conflict_response (what: &str, current_stamp: u64)->Response {
+    (AxStatusCode::CONFLICT, axum::Json( serde_json::json!({ "error": format!("{what} was changed by another user"), "stamp": current_stamp }))).into_response()
+}
+
+fn store_error_response (e: std::io::Error, what: &str)->Response {
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        (AxStatusCode::BAD_REQUEST, e.to_string()).into_response()
+    } else {
+        (AxStatusCode::INTERNAL_SERVER_ERROR, format!("failed to store {what}: {e}")).into_response()
+    }
+}
+
+/// store the annotation files of a (permanently stored) snapshot image (see [`label::store_annotation`]). If `stamp`
+/// is set it has to be the current [`label::annotation_stamp`] of the image, otherwise the files were changed since
+/// the client loaded them and the update is rejected with a [`stamp_conflict_response`]. Returns the new annotation
+/// stamp of the image
+pub async fn store_snapshot_annotation (img_path: &Path, rects: Option<&[label::LabelRect]>, attributes: Option<&str>,
+                                        stamp: Option<u64>, what: &str)->std::result::Result<u64,Response> {
+    let _lock = ANNOTATION_LOCK.lock().await;
+    if let Some(stamp) = stamp {
+        let current = label::annotation_stamp( img_path);
+        if current != stamp { return Err( stamp_conflict_response( what, current)) }
+    }
+    label::store_annotation( img_path, rects, attributes).await.map_err( |e| store_error_response( e, what))?;
+    Ok( label::annotation_stamp( img_path))
+}
+
+/// store (or remove if empty) the [`DIR_ATTRIBUTES_FILE`] of `dir`, with the same stamp check as
+/// [`store_snapshot_annotation`]. Returns the new stamp (0 if removed)
+pub async fn store_dir_attributes (dir: &Path, attributes: &str, stamp: Option<u64>, what: &str)->std::result::Result<u64,Response> {
+    let path = dir.join( DIR_ATTRIBUTES_FILE);
+    let _lock = ANNOTATION_LOCK.lock().await;
+    if let Some(stamp) = stamp {
+        let current = label::file_stamp( &path);
+        if current != stamp { return Err( stamp_conflict_response( what, current)) }
+    }
+    label::store_attributes( &path, attributes).await.map_err( |e| store_error_response( e, what))?;
+    Ok( label::file_stamp( &path))
+}
+
+#[derive(Deserialize)]
+struct AddPathPayload { path: String }
+
+#[derive(Deserialize)]
+struct DirAttributesPayload { path: String, attributes: String, #[serde(default)] stamp: Option<u64> }
+
+/// add the routes of a user extensible directory tree with logical name `root` that is mapped to `dir` (max `max_depth`
+/// levels), which is used by client side `ui_windows.SnapshotWindow`s and `ui_windows.SnapshotTree`s:
+///   - GET `get-paths/<mod_path>/<root>` (see [`add_get_paths_route`])
+///   - POST `add-path/<mod_path>/<root>` with `{path}`: create a new directory. The new directory list is broadcast to all
+///     clients as `paths` message of `mod_path` (see [`paths_ws_msg`]) and returned as [`paths_payload`]
+///   - GET `dir-attributes/<mod_path>/<root>/<path>`: the [`DIR_ATTRIBUTES_FILE`] of a directory
+///   - POST `dir-attributes/<mod_path>/<root>` with `{path, attributes, stamp}`: store (or remove if empty) directory
+///     attributes (see [`store_dir_attributes`]). The new stamps are broadcast as `paths` message, the response is
+///     `{path, stamp}`
+/// Paths are only added by this route, removing them is up to the service (which sees their contents)
+pub fn add_snapshot_path_routes (spa: &mut spa::SpaComponents, mod_path: &str, root: &str, dir: PathBuf, max_depth: usize) {
+    add_get_paths_route( spa, mod_path, vec![ (root.to_string(), dir.clone()) ], max_depth);
+
+    let (mod_path, root) = (mod_path.to_string(), root.to_string());
+    {
+        let (mod_path, root, dir) = (mod_path.clone(), root.clone(), dir.clone());
+        spa.add_route( move |router, spa_server_state| {
+            let hserver = spa_server_state.hself.clone();
+            router.route( &format!("/{}/add-path/{}/{}", spa_server_state.name.as_str(), mod_path, root),
+                axum::routing::post( move |axum::Json(p): axum::Json<AddPathPayload>| async move {
+                    match add_path( &dir, &p.path, max_depth).await {
+                        Ok(()) => {
+                            broadcast_paths( &hserver, &mod_path, &root, &dir, max_depth).await;
+                            axum::Json( paths_payload( &root, &dir, max_depth)).into_response()
+                        }
+                        Err(e) => e.into_response()
+                    }
+                }))
+        });
+    }
+    {
+        let (mod_path, root, dir) = (mod_path.clone(), root.clone(), dir.clone());
+        spa.add_route( move |router, spa_server_state| {
+            router.route( &format!("/{}/dir-attributes/{}/{}/{{*path}}", spa_server_state.name.as_str(), mod_path, root),
+                axum::routing::get( move |axum::extract::Path(path): axum::extract::Path<String>| async move {
+                    if !fs::is_canonical_rel_path( &path, max_depth) { return (AxStatusCode::BAD_REQUEST, "invalid path").into_response() }
+                    file_response( dir.join( &path).join( DIR_ATTRIBUTES_FILE), false).await.into_response()
+                }))
+        });
+    }
+    spa.add_route( move |router, spa_server_state| {
+        let hserver = spa_server_state.hself.clone();
+        router.route( &format!("/{}/dir-attributes/{}/{}", spa_server_state.name.as_str(), mod_path, root),
+            axum::routing::post( move |axum::Json(p): axum::Json<DirAttributesPayload>| async move {
+                if !fs::is_canonical_rel_path( &p.path, max_depth) { return (AxStatusCode::BAD_REQUEST, "invalid path").into_response() }
+                let path_dir = dir.join( &p.path);
+                if !path_dir.is_dir() { return (AxStatusCode::NOT_FOUND, format!("unknown path '{}'", p.path)).into_response() }
+
+                match store_dir_attributes( &path_dir, &p.attributes, p.stamp, &format!("attributes of {}", p.path)).await {
+                    Ok(stamp) => {
+                        broadcast_paths( &hserver, &mod_path, &root, &dir, max_depth).await;
+                        axum::Json( serde_json::json!({ "path": p.path, "stamp": stamp })).into_response()
+                    }
+                    Err(resp) => resp
                 }
             }))
     });

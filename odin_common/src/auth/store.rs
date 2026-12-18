@@ -18,13 +18,16 @@
 //! Secrets are never stored in clear: session and invite tokens are stored as SHA-256 hashes, passwords as argon2
 //! hashes. TOTP secrets have to be stored as they are (they are required to verify codes), hence the database file is
 //! created with owner-only permissions.
+//!
+//! The store uses a single [`tokio_rusqlite::Connection`], i.e. all database operations are executed sequentially in
+//! the background thread of that connection. Auth operations are small and infrequent, so we don't need a pool
 
 use std::{path::Path, time::Duration};
-use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow}};
+use rusqlite::{params, ErrorCode, Params, Row};
 use super::{AuthError, AuthResult};
 
-impl From<sqlx::Error> for AuthError {
-    fn from (e: sqlx::Error)->Self { AuthError::Db( e.to_string()) }
+impl From<rusqlite::Error> for AuthError {
+    fn from (e: rusqlite::Error)->Self { AuthError::Db( e.to_string()) }
 }
 
 const SCHEMA: &[&'static str] = &[
@@ -75,16 +78,16 @@ pub struct UserRecord {
 }
 
 impl UserRecord {
-    fn from_row (row: &SqliteRow)->AuthResult<Self> {
+    fn from_row (row: &Row)->AuthResult<Self> {
         Ok( UserRecord {
-            id: row.try_get("id")?,
-            name: row.try_get("name")?,
-            roles: row.try_get("roles")?,
-            created: row.try_get("created")?,
-            expires: row.try_get("expires")?,
-            disabled: row.try_get::<i64,_>("disabled")? != 0,
-            epoch: row.try_get("epoch")?,
-            webauthn_id: row.try_get("webauthn_id")?,
+            id: row.get("id")?,
+            name: row.get("name")?,
+            roles: row.get("roles")?,
+            created: row.get("created")?,
+            expires: row.get("expires")?,
+            disabled: row.get::<_,i64>("disabled")? != 0,
+            epoch: row.get("epoch")?,
+            webauthn_id: row.get("webauthn_id")?,
         })
     }
 
@@ -122,15 +125,15 @@ pub struct CredentialRecord {
 }
 
 impl CredentialRecord {
-    fn from_row (row: &SqliteRow)->AuthResult<Self> {
+    fn from_row (row: &Row)->AuthResult<Self> {
         Ok( CredentialRecord {
-            id: row.try_get("id")?,
-            user_id: row.try_get("user_id")?,
-            kind: CredentialKind::parse( row.try_get::<&str,_>("kind")?)?,
-            label: row.try_get("label")?,
-            data: row.try_get("data")?,
-            created: row.try_get("created")?,
-            last_used: row.try_get("last_used")?,
+            id: row.get("id")?,
+            user_id: row.get("user_id")?,
+            kind: CredentialKind::parse( &row.get::<_,String>("kind")?)?,
+            label: row.get("label")?,
+            data: row.get("data")?,
+            created: row.get("created")?,
+            last_used: row.get("last_used")?,
         })
     }
 }
@@ -146,22 +149,50 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
-    fn from_row (row: &SqliteRow)->AuthResult<Self> {
+    fn from_row (row: &Row)->AuthResult<Self> {
         Ok( SessionRecord {
-            token_hash: row.try_get("token_hash")?,
-            user_id: row.try_get("user_id")?,
-            epoch: row.try_get("epoch")?,
-            created: row.try_get("created")?,
-            expires: row.try_get("expires")?,
-            remote: row.try_get("remote")?,
+            token_hash: row.get("token_hash")?,
+            user_id: row.get("user_id")?,
+            epoch: row.get("epoch")?,
+            created: row.get("created")?,
+            expires: row.get("expires")?,
+            remote: row.get("remote")?,
         })
     }
 }
 
+//--- query helpers (executed within the connection thread)
+
+fn query_all<T,P: Params> (conn: &rusqlite::Connection, sql: &str, params: P, f: fn(&Row)->AuthResult<T>)->AuthResult<Vec<T>> {
+    let mut stmt = conn.prepare_cached( sql)?;
+    let mut rows = stmt.query( params)?;
+    let mut list = Vec::new();
+    while let Some(row) = rows.next()? { list.push( f(row)?) }
+    Ok(list)
+}
+
+fn query_opt<T,P: Params> (conn: &rusqlite::Connection, sql: &str, params: P, f: fn(&Row)->AuthResult<T>)->AuthResult<Option<T>> {
+    let mut stmt = conn.prepare_cached( sql)?;
+    let mut rows = stmt.query( params)?;
+    rows.next()?.map( f).transpose()
+}
+
+fn execute<P: Params> (conn: &rusqlite::Connection, sql: &str, params: P)->AuthResult<u64> {
+    Ok( conn.prepare_cached( sql)?.execute( params)? as u64)
+}
+
+fn is_unique_violation (e: &rusqlite::Error)->bool {
+    matches!( e, rusqlite::Error::SqliteFailure( fe, _) if fe.code == ErrorCode::ConstraintViolation)
+}
+
 /// the persistent auth data store
-#[derive(Debug,Clone)]
+#[derive(Clone)]
 pub struct AuthStore {
-    pool: SqlitePool,
+    conn: tokio_rusqlite::Connection,
+}
+
+impl std::fmt::Debug for AuthStore {
+    fn fmt (&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result { write!( f, "AuthStore") }
 }
 
 impl AuthStore {
@@ -169,172 +200,201 @@ impl AuthStore {
     pub async fn open (path: &Path)->AuthResult<Self> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all( dir).map_err( |e| AuthError::Db( format!("cannot create {dir:?}: {e}")))?; }
         let is_new = !path.exists();
-        let options = SqliteConnectOptions::new()
-            .filename( path)
-            .create_if_missing( true)
-            .foreign_keys( true)
-            .journal_mode( SqliteJournalMode::Wal)
-            .busy_timeout( Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new().max_connections( 4).connect_with( options).await?;
+        let conn = tokio_rusqlite::Connection::open( path).await
+            .map_err( |e| AuthError::Db( format!("cannot open auth db {path:?}: {e}")))?;
         if is_new { restrict_permissions( path); }
-        let store = AuthStore{ pool };
-        store.create_schema().await?;
+
+        let store = AuthStore{ conn };
+        store.call( |conn| {
+            conn.query_row( "pragma journal_mode = wal", [], |_| Ok(()))?; // returns the new mode
+            conn.busy_timeout( Duration::from_secs(5))?;
+            Ok(())
+        }).await?;
+        store.initialize().await?;
         Ok(store)
     }
 
     /// in-memory database (for tests)
     pub async fn open_memory ()->AuthResult<Self> {
-        let options = SqliteConnectOptions::new().in_memory( true).foreign_keys( true);
-        // each connection of an in-memory db is a separate db, hence we only use one connection that never expires
-        let pool = SqlitePoolOptions::new().max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None)
-            .connect_with( options).await?;
-        let store = AuthStore{ pool };
-        store.create_schema().await?;
+        let conn = tokio_rusqlite::Connection::open_in_memory().await?;
+        let store = AuthStore{ conn };
+        store.initialize().await?;
         Ok(store)
     }
 
-    async fn create_schema (&self)->AuthResult<()> {
-        for stmt in SCHEMA {
-            sqlx::query( *stmt).execute( &self.pool).await?;
-        }
-        Ok(())
+    async fn initialize (&self)->AuthResult<()> {
+        self.call( |conn| {
+            conn.pragma_update( None, "foreign_keys", true)?;
+            for stmt in SCHEMA { conn.execute( stmt, [])?; }
+            Ok(())
+        }).await
+    }
+
+    /// execute `f` in the connection thread
+    async fn call<R,F> (&self, f: F)->AuthResult<R>
+        where F: FnOnce(&mut rusqlite::Connection)->AuthResult<R> + Send + 'static, R: Send + 'static
+    {
+        self.conn.call( f).await.map_err( |e| match e {
+            tokio_rusqlite::Error::Error(e) => e,
+            e => AuthError::Db( e.to_string())
+        })
     }
 
     //--- users
 
     pub async fn add_user (&self, name: &str, roles: &str, expires: Option<i64>, webauthn_id: &str, now: i64)->AuthResult<i64> {
-        let res = sqlx::query( "insert into users (name, roles, created, expires, webauthn_id) values (?,?,?,?,?)")
-            .bind( name).bind( roles).bind( now).bind( expires).bind( webauthn_id)
-            .execute( &self.pool).await;
-        match res {
-            Ok(r) => Ok( r.last_insert_rowid()),
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err( AuthError::InvalidInput( format!("user '{name}' already exists"))),
-            Err(e) => Err( e.into())
-        }
+        let (name, roles, webauthn_id) = (name.to_string(), roles.to_string(), webauthn_id.to_string());
+        self.call( move |conn| {
+            match conn.execute( "insert into users (name, roles, created, expires, webauthn_id) values (?,?,?,?,?)",
+                                params![name, roles, now, expires, webauthn_id]) {
+                Ok(_) => Ok( conn.last_insert_rowid()),
+                Err(e) if is_unique_violation( &e) => Err( AuthError::InvalidInput( format!("user '{name}' already exists"))),
+                Err(e) => Err( e.into())
+            }
+        }).await
     }
 
     pub async fn user_by_name (&self, name: &str)->AuthResult<Option<UserRecord>> {
-        let row = sqlx::query( "select * from users where name = ?").bind( name).fetch_optional( &self.pool).await?;
-        row.map( |r| UserRecord::from_row( &r)).transpose()
+        let name = name.to_string();
+        self.call( move |conn| query_opt( conn, "select * from users where name = ?", [name], UserRecord::from_row)).await
     }
 
     pub async fn user (&self, id: i64)->AuthResult<Option<UserRecord>> {
-        let row = sqlx::query( "select * from users where id = ?").bind( id).fetch_optional( &self.pool).await?;
-        row.map( |r| UserRecord::from_row( &r)).transpose()
+        self.call( move |conn| query_opt( conn, "select * from users where id = ?", [id], UserRecord::from_row)).await
     }
 
     pub async fn users (&self)->AuthResult<Vec<UserRecord>> {
-        let rows = sqlx::query( "select * from users order by name").fetch_all( &self.pool).await?;
-        rows.iter().map( UserRecord::from_row).collect()
+        self.call( |conn| query_all( conn, "select * from users order by name", [], UserRecord::from_row)).await
     }
 
     pub async fn set_roles (&self, name: &str, roles: &str)->AuthResult<bool> {
-        Ok( sqlx::query( "update users set roles = ? where name = ?").bind( roles).bind( name).execute( &self.pool).await?.rows_affected() > 0)
+        let (name, roles) = (name.to_string(), roles.to_string());
+        self.call( move |conn| Ok( execute( conn, "update users set roles = ? where name = ?", [roles, name])? > 0)).await
     }
 
     pub async fn set_expires (&self, name: &str, expires: Option<i64>)->AuthResult<bool> {
-        Ok( sqlx::query( "update users set expires = ? where name = ?").bind( expires).bind( name).execute( &self.pool).await?.rows_affected() > 0)
+        let name = name.to_string();
+        self.call( move |conn| Ok( execute( conn, "update users set expires = ? where name = ?", params![expires, name])? > 0)).await
     }
 
     /// disabling a user also invalidates all its sessions
     pub async fn set_disabled (&self, name: &str, disabled: bool)->AuthResult<bool> {
-        Ok( sqlx::query( "update users set disabled = ?, epoch = epoch + 1 where name = ?")
-            .bind( disabled as i64).bind( name).execute( &self.pool).await?.rows_affected() > 0)
+        let name = name.to_string();
+        self.call( move |conn| {
+            Ok( execute( conn, "update users set disabled = ?, epoch = epoch + 1 where name = ?", params![disabled as i64, name])? > 0)
+        }).await
     }
 
     /// invalidate all sessions of a user
     pub async fn bump_epoch (&self, name: &str)->AuthResult<bool> {
-        let n = sqlx::query( "update users set epoch = epoch + 1 where name = ?").bind( name).execute( &self.pool).await?.rows_affected();
-        sqlx::query( "delete from sessions where user_id = (select id from users where name = ?)").bind( name).execute( &self.pool).await?;
-        Ok( n > 0)
+        let name = name.to_string();
+        self.call( move |conn| {
+            let n = execute( conn, "update users set epoch = epoch + 1 where name = ?", [&name])?;
+            execute( conn, "delete from sessions where user_id = (select id from users where name = ?)", [&name])?;
+            Ok( n > 0)
+        }).await
     }
 
     /// remove user and all related credentials, invites and sessions
     pub async fn remove_user (&self, name: &str)->AuthResult<bool> {
-        Ok( sqlx::query( "delete from users where name = ?").bind( name).execute( &self.pool).await?.rows_affected() > 0)
+        let name = name.to_string();
+        self.call( move |conn| Ok( execute( conn, "delete from users where name = ?", [name])? > 0)).await
     }
 
     //--- credentials
 
     pub async fn add_credential (&self, user_id: i64, kind: CredentialKind, label: Option<&str>, data: &str, now: i64)->AuthResult<i64> {
-        let r = sqlx::query( "insert into credentials (user_id, kind, label, data, created) values (?,?,?,?,?)")
-            .bind( user_id).bind( kind.as_str()).bind( label).bind( data).bind( now)
-            .execute( &self.pool).await?;
-        Ok( r.last_insert_rowid())
+        let (label, data) = (label.map( |s| s.to_string()), data.to_string());
+        self.call( move |conn| {
+            execute( conn, "insert into credentials (user_id, kind, label, data, created) values (?,?,?,?,?)",
+                     params![user_id, kind.as_str(), label, data, now])?;
+            Ok( conn.last_insert_rowid())
+        }).await
     }
 
     pub async fn credentials (&self, user_id: i64, kind: Option<CredentialKind>)->AuthResult<Vec<CredentialRecord>> {
-        let rows = match kind {
-            Some(kind) => sqlx::query( "select * from credentials where user_id = ? and kind = ? order by id")
-                .bind( user_id).bind( kind.as_str()).fetch_all( &self.pool).await?,
-            None => sqlx::query( "select * from credentials where user_id = ? order by id")
-                .bind( user_id).fetch_all( &self.pool).await?,
-        };
-        rows.iter().map( CredentialRecord::from_row).collect()
+        self.call( move |conn| match kind {
+            Some(kind) => query_all( conn, "select * from credentials where user_id = ? and kind = ? order by id",
+                                     params![user_id, kind.as_str()], CredentialRecord::from_row),
+            None => query_all( conn, "select * from credentials where user_id = ? order by id", [user_id], CredentialRecord::from_row),
+        }).await
     }
 
     pub async fn update_credential (&self, id: i64, data: &str, last_used: i64)->AuthResult<()> {
-        sqlx::query( "update credentials set data = ?, last_used = ? where id = ?").bind( data).bind( last_used).bind( id).execute( &self.pool).await?;
-        Ok(())
+        let data = data.to_string();
+        self.call( move |conn| {
+            execute( conn, "update credentials set data = ?, last_used = ? where id = ?", params![data, last_used, id])?;
+            Ok(())
+        }).await
     }
 
     pub async fn remove_credentials (&self, user_id: i64, kind: Option<CredentialKind>)->AuthResult<u64> {
-        let r = match kind {
-            Some(kind) => sqlx::query( "delete from credentials where user_id = ? and kind = ?").bind( user_id).bind( kind.as_str()).execute( &self.pool).await?,
-            None => sqlx::query( "delete from credentials where user_id = ?").bind( user_id).execute( &self.pool).await?,
-        };
-        Ok( r.rows_affected())
+        self.call( move |conn| match kind {
+            Some(kind) => execute( conn, "delete from credentials where user_id = ? and kind = ?", params![user_id, kind.as_str()]),
+            None => execute( conn, "delete from credentials where user_id = ?", [user_id]),
+        }).await
     }
 
     //--- invites
 
     pub async fn add_invite (&self, token_hash: &str, user_id: i64, expires: i64)->AuthResult<()> {
-        sqlx::query( "insert into invites (token_hash, user_id, expires) values (?,?,?)").bind( token_hash).bind( user_id).bind( expires).execute( &self.pool).await?;
-        Ok(())
+        let token_hash = token_hash.to_string();
+        self.call( move |conn| {
+            execute( conn, "insert into invites (token_hash, user_id, expires) values (?,?,?)", params![token_hash, user_id, expires])?;
+            Ok(())
+        }).await
     }
 
     /// user id of a valid (unexpired) invite
     pub async fn invite_user (&self, token_hash: &str, now: i64)->AuthResult<Option<i64>> {
-        let row = sqlx::query( "select user_id from invites where token_hash = ? and expires > ?").bind( token_hash).bind( now).fetch_optional( &self.pool).await?;
-        Ok( row.map( |r| r.try_get("user_id")).transpose()?)
+        let token_hash = token_hash.to_string();
+        self.call( move |conn| {
+            query_opt( conn, "select user_id from invites where token_hash = ? and expires > ?", params![token_hash, now],
+                       |row| Ok( row.get("user_id")?))
+        }).await
     }
 
     pub async fn remove_invite (&self, token_hash: &str)->AuthResult<bool> {
-        Ok( sqlx::query( "delete from invites where token_hash = ?").bind( token_hash).execute( &self.pool).await?.rows_affected() > 0)
+        let token_hash = token_hash.to_string();
+        self.call( move |conn| Ok( execute( conn, "delete from invites where token_hash = ?", [token_hash])? > 0)).await
     }
 
     pub async fn remove_user_invites (&self, user_id: i64)->AuthResult<u64> {
-        Ok( sqlx::query( "delete from invites where user_id = ?").bind( user_id).execute( &self.pool).await?.rows_affected())
+        self.call( move |conn| execute( conn, "delete from invites where user_id = ?", [user_id])).await
     }
 
     //--- sessions
 
     pub async fn add_session (&self, s: &SessionRecord)->AuthResult<()> {
-        sqlx::query( "insert into sessions (token_hash, user_id, epoch, created, expires, remote) values (?,?,?,?,?,?)")
-            .bind( &s.token_hash).bind( s.user_id).bind( s.epoch).bind( s.created).bind( s.expires).bind( &s.remote)
-            .execute( &self.pool).await?;
-        Ok(())
+        let s = s.clone();
+        self.call( move |conn| {
+            execute( conn, "insert into sessions (token_hash, user_id, epoch, created, expires, remote) values (?,?,?,?,?,?)",
+                     params![s.token_hash, s.user_id, s.epoch, s.created, s.expires, s.remote])?;
+            Ok(())
+        }).await
     }
 
     pub async fn session (&self, token_hash: &str)->AuthResult<Option<SessionRecord>> {
-        let row = sqlx::query( "select * from sessions where token_hash = ?").bind( token_hash).fetch_optional( &self.pool).await?;
-        row.map( |r| SessionRecord::from_row( &r)).transpose()
+        let token_hash = token_hash.to_string();
+        self.call( move |conn| query_opt( conn, "select * from sessions where token_hash = ?", [token_hash], SessionRecord::from_row)).await
     }
 
     pub async fn remove_session (&self, token_hash: &str)->AuthResult<bool> {
-        Ok( sqlx::query( "delete from sessions where token_hash = ?").bind( token_hash).execute( &self.pool).await?.rows_affected() > 0)
+        let token_hash = token_hash.to_string();
+        self.call( move |conn| Ok( execute( conn, "delete from sessions where token_hash = ?", [token_hash])? > 0)).await
     }
 
     pub async fn user_sessions (&self, user_id: i64)->AuthResult<Vec<SessionRecord>> {
-        let rows = sqlx::query( "select * from sessions where user_id = ? order by created").bind( user_id).fetch_all( &self.pool).await?;
-        rows.iter().map( SessionRecord::from_row).collect()
+        self.call( move |conn| query_all( conn, "select * from sessions where user_id = ? order by created", [user_id], SessionRecord::from_row)).await
     }
 
     /// remove expired sessions and invites
     pub async fn purge_expired (&self, now: i64)->AuthResult<u64> {
-        let n = sqlx::query( "delete from sessions where expires <= ?").bind( now).execute( &self.pool).await?.rows_affected();
-        let m = sqlx::query( "delete from invites where expires <= ?").bind( now).execute( &self.pool).await?.rows_affected();
-        Ok( n + m)
+        self.call( move |conn| {
+            let n = execute( conn, "delete from sessions where expires <= ?", [now])?;
+            let m = execute( conn, "delete from invites where expires <= ?", [now])?;
+            Ok( n + m)
+        }).await
     }
 }
 

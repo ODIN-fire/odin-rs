@@ -17,7 +17,6 @@
 import { config } from "./odin_nfdrs_config.js";
 
 import * as util from "../odin_server/ui_util.js";
-import * as data from "../odin_server/ui_data.js";
 import * as ui from "../odin_server/ui.js";
 import * as dialogs from "../odin_server/ui_dialogs.js";
 import * as ws from "../odin_server/ws.js";
@@ -148,7 +147,6 @@ var colorMaps = new Map();  // field -> { field, descr, unit, entries: [{color,c
 var area = undefined;       // the selected area (main.GeoRect)
 var areaAsset = undefined;
 
-var sharedAreasView = undefined;
 var runView = undefined;
 var shownItem = undefined;  // the (single) product item that is currently displayed
 var selectedHour = 0;       // forecast hour index we keep when switching tabs or runs
@@ -168,7 +166,6 @@ initColorMapView();
 initRequestChoices();
 
 ws.addWsHandler( MOD_PATH, handleWsMessages);
-main.addShareHandler( handleShareMessage);
 odinCesium.initLayerPanel("nfdrs", config, showNfdrs);
 console.log("odin_nfdrs initialized");
 
@@ -184,13 +181,12 @@ function createWindow() {
     return ui.Window("NFDRS", "nfdrs", "./asset/odin_nfdrs/nfdrs-icon.svg")(
         ui.LayerPanel("nfdrs"),
         ui.Panel("input", false)(
-            (sharedAreasView = ui.TreeList("nfdrs.areas", 8, "32rem", setAreaFromSelection)),
-            ui.RowContainer()(
-                ui.TextInput("area", "nfdrs.bounds", "20rem", { placeHolder: "enter lat,lon bounds (WSEN order)", changeAction: setAreaFromInput, isFixed: true }),
-                ui.Button("pick", pickArea),
-                ui.Button("clear", clearArea),
-                ui.Button("zoom", zoomToArea)
-            ),
+            ui.GeoRectEntryGroup("nfdrs.bounds", {
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                keySuggestion: "rect/",
+                onChange: areaChanged,
+                zoom: zoomToBounds
+            }),
             ui.RowContainer()(
                 ui.TextInput("name", "nfdrs.name", "15rem", { placeHolder: "name of NFDRS run", isFixed: true }),
                 ui.CheckBox("show", showInputBounds, "nfdrs.showArea"),
@@ -588,60 +584,27 @@ function getRunName() {
     return (name && name.trim().length > 0) ? name.trim() : "area";
 }
 
-function clearArea() {
-    ui.setField("nfdrs.bounds", null);
-    area = undefined;
-    clearAreaAsset();
-}
-
-function pickArea (event) { // mouse selection
-    odinCesium.enterGeoRect((rect) => {
-        if (rect) {
-            ui.setField("nfdrs.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
-            setArea(rect);
-        }
-    });
-}
-
-function setAreaFromInput (event) { // text field input (WSEN)
-    let input = event.target.value;
-    if (input && input.length > 0) {
-        let a = input.split(',');
-        let west = parseFloat(a[0]);
-        let south = parseFloat(a[1]);
-        let east = parseFloat(a[2]);
-        let north = parseFloat(a[3]);
-
-        if (isNaN(west) || isNaN(south) || isNaN(east) || isNaN(north) || west >= east || south >= north) {
-            dialogs.alert("invalid input (need west,south,east,north as comma separated degrees)");
-        } else {
-            setArea( new main.GeoRect( west, south, east, north));
-        }
+// area entry changes (text input, pick, shared item selection or clear)
+function areaChanged (rect, source, item) {
+    if (rect) {
+        if (item) ui.setField("nfdrs.name", item.key); // default name for this area (can be edited)
+        setArea( rect);
+    } else {
+        area = undefined;
+        clearAreaAsset();
     }
 }
 
 function setAreaFromRun(e) {
     if (e) {
         let rect = e.run.bbox;
-        ui.setField("nfdrs.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
+        ui.setGeoEntryValue("nfdrs.bounds", rect);
         ui.setDTGEntryDate("nfdrs.date", e.run.date);
         ui.setField("nfdrs.name", e.run.name); // default name for this area (can be edited)
 
         setArea( new main.GeoRect( rect.west, rect.south, rect.east, rect.north));
     }
     // if no run is selected we keep the current input values
-}
-
-function setAreaFromSelection (event) {
-    let sharedItem = ui.getSelectedListItem(sharedAreasView);
-    if (sharedItem) {
-        let rect = sharedItem.value.data;
-        ui.setField("nfdrs.bounds", util.degreesToString([rect.west, rect.south, rect.east, rect.north], util.fmax_3));
-        ui.setField("nfdrs.name", sharedItem.key); // default name for this area (can be edited)
-        setArea(rect);
-    } else {
-        clearArea();
-    }
 }
 
 // this is called whenever the area input changes (text input, pick, shared area or run selection)
@@ -678,10 +641,6 @@ function clearAreaAsset() {
     }
 }
 
-function zoomToArea (event) {
-    if (area) zoomToBounds(area);
-}
-
 function zoomToBounds (b) {
     let rect = Cesium.Rectangle.fromDegrees( b.west, b.south, b.east, b.north);
     let cameraPos = odinCesium.viewer.camera.getRectangleCameraCoordinates(rect);
@@ -703,39 +662,3 @@ function showNfdrs (cond) {
 
 /* #endregion layer visibility */
 
-/* #region shared items *********************************************************************************************/
-
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) { // we get that no matter what the share implementation is
-        updateSharedAreas();
-
-    } else if (main.isShareInitialized()) {
-        if (msg.setShared) {
-            let sharedItem = msg.setShared;
-            if (sharedItem.key.match(BBOX_PATTERN)) {
-                updateSharedAreas();
-            }
-        }
-    }
-}
-
-function updateSharedAreas() {
-    let areas = getSharedAreas();
-    let tree = data.ExpandableTreeNode.from( areas, e=>e.key );
-    ui.setTree( sharedAreasView, tree);
-}
-
-const BBOX_PATTERN = util.glob2regexp("{**/rect/**,**/rect}"); // any pathname with 'rect' in it
-
-function getSharedAreas() {
-    let areas = [];
-    let items = main.getAllMatchingSharedItems( BBOX_PATTERN);
-    for (let item of items) {
-        if (item.value.type == "GeoRect") {
-            areas.push( item);
-        }
-    }
-    return areas;
-}
-
-/* #endregion shared items */

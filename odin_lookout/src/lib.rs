@@ -19,7 +19,7 @@
 //! cameras, and clients explicitly subscribe to the cameras they want to see. See the `odin_lookout.md` doc for
 //! design rationale
 
-use std::{collections::{HashMap,HashSet,VecDeque}, path::{Path,PathBuf}, sync::Arc};
+use std::{collections::{HashMap,HashSet,VecDeque}, path::PathBuf, sync::Arc};
 use serde::{Serialize,Deserialize,Deserializer};
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -28,7 +28,7 @@ use uom::si::{f64::Length, length::meter};
 use odin_build::{define_load_config, define_load_asset, pkg_cache_dir};
 use odin_actor::prelude::*;
 use odin_common::{
-    BoundingBox, angle::{Angle360, Angle90}, cartesian3::Cartesian3, datetime::EpochMillis,
+    BoundingBox, fs::sanitize_filename, angle::{Angle360, Angle90}, cartesian3::Cartesian3, datetime::EpochMillis,
     geo::GeoPoint3, json_writer::{JsonWritable, JsonWriter, NumFormat}
 };
 use odin_dem::{DemSource, RayHit, RayQuery};
@@ -36,7 +36,7 @@ use odin_server::{spa::SpaService, ws_service::ws_msg_from_json};
 use odin_macro::public_struct;
 
 pub mod errors;
-use errors::Result;
+use errors::{OdinLookoutError, Result};
 
 pub mod alert_west;
 use alert_west::AlertWestConfig;
@@ -108,6 +108,32 @@ impl CameraInfo {
 
     pub fn is_in (&self, bbox: &BoundingBox<f64>)->bool {
         self.lon >= bbox.west && self.lon <= bbox.east && self.lat >= bbox.south && self.lat <= bbox.north
+    }
+}
+
+/// a catalog query of a client: cameras within an optional area and/or with a name or key matching an optional
+/// (case insensitive) glob pattern such as "*ridge*". Clients without area use the pattern to look up cameras
+/// from the whole catalog
+#[derive(Debug,Clone,Default)]
+pub struct CatalogQuery {
+    pub bbox: Option<BoundingBox<f64>>,
+    pub pattern: Option<globset::GlobMatcher>,
+}
+
+impl CatalogQuery {
+    pub fn new (bbox: Option<BoundingBox<f64>>, pattern: Option<&str>)->Result<Self> {
+        let pattern = match pattern.map( str::trim).filter( |p| !p.is_empty()) {
+            Some(p) => Some( globset::GlobBuilder::new( p).case_insensitive( true).build()
+                .map_err( |e| OdinLookoutError::ParseError( format!("invalid camera name pattern '{p}': {e}")))?
+                .compile_matcher()),
+            None => None
+        };
+        Ok( CatalogQuery{ bbox, pattern })
+    }
+
+    pub fn matches (&self, c: &CameraInfo)->bool {
+        self.bbox.as_ref().map( |b| c.is_in( b)).unwrap_or(true) &&
+        self.pattern.as_ref().map( |m| m.is_match( &c.name) || m.is_match( c.key.as_ref())).unwrap_or(true)
     }
 }
 
@@ -507,11 +533,6 @@ pub fn create_connectors (config: &LookoutConfig)->Vec<Box<dyn CameraConnector>>
     }).collect()
 }
 
-/// make a string usable as file name component (camera ids are source defined)
-pub fn sanitize_filename (s: &str)->String {
-    s.chars().map( |c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
-}
-
 /// the cache dir for images of `source`
 pub fn image_dir (source: &str)->PathBuf { pkg_cache_dir!().join( sanitize_filename( source)) }
 
@@ -524,58 +545,6 @@ pub fn image_filename (camera: &Camera)->String {
 }
 
 /* #endregion connectors */
-
-/* #region annotations ************************************************************************************************/
-
-// annotations of images are stored alongside the image as `<img-basename>.txt` (label rectangles in YOLO format) and
-// `<img-basename>.yaml` (attributes)
-
-pub const LABELS_EXT: &str = "txt";
-pub const ATTRIBUTES_EXT: &str = "yaml";
-
-/// the (labels,attributes) file paths of an image
-pub fn annotation_paths (image_path: &Path)->(PathBuf,PathBuf) {
-    (image_path.with_extension( LABELS_EXT), image_path.with_extension( ATTRIBUTES_EXT))
-}
-
-/// a label rectangle with relative image coordinates in [0,1] (origin is the top left corner) as used by clients
-#[derive(Deserialize,Serialize,Debug,Clone,PartialEq)]
-pub struct LabelRect {
-    pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
-    #[serde(default)] pub cls: u32, // class id
-}
-
-/// YOLO label file content: one `<class> <x-center> <y-center> <width> <height>` line (relative coordinates) per rectangle
-pub fn yolo_labels (rects: &[LabelRect])->String {
-    let mut s = String::with_capacity( rects.len() * 40);
-    for r in rects {
-        let (x0, x1) = (r.x0.min(r.x1).clamp(0.0,1.0), r.x0.max(r.x1).clamp(0.0,1.0));
-        let (y0, y1) = (r.y0.min(r.y1).clamp(0.0,1.0), r.y0.max(r.y1).clamp(0.0,1.0));
-        s.push_str( &format!("{} {:.6} {:.6} {:.6} {:.6}\n", r.cls, (x0+x1)/2.0, (y0+y1)/2.0, x1-x0, y1-y0));
-    }
-    s
-}
-
-/// parse YOLO label file content into label rectangles (ignoring invalid lines)
-pub fn parse_yolo_labels (s: &str)->Vec<LabelRect> {
-    s.lines().filter_map( |line| {
-        let v: Vec<&str> = line.split_whitespace().collect();
-        if v.len() < 5 { return None }
-        let cls = v[0].parse::<u32>().ok()?;
-        let n: Vec<f64> = v[1..5].iter().filter_map( |s| s.parse::<f64>().ok()).collect();
-        if n.len() < 4 { return None }
-        let (cx, cy, w, h) = (n[0], n[1], n[2], n[3]);
-        Some( LabelRect { x0: cx - w/2.0, y0: cy - h/2.0, x1: cx + w/2.0, y1: cy + h/2.0, cls })
-    }).collect()
-}
-
-/// (has_labels, has_attributes) of an image
-pub fn annotation_status (image_path: &Path)->(bool,bool) {
-    let (labels, attrs) = annotation_paths( image_path);
-    (labels.is_file(), attrs.is_file())
-}
-
-/* #endregion annotations */
 
 /* #region client messages ********************************************************************************************/
 

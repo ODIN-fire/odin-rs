@@ -29,7 +29,7 @@ use odin_server::subscriptions::Subscriptions;
 
 use crate::{
     error_msg, split_camera_key, ws_msg, viewshed::ViewshedManager,
-    ActiveCameras, Camera, CameraAttrs, CameraConnector, CameraInfo, CameraStore, LookoutConfig, WsBatch
+    ActiveCameras, Camera, CameraAttrs, CatalogQuery, CameraConnector, CameraInfo, CameraStore, LookoutConfig, WsBatch
 };
 
 //--- messages from the LookoutService (client requests)
@@ -37,7 +37,7 @@ use crate::{
 #[derive(Debug)] pub struct RemoveConnection( pub SocketAddr);
 #[derive(Debug)] pub struct Subscribe { pub remote_addr: SocketAddr, pub keys: Vec<String> }
 #[derive(Debug)] pub struct Unsubscribe { pub remote_addr: SocketAddr, pub keys: Vec<String> }
-#[derive(Debug)] pub struct QueryCameras { pub remote_addr: SocketAddr, pub bbox: Option<BoundingBox<f64>>, pub watch: bool }
+#[derive(Debug)] pub struct QueryCameras { pub remote_addr: SocketAddr, pub bbox: Option<BoundingBox<f64>>, pub pattern: Option<String>, pub watch: bool }
 #[derive(Debug)] pub struct UnwatchCameras( pub SocketAddr);
 #[derive(Debug)] pub struct RequestViewshed { pub remote_addr: SocketAddr, pub key: String }
 #[derive(Debug)] pub struct ReleaseViewshed { pub remote_addr: SocketAddr, pub key: String }
@@ -82,7 +82,7 @@ pub struct LookoutActor<A> where A: DataAction<WsBatch> {
 
     connections: HashSet<SocketAddr>,          // all current connections (for broadcasts)
     subscriptions: Subscriptions<Arc<str>>,     // camera key <-> subscribed connections
-    watchers: HashMap<SocketAddr,Option<BoundingBox<f64>>>, // connections that watch catalog changes (in bbox)
+    watchers: HashMap<SocketAddr,CatalogQuery>, // connections that watch catalog changes (in bbox and/or matching name)
 
     viewsheds: ViewshedManager,
 
@@ -220,17 +220,20 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
         self.viewsheds.remove_connection( remote_addr);
     }
 
-    fn cameras_msg (&self, bbox: &Option<BoundingBox<f64>>)->String {
-        let mut list: Vec<&CameraInfo> = self.catalog.values().filter( |c| bbox.as_ref().map( |b| c.is_in( b)).unwrap_or(true)).collect();
+    fn cameras_msg (&self, query: &CatalogQuery)->String {
+        let mut list: Vec<&CameraInfo> = self.catalog.values().filter( |c| query.matches( c)).collect();
         let total = list.len();
         let max = self.config.max_catalog_items;
-        if list.len() > max { // keep the ones closest to the bbox center
-            if let Some(b) = bbox {
+        if list.len() > max { // keep the ones closest to the bbox center (or the first ones by name if there is no bbox)
+            if let Some(b) = &query.bbox {
                 let (cx, cy) = ((b.west + b.east)/2.0, (b.south + b.north)/2.0);
                 list.sort_by( |a,b| dist2( a, cx, cy).total_cmp( &dist2( b, cx, cy)));
+            } else {
+                list.sort_by( |a,b| a.name.cmp( &b.name));
             }
             list.truncate( max);
         }
+        let bbox = &query.bbox;
 
         let mut w = JsonWriter::with_capacity( 128 * list.len() + 256);
         w.write_object( |w| {
@@ -267,8 +270,8 @@ impl<A> LookoutActor<A> where A: DataAction<WsBatch> {
         if is_initial || (added.is_empty() && changed.is_empty() && removed.is_empty()) { return }
         info!("{source} catalog changes: {} added, {} changed, {} removed", added.len(), changed.len(), removed.len());
 
-        for (remote_addr, bbox) in &self.watchers {
-            let in_bbox = |c: &&CameraInfo| bbox.as_ref().map( |b| c.is_in( b)).unwrap_or(true);
+        for (remote_addr, query) in &self.watchers {
+            let in_bbox = |c: &&CameraInfo| query.matches( c);
             let a: Vec<&CameraInfo> = added.iter().filter( in_bbox).collect();
             let c: Vec<&CameraInfo> = changed.iter().filter( in_bbox).collect();
             let r: Vec<&CameraInfo> = removed.iter().filter( in_bbox).collect();
@@ -393,9 +396,14 @@ impl_actor! { match msg for Actor<LookoutActor<A>, LookoutActorMsg> where A: Dat
         self.unsubscribe( &msg.remote_addr, &keys);
     }
     QueryCameras => cont! {
-        let ws_msg = self.cameras_msg( &msg.bbox);
-        if msg.watch { self.watchers.insert( msg.remote_addr, msg.bbox); } else { self.watchers.remove( &msg.remote_addr); }
-        self.send( vec![ (vec![msg.remote_addr], ws_msg) ]).await;
+        match CatalogQuery::new( msg.bbox, msg.pattern.as_deref()) {
+            Ok(query) => {
+                let ws_msg = self.cameras_msg( &query);
+                if msg.watch { self.watchers.insert( msg.remote_addr, query); } else { self.watchers.remove( &msg.remote_addr); }
+                self.send( vec![ (vec![msg.remote_addr], ws_msg) ]).await;
+            }
+            Err(e) => self.send( vec![ (vec![msg.remote_addr], error_msg( &e.to_string())) ]).await
+        }
     }
     UnwatchCameras => cont! {
         self.watchers.remove( &msg.0);

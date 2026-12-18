@@ -259,13 +259,15 @@ document.addEventListener('keydown', (event) => {
     if (event.altKey) {
         switch (event.code) {
             case "KeyE": closeWindow(topWindow()); break;
+            case "KeyX": closeWindow(topWindow()); break;
             case "KeyL": moveWindowLeft(topWindow()); break;
             case "KeyR": moveWindowRight(topWindow()); break;
             case "KeyB": moveWindowBottom(topWindow()); break;
+            case "KeyC": centerWindow(topWindow()); break;
             case "KeyT": moveWindowTop(topWindow()); break;
             case "KeyN": cycleTopWindow(false); break;
             case "KeyP": cycleTopWindow(true); break;
-            case "KeyC": clearTopWindowSelections(); break;
+            case "KeyU": clearTopWindowSelections(); break;
         }
     }
 });
@@ -632,6 +634,25 @@ const WINDOW_MOVE_OPTS = {
     fill: 'forwards',
     easing: 'cubic-bezier(0.25, 0.8, 0.25, 1)'
 };
+
+export function centerWindow(o) {
+    let e = getWindow(o);
+    if (e) {
+        let rect = getWindowRect(e);
+        let width = window.innerWidth;
+        let height = window.innerHeight;
+
+        // make sure we always show top right so that we can close the window
+        let x = Math.min( (width - rect.width) / 2, (width - rect.width));
+        let y = Math.max((height - rect.height) / 2, 0);
+
+        let animation = e.animate([
+            { transform: 'translate(0,0)' },
+            { transform: 'translate(' + (x - rect.x) + 'px,' + (y - rect.y) + 'px)' }
+        ], WINDOW_MOVE_OPTS);
+        safelyApplyStylesPostAnimation(animation, e, { left: x + 'px', top: y + 'px' });
+    }
+}
 
 export function moveWindowLeft(o) {
     let e = getWindow(o);
@@ -1283,6 +1304,96 @@ export function TextInput (label, eid, width, opts = {}) {
     if (!label || label.length == 0) e.style.width = width;
 
     return e;
+}
+
+//--- path inputs
+
+// canonical relative paths of server side directories and filename stems consist of 1..maxDepth '/' separated components
+// that only contain ASCII alphanumeric chars, '_' and '-' (server side check is odin_common::fs::is_canonical_rel_path).
+// This excludes whitespace, '.' (no "..", hidden files and only file extensions have a '.' - see the data file name
+// pattern convention), '\' and absolute paths
+
+// input normalization that does not interfere with typing: whitespace runs become '_' and '\' becomes '/'
+export function normalizePathInput (s) {
+    return (s || "").replace( /\s+/g, "_").replace( /\\/g, "/");
+}
+
+// check (normalized) input `s` for a canonical path with max `maxDepth` components. Leading, trailing and repeated '/'
+// are removed. Returns `{path}` or `{error}`
+export function checkCanonicalPath (s, maxDepth=1) {
+    let comps = normalizePathInput( s).split("/").filter( c => c.length > 0);
+    if (comps.length == 0) return { error: "empty" };
+    if (comps.length > maxDepth) return { error: (maxDepth == 1) ? "no '/' allowed" : `max ${maxDepth} levels` };
+    for (const c of comps) {
+        let m = c.match( /[^A-Za-z0-9_-]/);
+        if (m) return { error: `invalid char '${m[0]}' (only A-Z a-z 0-9 _ -)` };
+    }
+    return { path: comps.join("/") };
+}
+
+/** a TextInput for canonical relative paths (`opts.maxDepth` levels, default 1 for filename stems). Input is
+ * normalized while typing (see normalizePathInput) and fields with invalid content get the "invalid" class. `opts` are
+ * TextInput opts plus `inputAction(path,error)` which is called after each input with the canonical path (or null) and
+ * the error message (or null). Use `getPathInputValue(o)` to get the canonical path */
+export function PathInput (label, eid, width, opts = {}) {
+    let e = TextInput( label, eid, width, Object.assign( { isFixed: true, noAutocomplete: true }, opts));
+    e._uiMaxDepth = opts.maxDepth || 1;
+    e.classList.add("ui_path_input");
+
+    e.addEventListener( "input", (event) => {
+        let input = event.target;
+        let v = input.value;
+        let nv = normalizePathInput( v);
+        if (nv !== v) {
+            let caret = normalizePathInput( v.substring( 0, input.selectionStart || 0)).length;
+            input.value = nv;
+            input.setSelectionRange( caret, caret);
+        }
+        let res = updatePathInput( e);
+        if (opts.inputAction) opts.inputAction( res.path || null, res.error || null);
+    });
+    return e;
+}
+
+function pathInputElement (o) {
+    let e = elementOf(o);
+    if (e && e.tagName == "INPUT") e = e.parentElement;
+    return (e && e.classList.contains("ui_path_input")) ? e : null;
+}
+
+function updatePathInput (e) {
+    let input = getField(e);
+    let res = (input.value.length > 0) ? checkCanonicalPath( input.value, e._uiMaxDepth) : { error: "empty" };
+    input.classList.toggle( "invalid", input.value.length > 0 && !!res.error); // don't flag empty fields
+    return res;
+}
+
+// the canonical path of a PathInput or null if it is empty or invalid
+export function getPathInputValue (o) {
+    let e = pathInputElement(o);
+    return e ? (checkCanonicalPath( getField(e).value, e._uiMaxDepth).path || null) : null;
+}
+
+// the error of a PathInput value or null if it is valid
+export function getPathInputError (o) {
+    let e = pathInputElement(o);
+    return e ? (checkCanonicalPath( getField(e).value, e._uiMaxDepth).error || null) : null;
+}
+
+export function setPathInputValue (o, s) {
+    let e = pathInputElement(o);
+    if (e) {
+        getField(e).value = normalizePathInput( s);
+        updatePathInput( e);
+    }
+}
+
+export function setPathInputMaxDepth (o, maxDepth) {
+    let e = pathInputElement(o);
+    if (e) {
+        e._uiMaxDepth = maxDepth;
+        updatePathInput( e);
+    }
 }
 
 export function DateTimeInput(label, eid, width, opts = {}) {
@@ -3191,30 +3302,38 @@ export function TreeList (eid, maxRows, minWidth, selectAction, clickAction, con
 export function ListWithPopup (eid, maxRows, selectAction, clickAction, contextMenuAction, dblClickAction) {
     return function (...menuItems) {
         let e = genList(null, eid, maxRows, selectAction, clickAction, contextMenuAction, dblClickAction);
-
-        if (menuItems.length > 0) {
-            let popup = PopupMenu()(menuItems);
-            e.appendChild(popup);
-
-            if (!contextMenuAction) {
-                e.addEventListener("contextmenu", (event) => {
-                    popupMenu(event, popup);
-                })
-            }
-        }
-
+        addListPopup(e, menuItems, contextMenuAction);
         return e;
+    }
+}
+
+export function TreeListWithPopup (eid, maxRows, minWidth, selectAction, clickAction, contextMenuAction, dblClickAction) {
+    return function (...menuItems) {
+        let e = TreeList(eid, maxRows, minWidth, selectAction, clickAction, contextMenuAction, dblClickAction);
+        addListPopup(e, menuItems, contextMenuAction);
+        return e;
+    }
+}
+
+// the popup menu is hoisted out of the list when it is initialized (see initializeList)
+function addListPopup (e, menuItems, contextMenuAction) {
+    if (menuItems.length > 0) {
+        let popup = PopupMenu()(menuItems);
+        e.appendChild(popup);
+
+        if (!contextMenuAction) {
+            e.addEventListener("contextmenu", (event) => {
+                popupMenu(event, popup);
+            })
+        }
     }
 }
 
 function initializeList (e) {
     if (!e._uiItemMap) {
-        let itemHeight = getRootVar("--list-item-height");
-        let itemPadding = getRootVar("--list-item-padding");
-
         let nRows = intDataAttrValue(e, "rows", 8);
+        setMaxHeight(e, nRows);
 
-        e.style.maxHeight = `calc(${nRows} * (${itemHeight} + ${itemPadding}))`; // does not include padding, borders or margin
         e.setAttribute("tabindex", "0");
         if (e.firstElementChild && e.firstElementChild.classList.contains("ui_popup_menu")) hoistChildElement(e.firstElementChild);
 
@@ -3238,6 +3357,38 @@ function initializeList (e) {
 }
 registerUiClassInitializer("ui_list", initializeList);
 
+function setMaxHeight(e, nRows) {
+    let itemHeight = getRootVar("--list-item-height");
+    let itemPadding = getRootVar("--list-item-padding");
+
+    e.style.maxHeight = `calc(${nRows} * (${itemHeight} + ${itemPadding}))`; // does not include padding, borders or margin
+}
+
+export function getMaxNumberOfListRows(o) {
+    let e = getList(o);
+    if (e) {
+        return intDataAttrValue(e, "rows");
+    }
+}
+
+export function setMaxNumberOfListRows(o, maxRows) {
+    let e = getList(o);
+    if (e) {
+        e.setAttribute("data-rows", maxRows);
+        setMaxHeight(e, maxRows);
+    }
+}
+
+export function changeMaxNumberOfListRows(o, delta) {
+    let e = getList(o);
+    if (e) {
+        let nRows = intDataAttrValue(e, "rows");
+        let maxRows = Math.max(nRows + delta, 1);
+        e.setAttribute("data-rows", maxRows);
+        setMaxHeight(e, maxRows);
+    }
+}
+
 function listKeyDownHandler(event) {
     let list = getList(event.target);
     if (event.key === 'Escape') {
@@ -3249,6 +3400,10 @@ function listKeyDownHandler(event) {
     } else if (event.key === 'ArrowUp' && !event.altKey) {
         if (list._uiSelectedItemElement) selectPrevListItem(list); else selectLastListItem(list);
         stopAllOtherProcessing(event);
+    } else if (event.key === '>') {
+        changeMaxNumberOfListRows(list, 1);
+    } else if (event.key === '<') {
+        changeMaxNumberOfListRows(list, -1);
     } else if (event.key === 'E') { // expand-all tree list only
         if (list._uiRoot) expandAllNodes(list);
     } else if (event.key === 'C') { // collapse-all tree list only
@@ -3542,6 +3697,7 @@ export function setListItems(o, items) {
 export function setTree(o,root) {
     let e = getTreeList(o);
     if (e) {
+        e._uiSelectedNodeElement = undefined; // node elements are re-created
         setSelectedItemElement(e, null);
         removeChildrenOf(e);
 
@@ -3551,6 +3707,46 @@ export function setTree(o,root) {
             root.expandedDescendants().forEach( node=>e.appendChild(createNodeElement(e, node)));
         }
     }
+}
+
+/// set a tree from directory paths `dirs` and data `items` with '/' separated path names (`pathOf(item)`), e.g. stored
+/// files. Directories that don't contain items are shown as (greyed) nodes without data. If `dirs` should be selectable
+/// items they have to be passed as `items` (e.g. `setPathTree(o, [], paths, p=>p)`). Expanded nodes and the selection
+/// are kept if they still exist, otherwise nodes up to `expansionLevel` are expanded.
+/// If `dirData(path)` is provided its result becomes the data of directory nodes (e.g. to show directory attributes or
+/// summaries of their contents in list columns). Such nodes are still shown as directories (greyed names, `node.isDir`)
+export function setPathTree (o, dirs, items, pathOf, expansionLevel=1, dirData=undefined) {
+    let e = getTreeList(o);
+    if (!e) return;
+
+    let expanded = [];
+    let selPath = undefined;
+    if (e._uiRoot) {
+        e._uiRoot.depthFirstChildren( n => { if (n.isExpanded && n.firstChild) expanded.push( n.collectNamesUp('/')); });
+        let sel = getSelectedTreeNode( e);
+        if (sel) selPath = sel.collectNamesUp('/');
+    }
+
+    let paths = items.map( pathOf);
+    let isPrefix = (d) => { let p = d + "/"; return paths.some( ip => ip.startsWith(p)) || dirs.some( od => od.startsWith(p)); };
+    let emptyDirs = dirs.filter( d => !paths.includes(d) && !isPrefix(d)).map( d => ({ _uiDirPath: d }));
+    let all = [...items.map( (item,i) => ({ path: paths[i], item })), ...emptyDirs.map( d => ({ path: d._uiDirPath, item: null }))];
+    all.sort( (a,b) => a.path.localeCompare( b.path)); // parents before children
+
+    let root = ExpandableTreeNode.from( all, x => x.path, x => x.item === null, x => false, expansionLevel);
+    root.depthFirstChildren( n => { if (n.data) n.data = n.data.item; }); // unwrap
+    if (dirData) root.depthFirstChildren( n => { if (!n.data) { n.isDir = true; n.data = dirData( n.collectNamesUp('/')); } });
+    if (e._uiRoot) root.depthFirstChildren( n => { n.isExpanded = false; }); // keep previous expansion state
+    for (const p of expanded) { // expanded nodes need expanded parents to be visible
+        let comps = p.split('/');
+        for (let i = 1; i <= comps.length; i++) {
+            let n = root.findNode( comps.slice(0,i).join('/'));
+            if (n) n.isExpanded = true;
+        }
+    }
+
+    setTree( e, root);
+    if (selPath && root.findNode( selPath)) selectNodePath( e, selPath);
 }
 
 // this returns an ExpandableTreeNode
@@ -3610,9 +3806,11 @@ export function removeTreeItemPath(o, pathName) {
             let parentNode = removedNodes[0].parent;
             if (!parentNode.hasChildren()){ // happens if it is a sticky node
                 let pe = getNodeElement(e, parentNode);
-                let prefixElem = pe.firstElementChild.firstElementChild; // ui_node { ui_node_header { ui_node_prefix, ui_node_name } }
-                if (prefixElem && containsClass( prefixElem, "ui_node_prefix")) {
-                    prefixElem.innerText = parentNode.nodePrefix();
+                if (pe) { // parent might not be visible (collapsed)
+                    let prefixElem = pe.firstElementChild.firstElementChild; // ui_node { ui_node_header { ui_node_prefix, ui_node_name } }
+                    if (prefixElem && containsClass( prefixElem, "ui_node_prefix")) {
+                        prefixElem.innerText = parentNode.nodePrefix();
+                    }
                 }
             }
         }
@@ -3646,6 +3844,7 @@ function createNodeElement(e, node) {
     } else {
         addClass(nName, "no_data");
     }
+    if (node.isDir) addClass(nName, "no_data"); // directory node with data (see setPathTree)
 
     //nName.addEventListener("click", selectNode);  // ??   1x if clicked on name, 2x if outside
     ne.addEventListener("click", selectNode);
@@ -3657,17 +3856,21 @@ function selectNode (event) {
     let ne = nearestElementWithClass(event.target,"ui_node");
     if (ne) {
         let list = nearestParentWithClass(ne, "ui_list");
-        if (list._uiSelectedNodeElement) removeClass(list._uiSelectedNodeElement, "selected");
-        list._uiSelectedNodeElement = ne;
-        addClass(ne, "selected");
-
-        let selElem = null;
-        if (ne._uiNode.data) {
-            let ie = ne.firstChild.nextElementSibling;
-            if (ie && containsClass(ie, "ui_list_item")) selElem = ie;
-        }
-         setSelectedItemElement(list,selElem);
+        selectNodeElement(list, ne);
     }
+}
+
+// select a (visible) tree node element. Nodes without data (path nodes) are selected nodes without selected item
+function selectNodeElement (list, ne) {
+    let selElem = null;
+    if (ne._uiNode.data) {
+        let ie = ne.firstChild.nextElementSibling;
+        if (ie && containsClass(ie, "ui_list_item")) selElem = ie;
+    }
+    if (list._uiSelectedNodeElement) removeClass(list._uiSelectedNodeElement, "selected");
+    setSelectedItemElement(list, selElem); // this would remove the "selected" class of data-less nodes
+    list._uiSelectedNodeElement = ne;
+    addClass(ne, "selected");
 }
 
 export function expandAllNodes (o) {
@@ -3764,38 +3967,18 @@ export function getSelectedTreeNode (o) {
 
 export function selectNodePath (o,path) {
     let e = getTreeList(o);
-    if (e){
+    if (e && e._uiRoot){
         let n = e._uiRoot.findNode(path);
         if (n) {
-            if (e._uiSelectedNodeElement) {
-                removeClass(e._uiSelectedNodeElement, "selected");
-                e._uiSelectedNodeElement = null;
+            let ne = findNodeElement(e, n);
+            if (!ne) { // not visible - expand its parents
+                for (let p = n.parent; p && p.parent; p = p.parent) p.isExpanded = true;
+                repopulateNodes(e);
+                ne = findNodeElement(e, n);
             }
-
-            let ie = findNodeElement(e, n);
-            if (ie) { // it was already expanded
-                selectAndShow(e, ie);
-
-            } else {
-                let parents = n.parents(); // the nodes from n to root
-                let itemElements = e.children;
-                let j=0;
-                let selElem = null;
-                for (let i=1; i < parents.length; i++){
-                    let pn = parents[i];
-                    if (!pn.isExpanded){
-                        pn.isExpanded = true;
-                        while (!Object.is( itemElements[j]._uiNode, pn)) j++;
-
-                        let nextElem = j < itemElements.length-1 ? itemElements[j+1] : null;
-                        for (let cn=pn.firstChild; cn; cn = cn.nextSibling) {
-                            let ie = createNodeElement(e, cn);
-                            if (nextElem) { e.insertBefore( ie, nextElem) } else { e.appendChild( ie) }
-                            if (Object.is( cn, n)) selElem = ie;
-                        }
-                    }
-                }
-                selectAndShow(e, selElem);
+            if (ne) {
+                selectNodeElement(e, ne);
+                scrollIntoListView(e, ne);
             }
             return true;
 
@@ -4270,6 +4453,166 @@ registerUiClassInitializer("ui_listcontrols", initializeListControls);
 
 function createListControlButton ( text, onClickAction) {
     return Button(text,onClickAction);
+}
+
+//--- geo entry groups (text input plus pick/select/save/clear/zoom buttons for shared geo values)
+
+// Entry of GeoRect, GeoPoint and GeoPoint3 values either as text, interactively (e.g. with the mouse on a globe), from
+// shared items or by saving the current value as a shared item. Since this module does not depend on any rendering
+// module, all view related actions have to be provided by the caller as `opts` callbacks:
+//
+//   label           - text field label
+//   width           - text field width (CSS units, default "20rem")
+//   placeHolder     - text field place holder (default is the type format, e.g. "west,south,east,north (degrees)")
+//   pick(setValue)  - interactive entry. Either calls the provided `setValue(value)` or returns a value object (or a
+//                     Promise of it). Other return values are ignored
+//   extraButtons    - array of additional value producing buttons [{label, action(setValue)}] (same as pick)
+//   key             - key pattern for selecting shared items (default "**")
+//   validate(item)  - (async) check of a selected shared item. Returning a string rejects the selection with that error
+//   keySuggestion   - key suggestion for saving (string or function(value) -> string)
+//   onChange(value, source, item) - called whenever the value changes. `source` is "input", "pick", "select", "clear"
+//                     or "set" (programmatic), `item` is the shared item for "select"
+//   clear()         - additional clear action (also reported through onChange)
+//   zoom(value)     - zoom action. The "zoom" button is only shown if this is set
+//
+// The value can be accessed with getGeoEntryValue(eid) / setGeoEntryValue(eid, value) (eid is the text field id).
+
+var geoEntries = new Map(); // eid -> state
+
+export function GeoRectEntryGroup (eid, opts={}) { return GeoEntryGroup( main.GEO_RECT, eid, Object.assign( {label: "area"}, opts)); }
+export function GeoPointEntryGroup (eid, opts={}) { return GeoEntryGroup( main.GEO_POINT, eid, Object.assign( {label: "point"}, opts)); }
+export function GeoPoint3EntryGroup (eid, opts={}) { return GeoEntryGroup( main.GEO_POINT3, eid, Object.assign( {label: "position"}, opts)); }
+
+export function GeoEntryGroup (type, eid, opts={}) {
+    let st = { type, eid, opts, value: null };
+    geoEntries.set( eid, st);
+
+    let shareType = main.getShareType(type) || {};
+    let placeHolder = opts.placeHolder || shareType.placeHolder || type;
+
+    let textInput = TextInput( opts.label, eid, opts.width || "24rem", {
+        placeHolder, isFixed: true, changeAction: (event) => geoEntryInput( st, event.target.value)
+    });
+
+    let buttons = [];
+    if (opts.pick) buttons.push( Button( "pick", () => geoEntryPick( st, opts.pick)));
+    if (opts.extraButtons) {
+        for (const eb of opts.extraButtons) buttons.push( Button( eb.label, () => geoEntryPick( st, eb.action)));
+    }
+    buttons.push( Button( "select", () => geoEntrySelect( st)));
+    buttons.push( Button( "save", () => geoEntrySave( st)));
+    buttons.push( Button( "clear", () => geoEntryClear( st)));
+    if (opts.zoom) buttons.push( Button( "zoom", () => { if (st.value) opts.zoom( st.value); }));
+
+    //let e = RowContainer()(textInput, ...buttons);
+    let e = ColumnContainer('end')(
+        textInput,
+        RowContainer()(...buttons)
+    );
+
+    e.classList.add("ui_geo_entry");
+    e._geoEntry = st;
+    return e;
+}
+
+function geoEntryState (o) {
+    if (typeof o === "string") return geoEntries.get(o);
+    let e = elementOf(o);
+    if (e) {
+        if (e._geoEntry) return e._geoEntry;
+        let ge = nearestParentWithClass( e, "ui_geo_entry");
+        if (ge) return ge._geoEntry;
+    }
+    return undefined;
+}
+
+export function getGeoEntryValue (o) {
+    let st = geoEntryState(o);
+    return st ? st.value : undefined;
+}
+
+/// set the value programmatically. Calls onChange (with source "set") only if `notify` is true
+export function setGeoEntryValue (o, value, notify=false) {
+    let st = geoEntryState(o);
+    if (st) setGeoEntry( st, value, notify ? "set" : null);
+}
+
+export function clearGeoEntry (o, notify=false) {
+    let st = geoEntryState(o);
+    if (st) setGeoEntry( st, null, notify ? "clear" : null);
+}
+
+/// release the state of a geo entry group that is not used anymore (e.g. of a closed transient window)
+export function removeGeoEntryGroup (eid) {
+    geoEntries.delete( eid);
+}
+
+function setGeoEntry (st, value, source, item=undefined) {
+    st.value = value;
+    let field = document.getElementById( st.eid);
+    if (field) field.value = value ? main.formatShareValue( st.type, value) : "";
+    if (source && st.opts.onChange) {
+        try { st.opts.onChange( value, source, item); } catch (e) { console.error("geo entry onChange failed: ", e); }
+    }
+}
+
+function geoEntryInput (st, text) {
+    if (!text || text.trim().length == 0) {
+        geoEntryClear( st);
+    } else {
+        let value = main.parseShareValue( st.type, text);
+        if (value) {
+            setGeoEntry( st, value, "input");
+        } else {
+            let shareType = main.getShareType( st.type);
+            dialogs.alert( `invalid ${st.type} input, expected ${(shareType && shareType.placeHolder) || "JSON"}`);
+            setGeoEntry( st, st.value, null); // restore the previous text
+        }
+    }
+}
+
+async function geoEntryPick (st, pickFunc) {
+    let accepted = false;
+    let setValue = (value) => {
+        if (value && !accepted) {
+            accepted = true;
+            setGeoEntry( st, value, "pick");
+        }
+    };
+    try {
+        let res = pickFunc( setValue);
+        if (res && typeof res.then === "function") res = await res;
+        if (res && typeof res === "object") setValue( res); // ignore non-value returns (e.g. timer ids)
+    } catch (e) {
+        console.error("geo entry pick failed: ", e);
+    }
+}
+
+async function geoEntrySelect (st) {
+    let item = await dialogs.selectShared({
+        title: `Select Shared ${st.type}`,
+        key: st.opts.key || "**",
+        types: [st.type],
+        validate: st.opts.validate
+    });
+    if (item) setGeoEntry( st, item.data, "select", item);
+}
+
+async function geoEntrySave (st) {
+    if (!st.value) {
+        dialogs.alert( `no ${st.type} value to save`);
+        return;
+    }
+    let ks = st.opts.keySuggestion;
+    let key = (ks instanceof Function) ? ks( st.value) : (ks || "");
+    await dialogs.saveShared({ title: `Share ${st.type}`, type: st.type, data: st.value, key });
+}
+
+function geoEntryClear (st) {
+    setGeoEntry( st, null, "clear");
+    if (st.opts.clear) {
+        try { st.opts.clear(); } catch (e) { console.error("geo entry clear failed: ", e); }
+    }
 }
 
 //--- tooltips
@@ -5049,6 +5392,9 @@ function setDisabled(e, isDisabled) {
     else removeClass(e, "disabled");
 }
 
+export function stopEventPropagation(event) {
+    if (event) event.stopPropagation();
+}
 
 function peekTop(array) {
     let len = array.length;

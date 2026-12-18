@@ -36,8 +36,8 @@ run_actor_system!( actor_system => {
     let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
     let pre_nfdrs = PreActorHandle::new( &actor_system, "nfdrs");
 
-    // spawn a shared store actor so that we can use shared areas of interest
-    let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
+    //--- open the shared item store (SQLite db in the odin_share data dir)
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
 
     let nfdrs_config = load_config( &ARGS.config)?;
     let wx_config = odin_openmeteo::load_config( &ARGS.wx_config)?;
@@ -57,7 +57,7 @@ run_actor_system!( actor_system => {
         "nfdrs",
         SpaServiceList::new()
             .add( build_service!( let hnfdrs = hnfdrs.clone() => NfdrsService::new( hnfdrs) ))
-            .add( build_service!( let hshare = hshare.clone() => ShareService::new( "odin_share_schema.js", hshare)) )
+            .add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)) )
     ))?;
 
     Ok(())

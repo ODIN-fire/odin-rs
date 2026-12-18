@@ -37,8 +37,8 @@ run_actor_system!( actor_system => {
     // we need to pre-instantiate a server handle since it is used as input for the other actors
     let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
-    // spawn a shared store actor so that we can share areas of interest with other users
-    let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
+    //--- open the shared item store (SQLite db in the odin_share data dir)
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
 
     // the macro region to calculate overpasses for
     let region = load_region_config( &ARGS.region)?;
@@ -54,7 +54,7 @@ run_actor_system!( actor_system => {
         odin_server::load_config("spa_server.ron")?,
         "orbiters",
         orbital_actors.add_services( SpaServiceList::new())
-            .add( build_service!( let hshare = hshare.clone() => ShareService::new( "odin_share_schema.js", hshare)) )
+            .add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)) )
     ))?;
 
     Ok(())

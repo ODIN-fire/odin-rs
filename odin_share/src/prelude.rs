@@ -13,13 +13,9 @@
  */
 
 pub use crate::{
-    SharedStore, SharedStoreReadAccess, SharedStoreValueConstraints, SharedStoreAction, DynSharedStoreAction, PersistentHashMapStore,
-    actor::{
-        SharedStoreActor,SharedStoreActorMsg,SharedStoreChange,SharedStoreUpdate,SetSharedStoreEntry,RemoveSharedStoreEntry,ExecSnapshotAction,
-        broadcast_store_change, announce_data_availability, spawn_server_share_actor
-    },
-    default_shared_items, data_store_pathname, SHARED_STORE, 
-    shared_store_action, dyn_shared_store_action, no_shared_store_action,
-    share_service::{ShareService, SharedItemType, SharedItemValue, SetShared}, 
-    errors::OdinShareError
+    errors::{OdinShareError, OdinShareResult},
+    key::{KeyPattern, canonical_key, key_name},
+    value::{GeoBounds, ShareValue},
+    store::{SharedStore, SharedStoreConfig, SharedItem, RawItem, ItemMeta, PathNode, Query, Change, ChangeOp},
+    share_service::{ShareService, MessageLog},
 };

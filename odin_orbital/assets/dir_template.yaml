@@ -1,0 +1,11 @@
+# directory attributes, e.g. to describe a dataset or event (Alt+Enter turns this template into input)
+description: ""          # what this directory contains
+event: wildfire          # wildfire | rx | ag | industrial | false_positive | other (event directories)
+name: unknown            # incident name
+date: YYYY-MM-DD         # incident start date (local)
+location: ""             # e.g. county, nearest town or lat,lon
+satellites: []           # e.g. [S2A, S2C]
+source: ""               # e.g. incident report, agency incident id
+labeled_by: ""
+notes: |
+

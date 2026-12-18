@@ -39,7 +39,8 @@ use odin_common::{BoundingBox, datetime::{EpochMillis, deserialize_duration}, fs
 use odin_dem::{DemImgType, DemSRS, DemSource, ResampleAlg, dem_cache_dir, get_res_dem_filename};
 use odin_gdal::{open_dataset, viewshed::{DEFAULT_CURV_COEFF, ViewshedParams, write_viewshed_geojson}};
 
-use crate::{actor::{LookoutActorMsg, ViewshedResult}, errors::{op_failed, Result}, sanitize_filename, ws_msg, Camera};
+use crate::{actor::{LookoutActorMsg, ViewshedResult}, errors::{op_failed, Result}, ws_msg, Camera};
+use odin_common::fs::sanitize_filename;
 
 fn default_max_dist()->f64 { 40000.0 }
 fn default_res()->f64 { 30.0 }

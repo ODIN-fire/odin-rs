@@ -36,7 +36,7 @@ const RegionStatus = {
     INACTIVE: ""
 };
 
-const BBOX_PATTERN = util.glob2regexp("{rect/**,**/rect/**,**/rect}"); // any pathname with 'rect' in it
+const REGION_KEY = "**/rect/**"; // shared GeoRects with 'rect' in their key are forecast region candidates
 
 // the supported display types
 const AnimDisplay = wf.AnimDisplay;
@@ -254,7 +254,6 @@ class Forecast {
 /* #endregion types */
 
 ws.addWsHandler( MODULE_PATH, handleWsMessages);
-main.addShareHandler( handleShareMessage);
 
 //--- our data model
 var forecastRegions = new Map(); // name -> ForecastRegion
@@ -275,6 +274,7 @@ initDisplayCb();
 initSourceCb();
 
 initRegionView();
+initSharedRegions();
 initForecastView();
 
 renderControls.initialize();
@@ -362,73 +362,53 @@ function handleForecast (fcMsg) {
 
 /* #endregion websocket message handler */
 
-/* #region share message handler ***************************************************************************/
+/* #region shared regions ***************************************************************************/
 
-function handleShareMessage (msg) {
-    if (msg.SHARE_INITIALIZED) { // we get that no matter what the share implementation is
-        setSharedGeoRects();
-
-    } else if (main.isShareInitialized()) { // if not we still get a SHARE_INITIALIZED
-        if (msg.setShared) {
-            let sharedItem = msg.setShared;
-            if (sharedItem.key.match(BBOX_PATTERN)) {
-                addOrUpdateSharedGeoRect(sharedItem);//
-            }
-        } else if (msg.removeShared) {
-            removeSharedGeoRect( msg.removeShared);
-            // if subscribed unsubscribe then remove from regionView
-        }
+// forecast region candidates are shared GeoRects (local or global). Note we might get those *after* we got a
+// 'forecastRegions' websocket message - don't overwrite
+async function initSharedRegions() {
+    try {
+        let w = await main.watchShared( { key: REGION_KEY, types: [main.GEO_RECT] }, handleSharedRegionChange);
+        w.items.forEach( addOrUpdateSharedGeoRect);
+        updateRegionTree();
+    } catch (e) {
+        console.error("failed to get shared wind regions: ", e);
     }
 }
 
-// note this might come *after* we got a 'forecastRegions` websocket message - don't overwrite
-function setSharedGeoRects() {
-    let sharedItems = getSharedGeoRects();
-
-    for (let si of sharedItems) {
-        if (!forecastRegions.get( si.key)) {
-            let fr = new ForecastRegion( si.key, si.value.data, RegionStatus.INACTIVE);
-            forecastRegions.set( fr.name, fr);
-        }
+function handleSharedRegionChange (change) {
+    switch (change.op) {
+        case "set": addOrUpdateSharedGeoRect( change.item); break;
+        case "remove": removeSharedGeoRect( change.key); break;
+        case "reset": change.items.forEach( addOrUpdateSharedGeoRect); updateRegionTree(); break;
     }
+}
 
+function addOrUpdateSharedGeoRect(item) {
+    let old = forecastRegions.get(item.key);
+    if (old) {
+        old.bbox = item.data;
+    } else {
+        let fr = new ForecastRegion( item.key, item.data, RegionStatus.INACTIVE);
+        forecastRegions.set(fr.name, fr);
+        if (!ui.sortInTreeItem(regionView, fr, fr.name)) updateRegionTree(); // no tree set yet
+    }
+}
+
+function updateRegionTree() {
     let tree = data.ExpandableTreeNode.from( forecastRegions.values(), e=>e.name);
     ui.setTree( regionView, tree);
 }
 
-function addOrUpdateSharedGeoRect(si) {
-    let old = forecastRegions.get(si.key);
-    if (old) {
-        old.bbox = si.value.data;
-    } else {
-        let fr = new ForecastRegion( si.key, si.value.data, RegionStatus.INACTIVE);
-        forecastRegions.set(fr.name, fr);
-        ui.sortInTreeItem(regionView, fr, fr.name);
+function removeSharedGeoRect(key) {
+    let fr = forecastRegions.get(key);
+    if (fr && fr.isInactive()) { // don't remove active regions (they are still served)
+        forecastRegions.delete(key);
+        ui.removeTreeItemPath( regionView, key);
     }
 }
 
-function removeSharedGeoRect(sharedItemKey) {
-    let fr = forecastRegions.get(sharedItemKey);
-    if (fr) {
-        forecastRegions.delete(sharedItemKey);
-        ui.removeTreeItemPath( regionView, sharedItemKey);
-    }
-}
-
-function getSharedGeoRects() {
-    let rects = [];
-    let items = main.getAllMatchingSharedItems( BBOX_PATTERN);
-    for (let item of items) {
-        if (item.value.type == "GeoRect") {
-            let p = item.value.data;
-            rects.push( item);
-        }
-    }
-
-    return rects;
-}
-
-/* #endregion share message handler */
+/* #endregion shared regions */
 
 /* #region UI window ***************************************************************************************/
 
@@ -444,6 +424,14 @@ function createWindow() {
             ui.RowContainer()(
                 (regionView = ui.TreeList("wind.regions", 10, "25rem", selectRegion, null,null, zoomRegion)),
             ),
+            // new regions are entered/picked here and become available once they are saved as shared GeoRects
+            ui.GeoRectEntryGroup("wind.area", {
+                label: "new",
+                width: "16rem",
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                keySuggestion: "rect/wind/",
+                zoom: zoomToBounds
+            }),
             ui.RowContainer()(
                 (displayCb = ui.Choice( "display", "wind.field.display", selectWindDisplay)),
                 ui.HorizontalSpacer(1),
@@ -584,13 +572,14 @@ function selectRegion (event) {
 }
 
 function zoomRegion (event) {
-    if (selectedRegion) {
-        let bbox = selectedRegion.bbox;
-        let margin = config.zoomMargin;
-        let rect = Cesium.Rectangle.fromDegrees( bbox.west - margin, bbox.south - margin, bbox.east + margin, bbox.north + margin);
-        let cameraPos = odinCesium.viewer.camera.getRectangleCameraCoordinates(rect);
-        odinCesium.zoomTo(cameraPos);
-    }
+    if (selectedRegion) zoomToBounds( selectedRegion.bbox);
+}
+
+function zoomToBounds (bbox) {
+    let margin = config.zoomMargin;
+    let rect = Cesium.Rectangle.fromDegrees( bbox.west - margin, bbox.south - margin, bbox.east + margin, bbox.north + margin);
+    let cameraPos = odinCesium.viewer.camera.getRectangleCameraCoordinates(rect);
+    odinCesium.zoomTo(cameraPos);
 }
 
 function selectForecast (event) {

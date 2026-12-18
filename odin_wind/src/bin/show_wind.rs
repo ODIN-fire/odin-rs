@@ -34,8 +34,8 @@ run_actor_system!( actor_system => {
     let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
     let pre_wx = PreActorHandle::new( &actor_system, "wx");
 
-    // spawn a shared store actor - the JS module only allows forecast region requests for shared GeoRects
-    let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), true)?;
+    // open the shared item store - the JS module only allows forecast region requests for shared GeoRects
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
 
     let wxs: WxServiceList = vec_boxed![ HrrrService::new_basic( pre_wx.to_actor_handle()) ];
     //let wxs: WxServiceList = vec_boxed![ OpenMeteoService::new_basic_ifs( pre_wx.to_actor_handle()) ];
@@ -67,7 +67,7 @@ run_actor_system!( actor_system => {
         odin_server::load_config("spa_server.ron")?,
         "wind",
         SpaServiceList::new()
-            .add( build_service!( let hshare = hshare.clone() => ShareService::new( "odin_share_schema.js", hshare)) )
+            .add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)) )
             .add( build_service!( => WindService::new( hwind) ))
     ))?;
 

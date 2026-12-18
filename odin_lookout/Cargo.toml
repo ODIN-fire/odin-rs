@@ -28,6 +28,7 @@ chrono = { workspace = true }
 chrono-tz = { workspace = true }
 image = { workspace = true }
 regex = { workspace = true }
+globset = { workspace = true }
 uom = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }

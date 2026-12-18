@@ -291,3 +291,41 @@ mod authenticator {
 } // mod authenticator
 
 /* #endregion Authenticator */
+
+#[cfg(feature="auth")]
+mod store {
+    use super::*;
+
+    /// the on-disk store (as used by the Authenticator): persistence across re-open, file permissions, cascading deletes
+    #[tokio::test]
+    async fn test_file_store () {
+        let dir = std::env::temp_dir().join( format!("odin_auth_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all( &dir);
+        let path = dir.join("auth.db");
+
+        {
+            let store = AuthStore::open( &path).await.unwrap();
+            let id = store.add_user( "alice", "editor", None, "uuid-1", 1000).await.unwrap();
+            assert!( matches!( store.add_user( "alice", "", None, "uuid-2", 1000).await, Err(AuthError::InvalidInput(_))));
+            store.add_credential( id, CredentialKind::Password, Some("pw"), "hash", 1000).await.unwrap();
+            store.add_session( &SessionRecord{ token_hash: "t1".into(), user_id: id, epoch: 0, created: 1000, expires: 2000, remote: None}).await.unwrap();
+        }
+
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!( std::fs::metadata( &path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let store = AuthStore::open( &path).await.unwrap(); // re-open existing db
+        let user = store.user_by_name( "alice").await.unwrap().expect("user not persisted");
+        assert_eq!( (user.roles.as_str(), user.webauthn_id.as_str(), user.disabled), ("editor", "uuid-1", false));
+        assert_eq!( store.credentials( user.id, Some(CredentialKind::Password)).await.unwrap().len(), 1);
+        assert!( store.session( "t1").await.unwrap().is_some());
+
+        assert_eq!( store.purge_expired( 3000).await.unwrap(), 1);
+        assert!( store.remove_user( "alice").await.unwrap());
+        assert!( store.credentials( user.id, None).await.unwrap().is_empty()); // foreign key cascade
+
+        let _ = std::fs::remove_dir_all( &dir);
+    }
+}

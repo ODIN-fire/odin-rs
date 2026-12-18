@@ -42,7 +42,7 @@ use odin_common::{
 };
 use crate::{
     actor::{LookoutActorMsg, SourceUpdate}, errors::{op_failed, Result},
-    camera_key, image_dir, image_filename, annotation_status, overlay::overlay_camera_name,
+    camera_key, image_dir, image_filename, overlay::overlay_camera_name,
     ActiveCameras, Camera, CameraConnector, CameraInfo, CameraKind
 };
 
@@ -458,8 +458,8 @@ pub async fn retrieve_image (client: &Client, camera: &mut Camera)->bool {
             Err(e) => { eprintln!("error retrieving image {url}: {e}"); let _ = std::fs::remove_file( &path); return false }
         }
     }
-    (camera.labels, camera.attributes) = annotation_status( &path); // in case the image was annotated before
-    camera.image = Some( format!("{}/{}", crate::sanitize_filename( &camera.source), fname));
+    (camera.labels, camera.attributes) = odin_common::label::annotation_status( &path); // in case the image was annotated before
+    camera.image = Some( format!("{}/{}", odin_common::fs::sanitize_filename( &camera.source), fname));
     true
 }
 

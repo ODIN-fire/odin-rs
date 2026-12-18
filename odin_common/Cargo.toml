@@ -73,7 +73,8 @@ crc32c = { version = "0.6.7", optional = true }
 odin_build = { workspace = true }
 
 # optional user authentication (feature "auth", see auth.rs)
-sqlx = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio-rusqlite = { workspace = true, optional = true }
 webauthn-rs = { workspace = true, optional = true }
 totp-rs = { workspace = true, optional = true }
 password-auth = { workspace = true, optional = true }
@@ -98,7 +99,7 @@ dhat = ["dep:dhat"]
 embedded_resources = []
 
 ## user authentication (sessions, passkeys, TOTP, passwords) - see auth.rs
-auth = ["dep:sqlx", "dep:webauthn-rs", "dep:totp-rs", "dep:password-auth", "dep:getrandom", "dep:sha2", "dep:base64"]
+auth = ["dep:rusqlite", "dep:tokio-rusqlite", "dep:webauthn-rs", "dep:totp-rs", "dep:password-auth", "dep:getrandom", "dep:sha2", "dep:base64"]
 
 [package.metadata.odin_configs]
 slack_admin = { file = "slack_admin.ron" }

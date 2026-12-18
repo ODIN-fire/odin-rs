@@ -29,13 +29,13 @@ use serde::Deserialize;
 
 use odin_actor::prelude::*;
 use odin_build::{pkg_cache_dir, pkg_data_dir};
-use odin_common::BoundingBox;
-use odin_server::{prelude::*, add_get_paths_route};
+use odin_common::{BoundingBox, fs::sanitize_filename, label::{annotation_paths, annotation_stamp, annotation_status, store_annotation, LabelRect}};
+use odin_server::{prelude::*, SNAPSHOT_ROOT, add_snapshot_path_routes, broadcast_paths, paths_ws_msg, is_snapshot_file, is_snapshot_file_with_ext, list_snapshot_files, snapshot_file, store_snapshot_annotation, check_new_snapshot};
 use odin_cesium::ImgLayerService;
 use odin_dem::{DemSource, RayQuery};
 
 use crate::{
-    load_asset, sanitize_filename, annotation_paths, yolo_labels, LabelRect,
+    load_asset,
     actor::{AddConnection, AnnotationChanged, LookoutActorMsg, QueryCameras, ReleaseViewshed, RemoveConnection, RequestViewshed, Subscribe, Unsubscribe, UnwatchCameras},
     viewshed::{fixed_vsh_dir, mobile_vsh_dir}
 };
@@ -43,17 +43,55 @@ use crate::{
 /// max number of rays per ray intersection request (to bound server load)
 const MAX_RAYS: usize = 256;
 
-/// logical root name of the datasets dir for `get-paths/<mod-path>/<root>` requests (directory choices of `savePath` dialogs)
-const DATASETS_ROOT: &str = "datasets";
+/// max number of dataset directory levels below the snapshot dir (e.g. `<dataset>/<event>`)
+pub const MAX_SNAPSHOT_PATH_DEPTH: usize = 2;
 
-/// max number of dataset directory levels we send to clients
-const MAX_DATASET_DEPTH: usize = 4;
+/// the root dir of permanently stored (annotated) images: `$ODIN_ROOT/data/odin_lookout/snapshot/`, which contains
+/// `<dataset-path>/<filename>.<ext>` images with their annotation files
+pub fn snapshot_dir ()->PathBuf { pkg_data_dir!().join( SNAPSHOT_ROOT) }
 
-/// max size of attribute text [bytes]
-const MAX_ATTRIBUTES_LEN: usize = 64 * 1024;
+/// extensions of snapshot images (the extension of the copied camera image is kept)
+const SNAPSHOT_IMAGE_EXTS: [&str;3] = ["jpg", "jpeg", "png"];
 
-/// the root dir of permanently stored (annotated) images: `$ODIN_ROOT/data/odin_lookout/datasets/`
-pub fn datasets_dir ()->PathBuf { pkg_data_dir!().join( DATASETS_ROOT) }
+/// extensions of all snapshot files that are served to clients (images and annotations)
+const SNAPSHOT_FILE_EXTS: [&str;5] = ["jpg", "jpeg", "png", "txt", "yaml"];
+
+/// the client entry of a stored snapshot image `<snapshot-dir>/<file>.<ext>` (`file` is `<dataset-path>/<filename>`):
+/// `{file, url, labels, attributes, stamp}` (`stamp` is the [`annotation_stamp`] of the image)
+pub fn snapshot_entry (file: &str, ext: &str)->serde_json::Value {
+    let img_path = snapshot_dir().join( format!("{file}.{ext}"));
+    let (labels, attributes) = annotation_status( &img_path);
+    let stamp = annotation_stamp( &img_path);
+    serde_json::json!({ "file": file, "url": format!("lookout-snapshot/{file}.{ext}"), "labels": labels, "attributes": attributes, "stamp": stamp })
+}
+
+/// the client entries of all stored snapshot images (sorted by file). This is blocking
+pub fn snapshot_entries ()->Vec<serde_json::Value> {
+    list_snapshot_files( &snapshot_dir(), MAX_SNAPSHOT_PATH_DEPTH, &SNAPSHOT_IMAGE_EXTS).iter()
+        .map( |(file,ext)| snapshot_entry( file, ext))
+        .collect()
+}
+
+/// remove the image and annotation files of a stored snapshot `<dataset-path>/<filename>`
+async fn remove_snapshot (file: &str)->std::result::Result<(),(StatusCode,String)> {
+    let Some(ext) = snapshot_image_ext( file) else { return Err( (StatusCode::NOT_FOUND, format!("unknown snapshot {file}"))) };
+    let img_path = snapshot_dir().join( format!("{file}.{ext}"));
+    let (labels_path, attrs_path) = annotation_paths( &img_path);
+    for path in [&labels_path, &attrs_path, &img_path] { // image last since it determines if a snapshot is listed
+        if path.is_file() {
+            tokio::fs::remove_file( path).await
+                .map_err( |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to remove {:?}: {e}", path.file_name().unwrap_or_default())))?;
+        }
+    }
+    Ok(())
+}
+
+/// the image extension of a stored snapshot `<dataset-path>/<filename>` (None if there is no such image)
+fn snapshot_image_ext (file: &str)->Option<&'static str> {
+    if !is_snapshot_file( file, MAX_SNAPSHOT_PATH_DEPTH) { return None }
+    let dir = snapshot_dir();
+    SNAPSHOT_IMAGE_EXTS.into_iter().find( |ext| dir.join( format!("{file}.{ext}")).is_file())
+}
 
 pub struct LookoutService {
     hactor: ActorHandle<LookoutActorMsg>,
@@ -71,12 +109,29 @@ struct KeyPayload { key: String }
 #[derive(Deserialize)]
 struct AnnotationPayload { image: String, #[serde(default)] rects: Option<Vec<LabelRect>>, #[serde(default)] attributes: Option<String> }
 
-/// POST payload to copy a cached image with its annotation files to a dataset (`path` is relative to [`datasets_dir`])
+/// POST payload to copy a cached image with its annotation files to `<path>/<filename>.<img-ext>` (+ `.txt`, `.yaml`)
+/// in the [`snapshot_dir`]. `path` has to be an existing dataset path, `<path>/<filename>` must not exist yet
 #[derive(Deserialize)]
-struct DatasetPayload { image: String, path: String }
+struct SnapshotPayload { image: String, path: String, filename: String }
+
+/// POST payload to remove a stored snapshot (`file`, image and annotation files) or a dataset path with all its
+/// contents (`path`)
+#[derive(Deserialize)]
+struct SnapshotRemovePayload { #[serde(default)] file: Option<String>, #[serde(default)] path: Option<String> }
+
+/// POST payload to store annotations of a stored snapshot `file` (`<dataset-path>/<filename>`). `rects` and `attributes`
+/// are handled like in [`AnnotationPayload`]. If `stamp` is set the update is rejected (409) if the annotation was
+/// changed since the client loaded it (see [`odin_server::store_snapshot_annotation`])
+#[derive(Deserialize)]
+struct SnapshotAnnotationPayload {
+    file: String,
+    #[serde(default)] rects: Option<Vec<LabelRect>>,
+    #[serde(default)] attributes: Option<String>,
+    #[serde(default)] stamp: Option<u64>
+}
 
 #[derive(Deserialize)]
-struct QueryPayload { #[serde(default)] bbox: Option<BoundingBox<f64>>, #[serde(default)] watch: bool }
+struct QueryPayload { #[serde(default)] bbox: Option<BoundingBox<f64>>, #[serde(default)] pattern: Option<String>, #[serde(default)] watch: bool }
 
 impl LookoutService {
     pub fn new (hactor: ActorHandle<LookoutActorMsg>, dem: Option<DemSource>)->Self {
@@ -103,51 +158,105 @@ impl LookoutService {
     /// store (or remove) the label (YOLO) and attribute (YAML) files of a cached image and broadcast the new annotation status
     async fn annotation_handler (hactor: ActorHandle<LookoutActorMsg>, Json(p): Json<AnnotationPayload>) -> Response {
         let Some(img_path) = cached_image_path( &p.image) else { return (StatusCode::BAD_REQUEST, "invalid image").into_response() };
-        let (labels_path, attrs_path) = annotation_paths( &img_path);
 
-        if let Some(rects) = &p.rects {
-            if let Err(e) = write_or_remove( &labels_path, &yolo_labels( rects)).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to store labels: {e}")).into_response()
-            }
-        }
-        if let Some(attrs) = &p.attributes {
-            if attrs.len() > MAX_ATTRIBUTES_LEN { return (StatusCode::BAD_REQUEST, "attributes too long").into_response() }
-            let attrs = if attrs.trim().is_empty() { "" } else { attrs.as_str() };
-            if let Err(e) = write_or_remove( &attrs_path, attrs).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to store attributes: {e}")).into_response()
-            }
-        }
-
-        let (labels, attributes) = (labels_path.is_file(), attrs_path.is_file());
+        let (labels, attributes) = match store_annotation( &img_path, p.rects.as_deref(), p.attributes.as_deref()).await {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to store annotation: {e}")).into_response()
+        };
         if let Err(e) = hactor.send_msg( AnnotationChanged{ image: p.image.clone(), labels, attributes }).await {
             eprintln!("failed to send annotation change: {e:?}");
         }
         Json( serde_json::json!({ "image": p.image, "labels": labels, "attributes": attributes })).into_response()
     }
 
-    /// copy a cached image and its annotation files to `<datasets-dir>/<path>.<img-ext>` (+ `.txt`, `.yaml`). Annotation
-    /// files of a previous copy that don't exist for the cached image are removed so that all three are consistent
-    async fn dataset_handler (Json(p): Json<DatasetPayload>) -> Response {
+    /// copy a cached image and its annotation files to `<snapshot-dir>/<path>/<filename>.<img-ext>` (+ `.txt`, `.yaml`).
+    /// Existing snapshots are never replaced (409 CONFLICT, see [`odin_server::check_new_snapshot`]) since other users
+    /// might have annotated them. The new snapshot entry is broadcast to all clients and returned
+    async fn snapshot_handler (hserver: ActorHandle<SpaServerMsg>, Json(p): Json<SnapshotPayload>) -> Response {
         let Some(img_path) = cached_image_path( &p.image) else { return (StatusCode::BAD_REQUEST, "invalid image").into_response() };
-        let Some(target) = dataset_image_path( &p.path, &img_path) else { return (StatusCode::BAD_REQUEST, "invalid dataset path").into_response() };
+        let Some(target) = snapshot_image_path( &p.path, &p.filename, &img_path) else {
+            return (StatusCode::BAD_REQUEST, format!("invalid snapshot path '{}/{}' (max {MAX_SNAPSHOT_PATH_DEPTH} dataset levels, [A-Za-z0-9_-] names)", p.path, p.filename)).into_response()
+        };
+        if !target.parent().map( |d| d.is_dir()).unwrap_or(false) {
+            return (StatusCode::BAD_REQUEST, format!("unknown dataset path {}", p.path)).into_response()
+        }
+        let file = format!("{}/{}", p.path, p.filename);
+        if let Err(e) = check_new_snapshot( &snapshot_dir(), &file) { return e.into_response() }
 
         let result: std::io::Result<()> = async {
-            if let Some(dir) = target.parent() { tokio::fs::create_dir_all( dir).await?; }
-            tokio::fs::copy( &img_path, &target).await?;
+            // create the image exclusively so that concurrent copies to the same target can't overwrite each other
+            let mut tgt = tokio::fs::OpenOptions::new().write(true).create_new(true).open( &target).await?;
+            let mut src = tokio::fs::File::open( &img_path).await?;
+            tokio::io::copy( &mut src, &mut tgt).await?;
+
             let (src_labels, src_attrs) = annotation_paths( &img_path);
             let (tgt_labels, tgt_attrs) = annotation_paths( &target);
             for (src, tgt) in [(src_labels, tgt_labels), (src_attrs, tgt_attrs)] {
-                if src.is_file() { tokio::fs::copy( &src, &tgt).await?; } else if tgt.is_file() { tokio::fs::remove_file( &tgt).await?; }
+                if src.is_file() { tokio::fs::copy( &src, &tgt).await?; }
             }
             Ok(())
         }.await;
 
         match result {
             Ok(()) => {
-                let rel = target.strip_prefix( datasets_dir()).map( |p| p.to_string_lossy().to_string()).unwrap_or_default();
-                Json( serde_json::json!({ "path": rel })).into_response()
+                let ext = target.extension().map( |e| e.to_string_lossy().to_string()).unwrap_or_default();
+                let entry = snapshot_entry( &file, &ext);
+                Self::broadcast_snapshot( &hserver, &entry).await;
+                Json( entry).into_response()
             }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to copy to dataset: {e}")).into_response()
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (StatusCode::CONFLICT, format!("snapshot {file} already exists")).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to copy snapshot: {e}")).into_response()
+        }
+    }
+
+    /// notify all clients about a new or updated snapshot (`snapshot` message with a [`snapshot_entry`])
+    async fn broadcast_snapshot (hserver: &ActorHandle<SpaServerMsg>, entry: &serde_json::Value) {
+        let ws_msg = ws_msg_from_json( Self::mod_path(), "snapshot", &entry.to_string());
+        if let Err(e) = hserver.send_msg( BroadcastWsMsg{ws_msg}).await { eprintln!("failed to broadcast snapshot: {e:?}") }
+    }
+
+    /// stored snapshot files (images and annotations) are served as `lookout-snapshot/<dataset-path>/<filename>.<ext>`
+    async fn snapshot_file_handler (path: AxumPath<String>) -> Response {
+        if !is_snapshot_file_with_ext( path.as_str(), MAX_SNAPSHOT_PATH_DEPTH, &SNAPSHOT_FILE_EXTS) {
+            return (StatusCode::BAD_REQUEST, "invalid snapshot file").into_response()
+        }
+        odin_server::file_response( snapshot_dir().join( path.as_str()), false).await.into_response()
+    }
+
+    /// remove a stored snapshot (image and annotation files) or a dataset path (with all its contents) and broadcast the
+    /// removal (`snapshotRemoved` with `{file}` or `snapshotPathRemoved` with `{path}` plus the new `paths`)
+    async fn snapshot_remove_handler (hserver: ActorHandle<SpaServerMsg>, Json(p): Json<SnapshotRemovePayload>) -> Response {
+        let dir = snapshot_dir();
+        let (res, msg_type, msg) = match (&p.file, &p.path) {
+            (Some(file), None) => (remove_snapshot( file).await, "snapshotRemoved", serde_json::json!({ "file": file })),
+            (None, Some(path)) => (odin_server::remove_path( &dir, path, MAX_SNAPSHOT_PATH_DEPTH).await, "snapshotPathRemoved", serde_json::json!({ "path": path })),
+            _ => return (StatusCode::BAD_REQUEST, "either file or path required").into_response()
+        };
+        match res {
+            Ok(()) => {
+                let ws_msg = ws_msg_from_json( Self::mod_path(), msg_type, &msg.to_string());
+                if let Err(e) = hserver.send_msg( BroadcastWsMsg{ws_msg}).await { eprintln!("failed to broadcast snapshot removal: {e:?}") }
+                if p.path.is_some() { broadcast_paths( &hserver, Self::mod_path(), SNAPSHOT_ROOT, &dir, MAX_SNAPSHOT_PATH_DEPTH).await }
+                Json( msg).into_response()
+            }
+            Err(e) => e.into_response()
+        }
+    }
+
+    /// store (or remove) the label and attribute files of a stored snapshot and broadcast its new entry
+    async fn snapshot_annotation_handler (hserver: ActorHandle<SpaServerMsg>, Json(p): Json<SnapshotAnnotationPayload>) -> Response {
+        let Some(ext) = snapshot_image_ext( &p.file) else { return (StatusCode::NOT_FOUND, "unknown snapshot").into_response() };
+        let img_path = snapshot_dir().join( format!("{}.{ext}", p.file));
+
+        let what = format!("annotation of {}", p.file);
+        match store_snapshot_annotation( &img_path, p.rects.as_deref(), p.attributes.as_deref(), p.stamp, &what).await {
+            Ok(_) => {
+                let entry = snapshot_entry( &p.file, ext);
+                Self::broadcast_snapshot( &hserver, &entry).await;
+                Json( entry).into_response()
+            }
+            Err(resp) => resp
         }
     }
 
@@ -196,12 +305,30 @@ impl SpaService for LookoutService {
                           post( move |payload: Json<AnnotationPayload>| Self::annotation_handler( hactor, payload)))
         });
 
-        spa.add_route( |router, spa_server_state| { // copy annotated images to datasets
-            router.route( &format!("/{}/lookout-dataset", spa_server_state.name.as_str()), post( Self::dataset_handler))
+        spa.add_route( |router, spa_server_state| { // copy annotated images to snapshot datasets (and broadcast them)
+            let hserver = spa_server_state.hself.clone();
+            router.route( &format!("/{}/lookout-snapshot", spa_server_state.name.as_str()),
+                          post( move |payload: Json<SnapshotPayload>| Self::snapshot_handler( hserver, payload)))
         });
 
-        // GetPaths (`get-paths/<mod-path>/datasets`): dataset directory choices for savePath dialogs
-        add_get_paths_route( spa, Self::mod_path(), vec![ (DATASETS_ROOT.to_string(), datasets_dir()) ], MAX_DATASET_DEPTH);
+        spa.add_route( |router, spa_server_state| { // serve stored snapshot images and annotation files
+            router.route( &format!("/{}/lookout-snapshot/{{*unmatched}}", spa_server_state.name.as_str()), get( Self::snapshot_file_handler))
+        });
+
+        spa.add_route( |router, spa_server_state| { // remove stored snapshots or dataset paths (and broadcast removal)
+            let hserver = spa_server_state.hself.clone();
+            router.route( &format!("/{}/lookout-snapshot-remove", spa_server_state.name.as_str()),
+                          post( move |payload: Json<SnapshotRemovePayload>| Self::snapshot_remove_handler( hserver, payload)))
+        });
+
+        spa.add_route( |router, spa_server_state| { // store annotations of stored snapshots (and broadcast them)
+            let hserver = spa_server_state.hself.clone();
+            router.route( &format!("/{}/lookout-snapshot-annotation", spa_server_state.name.as_str()),
+                          post( move |payload: Json<SnapshotAnnotationPayload>| Self::snapshot_annotation_handler( hserver, payload)))
+        });
+
+        // list and add dataset paths (`get-paths/<mod-path>/snapshot`, `add-path/<mod-path>/snapshot`)
+        add_snapshot_path_routes( spa, Self::mod_path(), SNAPSHOT_ROOT, snapshot_dir(), MAX_SNAPSHOT_PATH_DEPTH);
 
         let dem = self.dem.clone();
         spa.add_route( move |router, spa_server_state| { // server side viewpoint tracking
@@ -212,8 +339,16 @@ impl SpaService for LookoutService {
         Ok(())
     }
 
-    /// new connections get the pre-configured cameras subscribed (and sent) by the actor
-    async fn init_connection (&mut self, _hself: &ActorHandle<SpaServerMsg>, _is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
+    /// new connections get the stored snapshots, the snapshot dataset paths and the pre-configured cameras subscribed
+    /// (and sent) by the actor
+    async fn init_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, _is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
+        let entries = tokio::task::spawn_blocking( snapshot_entries).await.unwrap_or_default();
+        let ws_msg = ws_msg_from_json( Self::mod_path(), "snapshots", &serde_json::json!({ "snapshots": entries }).to_string());
+        hself.send_msg( SendWsMsg{ remote_addr: conn.remote_addr, ws_msg }).await?;
+
+        let ws_msg = paths_ws_msg( Self::mod_path(), SNAPSHOT_ROOT, &snapshot_dir(), MAX_SNAPSHOT_PATH_DEPTH);
+        hself.send_msg( SendWsMsg{ remote_addr: conn.remote_addr, ws_msg }).await?;
+
         self.hactor.send_msg( AddConnection( conn.remote_addr)).await?;
         Ok(())
     }
@@ -238,7 +373,7 @@ impl SpaService for LookoutService {
                     self.hactor.send_msg( Unsubscribe{ remote_addr, keys: p.keys }).await?;
                 }
                 "queryCameras" => if let Ok(p) = serde_json::from_str::<QueryPayload>( payload) {
-                    self.hactor.send_msg( QueryCameras{ remote_addr, bbox: p.bbox, watch: p.watch }).await?;
+                    self.hactor.send_msg( QueryCameras{ remote_addr, bbox: p.bbox, pattern: p.pattern, watch: p.watch }).await?;
                 }
                 "unwatchCameras" => {
                     self.hactor.send_msg( UnwatchCameras( remote_addr)).await?;
@@ -264,28 +399,10 @@ fn cached_image_path (image: &str)->Option<PathBuf> {
     path.is_file().then_some( path)
 }
 
-/// the dataset path for a logical `path` relative to [`datasets_dir`] (as returned by savePath dialogs). The image
-/// extension of the source image is used (replacing image extensions of `path`). Returns None for invalid paths
-fn dataset_image_path (path: &str, img_path: &Path)->Option<PathBuf> {
-    let elems: Vec<&str> = path.split('/').filter( |e| !e.is_empty() && *e != ".").collect();
-    if elems.is_empty() || elems.iter().any( |e| *e == ".." || e.starts_with('.') || e.contains('\\')) { return None }
-
-    let mut target = datasets_dir();
-    for e in &elems { target.push( e); }
-
+/// the snapshot path of a cached image `<snapshot-dir>/<path>/<filename>.<img-ext>` if `path` is a canonical dataset path
+/// and `filename` a canonical filename stem (see [`odin_common::fs::is_canonical_rel_path`]), None otherwise
+fn snapshot_image_path (path: &str, filename: &str, img_path: &Path)->Option<PathBuf> {
+    snapshot_file( path, filename, MAX_SNAPSHOT_PATH_DEPTH)?;
     let ext = img_path.extension()?.to_str()?;
-    let has_img_ext = target.extension().and_then( |e| e.to_str())
-        .map( |e| matches!( e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "txt" | "yaml")).unwrap_or(false);
-    if has_img_ext { target.set_extension( ext); } else { target.as_mut_os_string().push( format!(".{ext}")); }
-    Some( target)
-}
-
-/// write `content` to `path` or remove `path` if `content` is empty
-async fn write_or_remove (path: &Path, content: &str)->std::io::Result<()> {
-    if content.is_empty() {
-        if path.is_file() { tokio::fs::remove_file( path).await?; }
-        Ok(())
-    } else {
-        tokio::fs::write( path, content).await
-    }
+    Some( snapshot_dir().join( path).join( format!("{filename}.{ext}")))
 }

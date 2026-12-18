@@ -1,0 +1,9 @@
+# snapshot attributes (Alt+Enter turns this template into input)
+event: wildfire          # wildfire | rx | ag | industrial | false_positive | other
+name: unknown            # incident name
+smoke: plume             # plume | haze | none
+clouds: none             # none | partial | overcast
+confidence: 0.8          # [0,1]
+labeled_by: ""
+notes: |
+

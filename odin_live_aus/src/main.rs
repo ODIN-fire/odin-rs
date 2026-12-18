@@ -42,9 +42,9 @@ run_actor_system!( actor_system => {
 
     let svc_list = SpaServiceList::new();
 
-    //--- spawn the shared item store actor (needed by WindService)
-    let hstore = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
-    let svc_list = svc_list.add( build_service!( let hstore = hstore.clone() => ShareService::new( "odin_share_schema.js", hstore)));
+    //--- open the shared item store (SQLite db in the odin_share data dir)
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
+    let svc_list = svc_list.add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)));
 
     //--- add the geolayer service
     let svc_list = svc_list.add( build_service!( => GeoLayerService::new( &odin_geolayer::default_data_dir())));

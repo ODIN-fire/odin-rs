@@ -94,7 +94,8 @@ export class ImageWindow {
         this.controls.style.rowGap = "4px";
         childElements.push(this.controls);
 
-        let e = ui.Window( title, id, "./asset/odin_server/img.svg")( ...childElements);
+        let e = ui.Window(title, id, "./asset/odin_server/img.svg")(...childElements);
+        ui.setWindowSpotlight(e, true); // this is used by another window
         this.element = e;
 
         e.style.resize = "both";
@@ -366,12 +367,13 @@ export class ImageWindow {
 
 //--- viewpoint tracking
 
-// mixin that adds a "track viewpoint" checkbox (opts: `trackAction`). If checked, mouse positions over the image are shown with a vertical
+// mixin that adds a "track viewpoint" checkbox (opts: `trackAction`, `trackLabel` to change the checkbox label). If checked, mouse positions over the image are shown with a vertical
 // and a horizontal line and reported as `trackAction({x, y, width, height, isFrozen})`, with x,y relative to the image
 // center in [-1,1] (x positive to the right, y positive upwards) and width,height being the image size in pixels.
 // Clicking on the image freezes/unfreezes the current position, Esc exits tracking mode. `trackAction(undefined)` is
 // called when tracking is stopped or the mouse leaves the image (unless the position is frozen). The current position
-// is reported again if the image is changed (e.g. to update camera dependent viewpoint displays)
+// is reported again if the image is changed (e.g. to update camera dependent viewpoint displays).
+// Without `trackAction` (e.g. for images without camera information) no tracking controls are added
 export const TrackableImg = (Base) => class extends Base {
     constructor (...args) {
         super( ...args);
@@ -380,13 +382,14 @@ export const TrackableImg = (Base) => class extends Base {
         this.isTracking = false;
         this.isFrozen = false;
         this.trackPos = undefined; // { x, y } relative to image center in [-1,1]
+        if (!(this.trackAction instanceof Function)) return; // no tracking (vLine, hLine and cbTrack stay undefined)
 
         this.vLine = this.createTrackLine();
         this.hLine = this.createTrackLine();
         this.addOverlay( this.vLine);
         this.addOverlay( this.hLine);
 
-        this.cbTrack = ui.CheckBox("track viewpoint", (e)=>this.setTracking( ui.isCheckBoxSelected(e.target)));
+        this.cbTrack = ui.CheckBox( this.opts.trackLabel || "track viewpoint", (e)=>this.setTracking( ui.isCheckBoxSelected(e.target)));
         this.addControls( ui.HorizontalSpacer(1), this.cbTrack);
 
         this.onTrackKey = (e)=>this.trackKeyHandler(e);
@@ -484,6 +487,7 @@ export const TrackableImg = (Base) => class extends Base {
 
     // position the track lines in canvas coordinates (they are children of the scrolled wrapper)
     updateTrackLines () {
+        if (!this.vLine) return; // no tracking
         let pos = this.trackPos;
         if (pos) {
             let r = this.canvasRect();
@@ -872,6 +876,729 @@ export class AnnotationImageWindow extends AttributedImg( SaveableImg( LabeledIm
         super( title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep,
                { attributesTemplate: "yaml-highlight", attributesLang: "YAML", ...opts });
     }
+}
+
+//--- snapshot windows
+
+// a non-modal window to enter the target of a snapshot that is stored on the server as
+// `<root>/<dataset-path>/<filename>.*` and to trigger the snapshot action, which can be repeated (e.g. for different
+// filenames or capture areas). The window shows a tree of the existing dataset paths (which can be extended with "add"),
+// a filename input and the resulting target path. Both inputs are `ui.PathInput`s, i.e. they only accept canonical
+// paths (see `ui.checkCanonicalPath`). Removing paths is up to the clients that show path contents.
+// Windows are owned by client modules, which keep a reference to update them (usually one window per module):
+//   - `setPaths(paths, maxDepth)` : new dataset paths of the server (e.g. from "paths" websocket messages)
+//   - `setFilename(filename)`     : new filename suggestion (replaces user input)
+//   - `setInfo(text)`             : status text (e.g. size of the capture area)
+// `opts`:
+//   root                    - logical root name of the server side snapshot dir (default "snapshot")
+//   paths, maxDepth         - initial dataset paths ('/' separated, relative to root) and max path levels (default 2)
+//   filename                - initial filename suggestion
+//   actionLabel             - label of the action button (default "save")
+//   action(path,filename,w) - (async) snapshot action, the button is disabled while it is running
+//   addPath(path)           - (async) request to add a new dataset path (e.g. `addSnapshotPath(..)`). If it resolves to
+//                             `{paths}` they are set right away, otherwise the window waits for `setPaths(..)`
+//   validateFilename(path,filename) - optional client check (e.g. for existing files). Returns an error string if invalid
+//   closeAction()           - called when the window is closed
+//   x, y                    - initial position
+// New paths are added below the selected path (click on the root label to clear the selection)
+export class SnapshotWindow {
+    constructor (title, id, opts={}) {
+        this.opts = opts;
+        this.root = opts.root || "snapshot";
+        this.maxDepth = opts.maxDepth || 2;
+        this.paths = [];
+        this.pendingPath = undefined; // added path we wait for to be selected
+        this.isRunning = false;
+
+        this.rootLabel = ui.createElement("DIV", "ui_snapshot_root");
+        this.rootLabel.textContent = this.root + "/";
+        this.rootLabel.title = "click to clear path selection (add paths at top level)";
+        this.rootLabel.addEventListener( "click", () => { ui.clearSelectedListItem( this.tree); this.update(); });
+
+        this.tree = ui.TreeList( id + ".paths", 8, "28rem", () => this.update());
+        this.tree.addEventListener( "keydown", (event) => {
+            if (event.key == "Escape") { ui.clearSelectedListItem( this.tree); this.update(); }
+        });
+
+        this.newPath = ui.PathInput( "new path", id + ".new_path", "18rem", {
+            maxDepth: this.maxDepth, placeHolder: "below selected path", inputAction: () => this.update()
+        });
+        this.newPath.addEventListener( "keydown", (e) => { if (e.key == "Enter") this.addPath(); });
+        this.addButton = ui.Button( "add", () => this.addPath());
+
+        this.filename = ui.PathInput( "filename", id + ".filename", "24rem", {
+            maxDepth: 1, placeHolder: "filename without extension", inputAction: () => this.update()
+        });
+        this.filename.addEventListener( "keydown", (e) => { if (e.key == "Enter" && !this.actionButton.disabled) this.runAction(); });
+
+        this.target = ui.createElement("DIV", "ui_snapshot_target");
+        this.info = ui.VarText( "", id + ".info", "16rem");
+        this.actionButton = ui.Button( opts.actionLabel || "save", () => this.runAction());
+
+        this.element = ui.Window( title, id, "./asset/odin_server/img.svg")(
+            this.rootLabel,
+            this.tree,
+            ui.RowContainer("end")( this.newPath, this.addButton),
+            this.filename,
+            this.target,
+            ui.RowContainer()( this.info, ui.HorizontalSpacer(1), this.actionButton)
+        );
+        ui.setWindowSpotlight( this.element, true); // transient task window (like ImageWindows)
+        this.element.closeAction = () => { // called by ui.closeWindow (close button) or ui.removeWindow (close())
+            if (this.element.isConnected) this.element.remove(); // ui.Window windows are permanent (only hidden by closeWindow)
+            this.windowClosed();
+            if (opts.closeAction) opts.closeAction();
+        };
+
+        ui.addWindow( this.element);
+        ui.showWindow( this.element);
+        ui.placeWindow( this.element, opts.x, opts.y);
+
+        this.setPaths( opts.paths || [], this.maxDepth);
+        if (opts.filename) this.setFilename( opts.filename); else this.update();
+    }
+
+    // add elements at the top of the window content (called by subclass ctors after super())
+    addTopContents (...elems) {
+        let wc = ui.getWindowContent( this.element);
+        let first = wc.firstChild;
+        elems.forEach( elem => {
+            wc.insertBefore( elem, first);
+            ui.initializeElement( elem);
+        });
+    }
+
+    //--- subclass interface
+
+    // error message for missing or invalid subclass input (e.g. capture area), null if input is complete
+    checkInput () { return null; }
+    windowClosed () {}
+
+    //--- public interface
+
+    setPaths (paths, maxDepth=undefined) {
+        this.paths = [...paths].sort();
+        if (maxDepth && maxDepth != this.maxDepth) {
+            this.maxDepth = maxDepth;
+            ui.setPathInputMaxDepth( this.newPath, maxDepth);
+        }
+        ui.setPathTree( this.tree, [], this.paths, p => p, 0);
+
+        if (this.pendingPath && this.paths.includes( this.pendingPath)) {
+            ui.selectNodePath( this.tree, this.pendingPath);
+            this.pendingPath = undefined;
+        }
+        this.update();
+    }
+
+    setFilename (filename) {
+        ui.setPathInputValue( this.filename, filename || "");
+        this.update();
+    }
+
+    setInfo (text) {
+        ui.setVarText( this.info, text || "");
+    }
+
+    // the selected dataset path or null
+    getPath () {
+        let node = ui.getSelectedTreeNode( this.tree);
+        return node ? node.collectNamesUp('/') : null;
+    }
+
+    // the canonical filename or null
+    getFilename () {
+        return ui.getPathInputValue( this.filename);
+    }
+
+    raise () { ui.raiseWindowToTop( this.element); }
+    isOpen () { return this.element.isConnected; }
+    close () { if (this.isOpen()) ui.removeWindow( this.element); }
+
+    //--- internals
+
+    // the error of the current input or null if the action can be run
+    inputError () {
+        let path = this.getPath();
+        if (!path) return "select dataset path";
+        let fnErr = ui.getPathInputError( this.filename);
+        if (fnErr) return `filename: ${fnErr}`;
+        let filename = this.getFilename();
+        if (this.opts.validateFilename) {
+            let err = this.opts.validateFilename( path, filename);
+            if (err) return err;
+        }
+        return this.checkInput();
+    }
+
+    update () {
+        let path = this.getPath();
+        let filename = this.getFilename();
+        let err = this.inputError();
+        this.target.textContent = err ? err : `${this.root}/${path}/${filename}`;
+        this.target.classList.toggle( "invalid", !!err);
+        ui.setButtonDisabled( this.actionButton, !!err || this.isRunning);
+
+        let newPath = this.newPathValue();
+        ui.setButtonDisabled( this.addButton, !newPath || !!newPath.error);
+        if (newPath && newPath.error) this.newPath.title = newPath.error; else this.newPath.removeAttribute("title");
+    }
+
+    // the full new path (below the selected path) as `{path}` or `{error}`, undefined if there is no input
+    newPathValue () {
+        let input = ui.getPathInputValue( this.newPath);
+        if (!input) {
+            let err = ui.getPathInputError( this.newPath);
+            return (err && err != "empty") ? { error: err } : undefined;
+        }
+        let sel = this.getPath();
+        let path = sel ? `${sel}/${input}` : input;
+        if (path.split('/').length > this.maxDepth) return { error: `max ${this.maxDepth} path levels` };
+        if (this.paths.includes( path)) return { error: "path exists" };
+        return { path };
+    }
+
+    async addPath () {
+        let np = this.newPathValue();
+        if (!np || np.error || !this.opts.addPath) return;
+        ui.setButtonDisabled( this.addButton, true);
+        try {
+            this.pendingPath = np.path;
+            let res = await this.opts.addPath( np.path);
+            ui.setPathInputValue( this.newPath, "");
+            if (res && res.paths) this.setPaths( res.paths, res.maxDepth);
+        } catch (e) {
+            this.pendingPath = undefined;
+            dialogs.alert( `failed to add path ${np.path}: ${e.message || e}`, "Snapshot Path");
+        }
+        this.update();
+    }
+
+    async runAction () {
+        if (this.isRunning || this.inputError() || !this.opts.action) return;
+        this.isRunning = true;
+        this.update();
+        try {
+            await this.opts.action( this.getPath(), this.getFilename(), this);
+        } finally {
+            this.isRunning = false;
+            if (this.isOpen()) this.update();
+        }
+    }
+}
+
+// a SnapshotWindow with a GeoRectEntryGroup for the snapshot area, which is required to run the action. `opts.area` are
+// the `ui.GeoRectEntryGroup` opts (`pick`, `zoom`, `onChange` etc. - this module does not depend on a renderer)
+export class RectSnapshotWindow extends SnapshotWindow {
+    constructor (title, id, opts={}) {
+        super( title, id, opts);
+
+        this.areaId = id + ".area";
+        let areaOpts = opts.area || {};
+        this.addTopContents( ui.GeoRectEntryGroup( this.areaId, {
+            ...areaOpts,
+            onChange: (rect, source, item) => {
+                if (areaOpts.onChange) areaOpts.onChange( rect, source, item);
+                this.update();
+            }
+        }));
+        this.update();
+    }
+
+    // the selected snapshot area (GeoRect) or undefined
+    getArea () {
+        return this.areaId ? (ui.getGeoEntryValue( this.areaId) || undefined) : undefined;
+    }
+
+    setArea (rect, notify=true) {
+        ui.setGeoEntryValue( this.areaId, rect, notify);
+    }
+
+    checkInput () {
+        return (this.areaId && !this.getArea()) ? "select snapshot area" : null; // areaId is not set during super ctor
+    }
+
+    windowClosed () {
+        let areaOpts = this.opts.area || {};
+        if (areaOpts.onChange) areaOpts.onChange( null, "clear"); // remove area display
+        ui.removeGeoEntryGroup( this.areaId);
+        super.windowClosed();
+    }
+}
+
+// request to add a dataset `path` to the snapshot `root` of server side `service` (MOD_PATH of the SpaService that
+// registered the routes with `odin_server::add_snapshot_path_routes`). Resolves to `{root,maxDepth,paths}`. Note the
+// new paths are also broadcast to all clients as "paths" message of `service`
+export async function addSnapshotPath (service, root, path) {
+    let response = await fetch( `./add-path/${service}/${encodeURIComponent( root)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( { path })
+    });
+    if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+    return await response.json();
+}
+
+//--- concurrent edits
+
+// POST `body` plus the change `stamp` of the edited version (see `odin_server::store_snapshot_annotation`). If the
+// server responds with 409 (CONFLICT) the data was changed by another user since it was loaded, in which case the
+// user is asked if the other changes should be overwritten. Resolves to the response object, or to undefined if the
+// user cancelled. Other errors are thrown
+export async function postWithStamp (url, body, stamp, what) {
+    let response = await fetch( url, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( { ...body, stamp })
+    });
+    if (response.status == 409) {
+        let conflict = await response.json();
+        if (!await dialogs.confirm( `${what} was changed by another user since it was loaded.\nOverwrite these changes?`,
+                                    "Save Conflict", "Overwrite", "Cancel")) return undefined;
+        return postWithStamp( url, body, conflict.stamp, what);
+    }
+    if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+    return await response.json();
+}
+
+// the notice shown in windows with unsaved changes if the data was changed on the server
+const CHANGED_ON_SERVER = "⚠ changed by another user - saving will ask to overwrite";
+
+//--- attribute windows
+
+// a non-modal window to edit YAML attributes (e.g. of a directory) with a "save" button that calls the (async)
+// `opts.saveAction(attributes)`. Unless it returns (or resolves to) false the saved text becomes the new reference of
+// `isModified()`. Closing a modified window has to be confirmed (like ImageWindows).
+// opts: `attributes` (initial text), `placeholder` (grayed template, Alt+Enter turns it into input), `template`
+// (CodeInput template, default "yaml-highlight"), `lang` (default "YAML"), `width` (default "36rem"), `height` (of the
+// input, default "16lh"), `caption`, `x`, `y`
+export class AttributesWindow {
+    constructor (title, id, closeAction, opts={}) {
+        this.opts = opts;
+        this.caption = ui.Label( "", id ? id + ".caption" : null);
+        this.input = code.CodeInput( null, opts.template || "yaml-highlight", opts.lang || "YAML", "100%", opts.height || "16lh", opts.placeholder);
+        this.saveButton = ui.Button( "save", () => this.save());
+
+        let e = ui.Window( title, id, "./asset/odin_server/img.svg")(
+            this.caption,
+            this.input,
+            ui.RowContainer("end")( this.saveButton)
+        );
+        e.style.width = opts.width || "36rem";
+        ui.setWindowSpotlight( e, true); // transient task window (like ImageWindows)
+        this.element = e;
+        this.setCaption( opts.caption);
+
+        e.closeCheck = () => this.confirmClose(); // called by the titlebar close button before closing
+        imageWindows.add( this); // for the unsaved changes check on page unload
+        e.closeAction = () => {
+            imageWindows.delete( this);
+            if (e.isConnected) e.remove(); // ui.Window windows are permanent (only hidden by closeWindow)
+            if (closeAction) closeAction();
+        };
+
+        ui.addWindow( e);
+        ui.showWindow( e);
+        ui.placeWindow( e, opts.x, opts.y);
+        this.setAttributes( opts.attributes);
+    }
+
+    getAttributes () { return code.getCode( this.input) || ""; }
+
+    // set the attribute text. This is not a modification (see isModified())
+    setAttributes (src) {
+        code.setCode( this.input, src || "");
+        this.origin = src || "";
+    }
+
+    isModified () { return this.getAttributes() !== this.origin; }
+    setUnmodified () { this.origin = this.getAttributes(); }
+
+    setCaption (caption) {
+        this.caption.textContent = caption || "";
+        this.caption.style.display = caption ? "" : "none";
+    }
+
+    async save () {
+        if (this.opts.saveAction) {
+            ui.setButtonDisabled( this.saveButton, true);
+            try {
+                if ((await this.opts.saveAction( this.getAttributes())) !== false) this.setUnmodified();
+            } finally {
+                ui.setButtonDisabled( this.saveButton, false);
+            }
+        }
+    }
+
+    title () {
+        let tb = this.element.querySelector(".ui_titlebar");
+        return tb ? tb.firstChild.textContent : "";
+    }
+
+    raise () { ui.raiseWindowToTop( this.element); }
+    isOpen () { return this.element.isConnected; }
+
+    async confirmClose () {
+        if (!this.isModified()) return true;
+        this.raise();
+        return await dialogs.confirm( `discard unsaved changes of\n"${this.title()}" ?`, "Close Window", "Discard", "Cancel");
+    }
+
+    // close the window (modified windows have to be confirmed unless `force` is set). Resolves to true if closed
+    async close (force=false) {
+        if (!force && !(await this.confirmClose())) return false;
+        if (this.isOpen()) ui.removeWindow( this.element);
+        return true;
+    }
+}
+
+//--- snapshot trees
+
+// the client side of permanently stored snapshots (`<root>/<dataset-path>/<filename>.*`, see
+// `odin_server::add_snapshot_path_routes`): a tree list of dataset paths and snapshot entries with a context menu to
+// remove them, AnnotationImageWindows for snapshots and AttributesWindows for directory attributes (`<dir>/_dir.yaml`).
+// Owning modules forward the respective websocket messages of their service:
+//   - "snapshots" -> `setEntries(entries)`  : all stored snapshots (`{file, url, labels, attributes, stamp, ..}`, `file`
+//                                            being "<dataset-path>/<filename>", `url` the server relative image url)
+//   - "snapshot"  -> `updateEntry(entry)`   : new or updated snapshot
+//   - "paths"     -> `setPaths(msg)`        : `{root, maxDepth, paths, attributes}` dataset paths and directory stamps
+//   - "snapshotRemoved" / "snapshotPathRemoved" -> `removeFile(msg.file)` / `removePath(msg.path)`
+// Directory rows show if the directory has attributes (✎) and how many of the snapshots below it (all levels) are
+// annotated (labels or attributes). Double clicking a snapshot opens its image window, double clicking a directory its
+// attributes window. Open windows are updated if the annotation is changed by another client, unless they have unsaved
+// changes (in which case they show a notice and saving asks if the other changes should be overwritten). Removing a
+// snapshot or path only updates the tree (images are invariant, open windows stay open).
+// `opts`:
+//   service         - MOD_PATH of the server side SpaService (for directory attribute routes)
+//   annotationUrl   - POST url to store snapshot annotations (`{file, rects, attributes, stamp}`, returns the new entry)
+//   removeUrl       - POST url to remove a snapshot (`{file}`) or a dataset path (`{path}`)
+//   createImageWindow(entry, wopts) - create the AnnotationImageWindow (or subclass) for `entry`. `wopts` contains
+//                     `rects`, `attributes`, `saveAction`, `closeAction`, `x` and `y`, which have to be passed on
+//   describe(entry) - text that identifies a snapshot in confirmation dialogs (default: entry.file)
+//   rows, width     - of the tree list (default 8, "28rem")
+//   labelsSymbol, attributesSymbol - for the "ann" column (default "◳", "✎")
+//   dirAttributesTemplate - url of the placeholder text for directory attributes (e.g. an event description template
+//                     YAML file, Alt+Enter turns it into input)
+//   dirAttributesHeight - height of the input of directory attribute windows
+//   onChange()      - called when entries or paths changed (e.g. to update a SnapshotWindow)
+export class SnapshotTree {
+    constructor (id, opts={}) {
+        this.id = id;
+        this.opts = opts;
+        this.entries = [];
+        this.root = "snapshot";
+        this.maxDepth = 2;
+        this.paths = [];
+        this.dirStamps = {};          // path -> stamp of directories with attributes
+        this.windows = new Map();     // file -> { window, stamp, saving, loading }
+        this.dirWindows = new Map();  // path -> { window, stamp, saving, loading }
+        this.dirAttributesPlaceholder = undefined;
+        if (opts.dirAttributesTemplate) this.loadDirAttributesTemplate( opts.dirAttributesTemplate);
+
+        this.element = ui.TreeListWithPopup( id, opts.rows || 8, opts.width || "28rem", null, null,
+                                             (e) => this.contextMenu(e), (e) => this.openSelected(e))(
+            ui.MenuItem( "remove", () => this.removeSelected(), id + ".remove")
+        );
+    }
+
+    // set the display columns of snapshot rows (has to be called after the element is initialized). Directory rows
+    // only show the "ann" (directory attributes) and "#" (annotated/total snapshots below) columns
+    setColumns (columns=[]) {
+        let ls = this.opts.labelsSymbol || "◳";
+        let as = this.opts.attributesSymbol || "✎";
+        ui.setListItemDisplayColumns( ui.getList( this.id), ["fit", "header"], [
+            { name: "ann", tip: `annotations: label rectangles (${ls}) and/or attributes (${as})`, width: "2.5rem", attrs: [],
+              map: e => e.isDir ? (e.attributes ? as : "") : ((e.labels ? ls : "") + (e.attributes ? as : "")) },
+            { name: "#", tip: "annotated / total snapshots of directory (all levels)", width: "4.5rem", attrs: ["fixed", "alignRight"],
+              map: e => e.isDir ? (e.total ? `${e.annotated}/${e.total}` : "") : "" },
+            ...(columns.length ? [ ui.listItemSpacerColumn(1) ] : []),
+            ...columns.map( c => ({ ...c, map: e => e.isDir ? "" : c.map(e) }))
+        ]);
+    }
+
+    //--- server messages
+
+    setEntries (entries) {
+        this.entries = entries || [];
+        this.entries.forEach( e => this.checkWindow( e));
+        this.update();
+    }
+
+    updateEntry (entry) {
+        let i = this.entries.findIndex( e => e.file === entry.file);
+        if (i >= 0) this.entries[i] = entry; else this.entries.push( entry);
+        this.checkWindow( entry);
+        this.update();
+    }
+
+    setPaths (msg) {
+        this.root = msg.root || this.root;
+        this.maxDepth = msg.maxDepth || this.maxDepth;
+        this.paths = msg.paths || [];
+        this.dirStamps = msg.attributes || {};
+        for (const [path, wi] of this.dirWindows) this.checkDirWindow( path, wi);
+        this.update();
+    }
+
+    removeFile (file) { this.removeEntries( e => e.file === file); }
+
+    removePath (path) {
+        let prefix = path + "/";
+        this.removeEntries( e => e.file.startsWith( prefix));
+    }
+
+    //--- public interface
+
+    hasFile (file) { return this.entries.some( e => e.file === file); }
+
+    selectFile (file) { ui.selectNodePath( this.element, file); }
+
+    // the open image windows of snapshots
+    openWindows () { return [...this.windows.values()].map( wi => wi.window).filter( w => w && w.isOpen()); }
+
+    //--- internals
+
+    update () {
+        let counts = {}; // path -> { annotated, total }
+        for (const e of this.entries) {
+            let comps = e.file.split('/');
+            for (let i = 1; i < comps.length; i++) {
+                let p = comps.slice( 0, i).join('/');
+                let c = counts[p] || (counts[p] = { annotated: 0, total: 0 });
+                c.total++;
+                if (e.labels || e.attributes) c.annotated++;
+            }
+        }
+        let dirData = (path) => {
+            let c = counts[path] || { annotated: 0, total: 0 };
+            let stamp = this.dirStamps[path] || 0;
+            return { isDir: true, path, attributes: stamp > 0, stamp, annotated: c.annotated, total: c.total };
+        };
+        ui.setPathTree( this.element, this.paths, this.entries, e => e.file, 1, dirData);
+        if (this.opts.onChange) this.opts.onChange();
+    }
+
+    removeEntries (pred) {
+        let n = this.entries.length;
+        this.entries = this.entries.filter( e => !pred(e));
+        if (this.entries.length != n) this.update();
+    }
+
+    // select the node under the pointer before showing the popup menu (its actions refer to the selected node)
+    contextMenu (event) {
+        let ne = event.target.closest(".ui_node");
+        if (ne && ne._uiNode) {
+            ui.selectNodePath( this.element, ne._uiNode.collectNamesUp('/'));
+            ui.popupMenu( event, document.getElementById( this.id + ".remove").parentElement);
+        } else {
+            event.preventDefault();
+        }
+    }
+
+    // remove the selected snapshot (image and annotation files) or dataset path (with all its contents)
+    async removeSelected () {
+        let node = ui.getSelectedTreeNode( this.element);
+        if (!node || !node.data) return;
+        let e = node.data;
+        let req;
+
+        if (!e.isDir) {
+            let desc = this.opts.describe ? this.opts.describe( e) : `"${e.file}"`;
+            if (!await dialogs.confirm( `permanently remove snapshot ${desc} with its annotations?`, "Remove Snapshot", "Remove", "Cancel")) return;
+            req = { file: e.file };
+        } else {
+            let prefix = e.path + "/";
+            let nPaths = this.paths.filter( p => p.startsWith( prefix)).length;
+            if (!await dialogs.confirm( `permanently remove dataset path "${e.path}" with ${e.total} snapshot(s) and ${nPaths} sub-path(s)?`,
+                                        "Remove Dataset Path", "Remove", "Cancel")) return;
+            req = { path: e.path };
+        }
+
+        try {
+            let response = await fetch( this.opts.removeUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( req) });
+            if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+            if (req.file) this.removeFile( req.file); else this.removePath( req.path); // don't wait for the broadcast
+        } catch (err) {
+            dialogs.alert( `failed to remove ${req.file || req.path}: ${err.message}`, "Remove Snapshot");
+        }
+    }
+
+    // double click on a tree node: open (or raise) the window of the selected snapshot or directory
+    openSelected (event) {
+        let node = ui.getSelectedTreeNode( this.element);
+        let e = node ? node.data : null;
+        if (!e) return;
+        let x = event.clientX + 10, y = event.clientY + 10;
+        // deferred - otherwise the mouseUp puts the focus back on the tree
+        if (e.isDir) setTimeout( () => this.openDirWindow( e.path, x, y), 0); else setTimeout( () => this.openImageWindow( e, x, y), 0);
+    }
+
+    async openImageWindow (entry, x, y) {
+        let file = entry.file;
+        let wi = this.windows.get( file);
+        if (wi) {
+            if (wi.window && wi.window.isOpen()) wi.window.raise();
+            return; // open or still loading
+        }
+        wi = { window: undefined, stamp: entry.stamp, saving: false, loading: true };
+        this.windows.set( file, wi);
+
+        let ann = await this.loadAnnotations( entry);
+        wi.loading = false;
+        let w = this.opts.createImageWindow( entry, {
+            rects: ann.rects,
+            attributes: ann.attributes,
+            saveAction: (data) => this.saveAnnotation( file, data),
+            closeAction: () => { if (this.windows.get( file) === wi) this.windows.delete( file); },
+            x, y
+        });
+        wi.window = w;
+        let current = this.entries.find( e => e.file === file); // might have changed while loading
+        if (current) this.checkWindow( current);
+    }
+
+    // load the annotations of a snapshot. Resolves to { rects, attributes } (undefined if there are none)
+    async loadAnnotations (entry) {
+        let base = "./" + entry.url.replace( /\.[^./]+$/, "");
+        let [labels, attributes] = await Promise.all([
+            entry.labels ? getText( base + ".txt") : undefined,
+            entry.attributes ? getText( base + ".yaml") : undefined
+        ]);
+        return { rects: labels ? parseYoloLabels( labels) : undefined, attributes };
+    }
+
+    async saveAnnotation (file, data) {
+        let wi = this.windows.get( file);
+        if (!wi) return false;
+        wi.saving = true; // ignore our own broadcast while saving
+        try {
+            let entry = await postWithStamp( this.opts.annotationUrl, { file, rects: data.rects || [], attributes: data.attributes || "" },
+                                             wi.stamp, `annotation of ${file}`);
+            if (!entry) return false; // cancelled - window keeps its modified state
+            wi.stamp = entry.stamp;
+            if (wi.window) wi.window.setCaption( null);
+            this.updateEntry( entry); // don't wait for the broadcast
+        } catch (err) {
+            dialogs.alert( `failed to store annotation of ${file}: ${err.message}`, "Snapshot Annotation");
+            return false;
+        } finally {
+            wi.saving = false;
+        }
+    }
+
+    // update the window of `entry` if the annotation was changed (by another client)
+    async checkWindow (entry) {
+        let wi = this.windows.get( entry.file);
+        if (!wi || !wi.window || !wi.window.isOpen() || wi.saving || wi.loading || entry.stamp === wi.stamp) return;
+        let w = wi.window;
+        if (w.isModified()) {
+            w.setCaption( CHANGED_ON_SERVER); // keep the user's changes, saving will ask to overwrite
+        } else {
+            wi.loading = true;
+            let ann = await this.loadAnnotations( entry);
+            wi.loading = false;
+            if (w.isModified()) { // user started to edit while we were loading
+                w.setCaption( CHANGED_ON_SERVER);
+            } else {
+                w.setRects( ann.rects);
+                w.setAttributes( ann.attributes);
+                w.setCaption( null);
+                wi.stamp = entry.stamp;
+            }
+        }
+    }
+
+    //--- directory attributes
+
+    async loadDirAttributesTemplate (url) {
+        this.dirAttributesPlaceholder = await getText( url);
+        if (this.dirAttributesPlaceholder === undefined) console.warn(`cannot load directory attributes template ${url}`);
+    }
+
+    dirAttributesUrl (path=undefined) {
+        let url = `./dir-attributes/${this.opts.service}/${encodeURIComponent( this.root)}`;
+        return path ? `${url}/${path}` : url;
+    }
+
+    async openDirWindow (path, x, y) {
+        let wi = this.dirWindows.get( path);
+        if (wi) {
+            if (wi.window && wi.window.isOpen()) wi.window.raise();
+            return;
+        }
+        wi = { window: undefined, stamp: this.dirStamps[path] || 0, saving: false, loading: true };
+        this.dirWindows.set( path, wi);
+
+        let attributes = wi.stamp ? await getText( this.dirAttributesUrl( path)) : undefined;
+        wi.loading = false;
+        wi.window = new AttributesWindow( `${this.root}/${path}`, null,
+            () => { if (this.dirWindows.get( path) === wi) this.dirWindows.delete( path); },
+            {
+                attributes,
+                placeholder: this.dirAttributesPlaceholder,
+                height: this.opts.dirAttributesHeight,
+                saveAction: (attrs) => this.saveDirAttributes( path, attrs),
+                x, y
+            });
+        this.checkDirWindow( path, wi); // might have changed while loading
+    }
+
+    async saveDirAttributes (path, attributes) {
+        let wi = this.dirWindows.get( path);
+        if (!wi) return false;
+        wi.saving = true;
+        try {
+            let res = await postWithStamp( this.dirAttributesUrl(), { path, attributes }, wi.stamp, `attributes of ${path}`);
+            if (!res) return false;
+            wi.stamp = res.stamp;
+            if (wi.window) wi.window.setCaption( null);
+            if (res.stamp) this.dirStamps[path] = res.stamp; else delete this.dirStamps[path];
+            this.update(); // don't wait for the "paths" broadcast
+        } catch (err) {
+            dialogs.alert( `failed to store attributes of ${path}: ${err.message}`, "Directory Attributes");
+            return false;
+        } finally {
+            wi.saving = false;
+        }
+    }
+
+    async checkDirWindow (path, wi) {
+        let stamp = this.dirStamps[path] || 0;
+        if (!wi.window || !wi.window.isOpen() || wi.saving || wi.loading || stamp === wi.stamp) return;
+        let w = wi.window;
+        if (w.isModified()) {
+            w.setCaption( CHANGED_ON_SERVER);
+        } else {
+            wi.loading = true;
+            let attributes = stamp ? await getText( this.dirAttributesUrl( path)) : "";
+            wi.loading = false;
+            if (w.isModified()) {
+                w.setCaption( CHANGED_ON_SERVER);
+            } else {
+                w.setAttributes( attributes);
+                w.setCaption( null);
+                wi.stamp = stamp;
+            }
+        }
+    }
+}
+
+// the text content of `url` or undefined if it can't be retrieved
+async function getText (url) {
+    try {
+        let response = await fetch( url, { cache: "no-cache" });
+        return response.ok ? await response.text() : undefined;
+    } catch (e) { return undefined; }
+}
+
+// parse the content of a YOLO label file (lines "<class> <x-center> <y-center> <width> <height>" in relative
+// coordinates) into label rectangles [{x0,y0,x1,y1,cls}] as used by LabeledImg. Invalid lines are ignored
+export function parseYoloLabels (text) {
+    let rects = [];
+    for (const line of (text || "").split("\n")) {
+        let v = line.trim().split(/\s+/).map( Number);
+        if (v.length >= 5 && v.every( Number.isFinite)) {
+            let [cls, cx, cy, w, h] = v;
+            rects.push( { x0: cx - w/2, y0: cy - h/2, x1: cx + w/2, y1: cy + h/2, cls });
+        }
+    }
+    return rects;
 }
 
 // is the element a text input (in which case we should not intercept keys)

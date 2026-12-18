@@ -14,55 +14,49 @@
 
 // this module is a common service for others that want to share data and sync views
 
-// TODO - still needs store/restore support for local shared items
+// client module for the odin_share ShareService: a window to browse/edit shared items (local and server side) and to
+// render them on the globe, and a window for user roles and published messages.
+// Shared item access goes through the main.js query API (backed by odin_share_store.js), role messages through
+// odin_share_store.js (which owns the websocket handler of the share service)
 
 import { config } from "./odin_share_config.js";
-import { schema } from "./odin_share_schema.js";
+import * as store from "./odin_share_store.js";
 
 import * as main from "../odin_server/main.js";
 import * as ui from "../odin_server/ui.js";
 import * as dialogs from "../odin_server/ui_dialogs.js";
-import * as ws from "../odin_server/ws.js";
 import * as odinCesium from "../odin_cesium/odin_cesium.js";
 import * as util from "../odin_server/ui_util.js";
 import { ExpandableTreeNode } from "../odin_server/ui_data.js";
 
-const MOD_PATH = "odin_share::share_service::ShareService";
-const NAME_PLACEHOLDER = '◻︎';
-const DEFAULT_TYPE = "Json";
-const LOCAL_SHARE = "LOCAL_SHARE";
+const LOCAL_SHARE = "LOCAL_SHARE"; // localStorage key for stored local items
+const DEFAULT_FILTER = "**";
+const ITEM_TYPES = [...main.ALL_TYPES, main.GEO_ELLIPSE];
 
-ws.addWsHandler( MOD_PATH, handleWsMessages); // we process websocket messages for MOD_PATH
+store.setRoleMsgHandler( handleRoleMessages);
 
 // UI elements we frequently use
 var keyEntry = undefined;
 var commentEntry = undefined;
 var dataEntry = undefined;
 var editorChoice = undefined;
-var deleteBtn = undefined;
-var saveBtn = undefined;
 var localCb = undefined;
+var typeChoice = undefined;
 var addRoleEntry = undefined;
 var msgEntry = undefined;
 var msgContent = undefined;      // TextArea for message content (display of selected or entry of new message)
 var msgContentPanel = undefined;
 var draftContent = "";           // content of message to send, saved while showing the content of a selected message
-var complChoice = undefined;
-var typeChoice = undefined;
-
-var typeCandidates = main.ALL_TYPES;
 
 var messages = [];
-var pendingSavedKeys = new Set();
+var pendingSavedKeys = new Set(); // keys of items we saved and want to show once they come back
+var items = new Map();            // key -> item (all items matching the current filter)
+var itemWatch = null;             // the current watch for `items`
 
 var renderOpts = { ...config.render };
 
-compileConfigGlobs();
-
 createDataIcon();
 createRoleIcon();
-
-//const viewer = await odinCesium.viewerReadyPromise; // Safari bug workaround - call before using odinCesium
 
 createDataWindow();
 initViewParameters();
@@ -72,63 +66,122 @@ var dirView = initDirView();
 var ownRoleList = initOwnRoleList();
 var extRoleList = initExtRoleList();
 var msgList = initMsgList();
+ui.setChoiceItems( typeChoice, ITEM_TYPES, ITEM_TYPES.indexOf( main.GEO_POINT));
+updateEditorChoices();
 
 var shareDataSource = odinCesium.createDataSource("share", config.layer.show);
 
 var selItem = undefined; // the (interactively) selected item
 
-// we don't have other direct layer manager dependencies (e.g. odin_cesium) so we go through the main interface here
 odinCesium.initLayerPanel("share", config, showShareLayer);
-console.log("share layer initialized.");
+watchItems( DEFAULT_FILTER);
 
-//--- set the window.main.share interface object
+/* #region Share object (roles) ****************************************************************************/
 
-/* #region Share object *********************************************************************************/
+// the role state of this client and the server communication for roles.
+// isCmdEnabled is a client-side opt-in for commands (in addition to messages): own roles only send commands if they
+// are publishing and have isCmdEnabled set, commands from ext roles are only executed if we are subscribed and have
+// isCmdEnabled set. This is to make sure users don't get surprised by remote commands (e.g. view changes)
+class OdinShare {
+    _ownRoles = new Map(); // roles of this user: Map ( role -> { role, isPublishing, nSubscribers, isCmdEnabled } )
+    _extRoles = new Map(); // external roles: Map ( role -> { role, isPublishing, nSubscribers, isSubscribed, isCmdEnabled } )
 
-class OdinShare extends main.Share {
+    //--- state updates from server messages
 
-    constructor() {
-        super();
+    _initExtRoles (roleEntries) {
+        this._extRoles = new Map( roleEntries.map( e => [e.role, e]));
     }
 
-    setSharedItem(key, type, data, isLocal = false, comment = null) {
-        if (type == main.JSON) data = JSON.stringify(data); // we store JSON as a generic string
-        let value = new main.SharedValue( type, comment, data);
-        let sharedItem = new main.SharedItem( key, isLocal, value);
+    _roleAccepted (roleEntry) {
+        this._ownRoles.set( roleEntry.role, roleEntry);
+    }
 
-        if (isLocal) { // notify shareHandlers right away
-            handleSetShared({ key, value }, true);
+    _extRoleAdded (roleEntry) {
+        this._extRoles.set( roleEntry.role, roleEntry);
+    }
+
+    _updateRole (roleEntry) {
+        let ownRolesChanged = false;
+        let extRolesChanged = false;
+
+        let e = this._ownRoles.get( roleEntry.role);
+        if (e) {
+            ownRolesChanged = true;
         } else {
-            ws.sendWsMessage( MOD_PATH, "setShared", sharedItem);
-            // sharedItems will be updated when server responds in handleWsMessages()
+            e = this._extRoles.get( roleEntry.role);
+            if (e) extRolesChanged = true;
         }
+        if (e) {
+            e.isPublishing = roleEntry.isPublishing;
+            e.nSubscribers = roleEntry.nSubscribers;
+        }
+        return { ownRolesChanged, extRolesChanged };
     }
 
-    removeSharedItem (key) {
-        let sharedItem = this._get(key);
-        if (sharedItem) {
-            if (sharedItem.isLocal) {
-                handleRemoveShared( {key});
-            } else {
-                ws.sendWsMessage( MOD_PATH, "removeShared", {key});
-            }
+    _dropRoles (roles) {
+        let ownRolesChanged = false;
+        let extRolesChanged = false;
+
+        for (let r of roles) { // a role can be either own or ext but not both
+            if (this._ownRoles.delete(r)) ownRolesChanged = true;
+            else if (this._extRoles.delete(r)) extRolesChanged = true;
         }
+        return { ownRolesChanged, extRolesChanged };
     }
+
+    _setExtRolePublished (role, isPublishing) {
+        let e = this._extRoles.get(role);
+        if (e && e.isPublishing != isPublishing) {
+            e.isPublishing = isPublishing;
+            return e;
+        }
+        return null;
+    }
+
+    _ownRolesList() { return Array.from( this._ownRoles.values()).sort( (a,b)=> a.role.localeCompare(b.role)); }
+    _extRolesList() { return Array.from( this._extRoles.values()).sort( (a,b)=> a.role.localeCompare(b.role)); }
+    _getOwnRole (role) { return this._ownRoles.get(role); }
+    _getExtRole (role) { return this._extRoles.get(role); }
+
+    // do we execute commands received from this ext role
+    _acceptsCmdsFromExtRole (role) {
+        let e = this._extRoles.get(role);
+        return (e && e.isSubscribed && e.isCmdEnabled);
+    }
+
+    // do we send commands for this own role
+    _sendsCmdsForOwnRole (role) {
+        let e = this._ownRoles.get(role);
+        return (e && e.isPublishing && e.isCmdEnabled);
+    }
+
+    //--- user actions
 
     requestRole (newRole) {
-        ws.sendWsMessage( MOD_PATH, "requestRole", newRole); // comes back as 'roleAccepted' or 'roleRejected'
+        store.sendShareMessage( "requestRole", newRole); // comes back as 'roleAccepted' or 'roleRejected'
     }
 
     releaseRole (role) {
         if (this._ownRoles.has(role)) {
-            ws.sendWsMessage( MOD_PATH, "releaseRoles", [role]);
+            store.sendShareMessage( "releaseRoles", [role]);
         }
     }
 
     publishRole (role, isPublishing) {
-        if (super.publishRole( role, isPublishing)) {
-            let msg = isPublishing ? "startPublishRole" : "stopPublishRole";
-            ws.sendWsMessage( MOD_PATH, msg, role);
+        let e = this._ownRoles.get(role);
+        if (e && e.isPublishing != isPublishing) {
+            e.isPublishing = isPublishing;
+            store.sendShareMessage( isPublishing ? "startPublishRole" : "stopPublishRole", role);
+            return true;
+        }
+        return false;
+    }
+
+    // enable/disable commands for an own role (sending) or ext role (accepting). Returns true if the role is known
+    setRoleCmdEnabled (role, isCmdEnabled) {
+        let e = this._ownRoles.get(role) || this._extRoles.get(role);
+        if (e) {
+            e.isCmdEnabled = isCmdEnabled;
             return true;
         }
         return false;
@@ -137,49 +190,32 @@ class OdinShare extends main.Share {
     publishCmd (cmd) {
         for (let r of this._ownRoles.values()) {
             if (this._sendsCmdsForOwnRole(r.role)) {
-                ws.sendWsMessage( MOD_PATH, "publishCmd", {role: r.role, cmd: JSON.stringify(cmd)});
+                store.sendShareMessage( "publishCmd", {role: r.role, cmd: JSON.stringify(cmd)});
             }
         }
     }
 
     // `content` is optional (multi-line) text that is shown when the message is selected
     publishMsg (role, msg, content=undefined) {
-        let publishMsg = {role, msg, date: Date.now()}; // FIXME - this should use a global simClock
+        let publishMsg = {role, msg, date: Date.now()};
         if (content) publishMsg.content = content;
         if (this._ownRoles.get(role)) {
-            ws.sendWsMessage( MOD_PATH, "publishMsg", publishMsg); // this sends it to subscribers
+            store.sendShareMessage( "publishMsg", publishMsg); // this sends it to subscribers (and logs it on the server)
             handlePublishMsg( publishMsg); // we don't get this back as role owner
         }
     }
 
-    subscribeToExtRole (role, isSubscribe) {
-        if (isSubscribe){
-            ws.sendWsMessage( MOD_PATH, "subscribeRole", role);
-        } else {
-            ws.sendWsMessage( MOD_PATH, "unsubscribeRole", role);
-        }
-        super.subscribeToExtRole(role, isSubscribe);
+    subscribeToExtRole (role, isSubscribed) {
+        store.sendShareMessage( isSubscribed ? "subscribeRole" : "unsubscribeRole", role);
+        let e = this._extRoles.get(role);
+        if (e) e.isSubscribed = isSubscribed;
     }
 }
 
 let share = new OdinShare();
-main.setShareObj(share);
+main.setCmdPublisher( cmd => share.publishCmd( cmd));
 
 /* #endregion share object */
-
-function compileConfigGlobs() {
-    for (var e of schema.keyCompletions) {
-        if (e.pattern) e.glob = util.glob2regexp( e.pattern);
-    }
-
-    for (var e of schema.keyTypes) {
-        if (e.pattern) e.glob = util.glob2regexp( e.pattern);
-    }
-
-    for (var e of schema.keyTemplates) {
-        if (e.pattern) e.glob = util.glob2regexp( e.pattern);
-    }
-}
 
 /* #region role window ******************************************************************************/
 
@@ -432,6 +468,8 @@ async function clearMsgList (event) {
 
 /* #region data window *******************************************************************************/
 
+/* #region data window ******************************************************************************/
+
 function createDataIcon() {
     return ui.Icon("./asset/odin_share/shape.svg", (e)=> ui.toggleWindow(e,'share.data'), "shared data");
 }
@@ -441,36 +479,34 @@ function createDataWindow() {
         ui.LayerPanel("sharedData"),
 
         ui.ColumnContainer()(
+            ui.TextInput("filter", "share.data.filter", "20rem", {isFixed: true, placeHolder: "key pattern of shown items (e.g. incident/**)", changeAction: filterChanged}),
             ui.TreeList("share.data.dir.list", 17, "33rem", selectShareEntry),
             ui.RowContainer("end")(
                 ui.Button("clear local", clearLocalItems, "6rem"),
                 ui.Button("store local", saveLocalItems, "6rem"),
                 ui.Button("load local", loadLocalItems, "6rem"),
                 ui.HorizontalSpacer(2),
-                (deleteBtn = ui.Button("del", removeItem)),
-                ui.HorizontalSpacer(2),
                 ui.Button("∅", clearItemEntities)
             )
         ),
         ui.Panel("item", true)(
+            (keyEntry = ui.TextInput( "key","share.data.obj.key", "24rem", {isFixed: true, placeHolder: "enter item key (path)", changeAction: keyChanged, noAutocomplete: true})),
             ui.RowContainer()(
-                (keyEntry = ui.TextInput( "key","share.data.obj.key", "20rem", {isFixed: true, placeHolder: "enter item key", changeAction: keyChanged, noAutocomplete: true})),
-                (complChoice = ui.Choice( "compl", "share.data.obj.compl", completeKey, "8rem")),
-            ),
-            ui.RowContainer()(
-                (editorChoice = ui.Choice("editor", "share.data.editor", null, "12rem")),
-                ui.Button( "run", runSelectedEditor),
-                ui.HorizontalSpacer(0.6),
-                (localCb = ui.CheckBox("local", null, "share.data.obj.cb-local", true)),
+                (typeChoice = ui.Choice( "type", "share.data.obj.type", selectType, "8rem")),
                 ui.HorizontalSpacer(0.4),
-                (typeChoice = ui.Choice( "type", "share.data.obj.type", selectType, "8rem"))
+                (localCb = ui.CheckBox("local", null, "share.data.obj.cb-local", true)),
+                ui.HorizontalSpacer(0.6),
+                (editorChoice = ui.Choice("editor", "share.data.editor", null, "10rem")),
+                ui.Button( "run", runSelectedEditor)
             )
         ),
         ui.Panel("item source", false)(
             (commentEntry = ui.TextInput( "comment", "share.data.obj.cmt", "28.5rem", {isFixed: true, placeHolder: "enter (optional) item comment"})),
-            (dataEntry = ui.TextArea("share.data.obj.text", "33rem", "8lh", {isFixed: true, changeAction: dataChanged})),
+            (dataEntry = ui.TextArea("share.data.obj.text", "33rem", "8lh", {isFixed: true})),
             ui.RowContainer("end")(
-                (saveBtn = ui.Button("save", saveItem))
+                ui.Button("del", removeItem),
+                ui.HorizontalSpacer(1),
+                ui.Button("save", saveItem)
             )
         ),
         ui.Panel("view parameters", false)(
@@ -504,10 +540,6 @@ function initViewParameters () {
     ui.setField( ui.getField("share.data.color"), renderOpts.color.toCssHexString());
 }
 
-function clearItemEntities () {
-    shareDataSource.entities.removeAll();
-    ui.updateListItems(dirView);
-}
 
 function toggleFillAreas (event) {
     renderOpts.fill = ui.isCheckBoxSelected(event);
@@ -544,14 +576,20 @@ function pointSizeChanged (event) {
     odinCesium.requestRender();
 }
 
+function clearItemEntities () {
+    shareDataSource.entities.removeAll();
+    ui.updateListItems(dirView);
+    odinCesium.requestRender();
+}
+
 function initDirView() {
     let view = ui.getList("share.data.dir.list");
     if (view) {
         ui.setListItemDisplayColumns(view, ["fit", "header"], [
             { name: "show", tip: "render selected item", width: "2.5rem", attrs:[], map: e=> itemRenderCb(e) },
-            { name: "loc", tip: "item is local", width: "2rem", attrs: [], map: e => itemScope(e) },
-            { name: "owner", tip: "owner of item", width: "7rem", attrs: [], map: e => itemOwner(e) },
-            { name: "type", tip: "item type", width: "6rem", attrs: ["small"], map: e=> itemType(e) }
+            { name: "loc", tip: "item is local", width: "2rem", attrs: [], map: e => (e && e.isLocal) ? 'loc' : '' },
+            { name: "owner", tip: "owner of item", width: "7rem", attrs: [], map: e => (e && e.owner) ? e.owner : '' },
+            { name: "type", tip: "item type", width: "6rem", attrs: ["small"], map: e=> e ? e.type : '' }
         ]);
     }
     return view;
@@ -563,7 +601,7 @@ function showShareLayer (cond) {
 }
 
 function itemRenderCb (e) {
-    return e && e.value ? ui.createCheckBox( isItemShowing(e), toggleShowItem) : "";
+    return (e && e.type && e.type.startsWith("Geo")) ? ui.createCheckBox( isItemShowing(e), toggleShowItem) : "";
 }
 
 function isItemShowing (e) {
@@ -574,10 +612,8 @@ function toggleShowItem(event) {
     let cb = ui.getCheckBox(event.target);
     if (cb) {
         let e = ui.getListItemOfElement(cb);
-
         if (ui.isCheckBoxSelected(cb)) {
-            let entity = getItemEntity(e);
-            if (entity) shareDataSource.entities.add( entity);
+            showItemEntity(e);
         } else {
             shareDataSource.entities.removeById( e.key);
         }
@@ -585,257 +621,214 @@ function toggleShowItem(event) {
     }
 }
 
-
-// is this is a dir or a sealed prefix it is global. Otherwise check the 'global' property of a value
-function itemScope (e) {
-    return (e.value && e.isLocal) ? 'loc' : '';
-}
-
-function itemOwner (e) {
-    return (e.value && e.value.owner) ? e.value.owner : '';
-}
-
-// answer if this item is a sealed prefix (for global values), an extensible dir or a value
-function itemType (e) {
-    if (e.value) {
-        return e.value.type;
-    } else {
-        return e.type;
+function showItemEntity (e) {
+    let entity = getItemEntity(e);
+    if (entity) {
+        shareDataSource.entities.removeById( e.key); // make sure we don't leave an old one around
+        shareDataSource.entities.add( entity);
     }
 }
 
-//--- shared item selections
+//--- the watched items (tree content)
+
+function filterChanged (event) {
+    let pattern = ui.getFieldValue( event.target).trim() || DEFAULT_FILTER;
+    try {
+        main.shareKeyRegExp( pattern); // check syntax before we drop the current watch
+        watchItems( pattern);
+    } catch (e) {
+        dialogs.alert( `invalid key pattern: ${e.message}`);
+    }
+}
+
+async function watchItems (pattern) {
+    if (itemWatch) {
+        itemWatch.unwatch();
+        itemWatch = null;
+    }
+    try {
+        itemWatch = await main.watchShared( { key: pattern }, handleItemChange);
+        setItems( itemWatch.items);
+    } catch (e) {
+        console.error("failed to watch shared items: ", e);
+    }
+}
+
+function setItems (newItems) {
+    items = new Map( newItems.map( i => [i.key, i]));
+    ui.setTree( dirView, ExpandableTreeNode.from( newItems, e=>e.key));
+}
+
+function handleItemChange (change) {
+    switch (change.op) {
+        case "set": itemSet( change.item); break;
+        case "remove": itemRemoved( change.key); break;
+        case "reset": setItems( change.items); break;
+    }
+}
+
+function itemSet (item) {
+    let old = items.get( item.key);
+    items.set( item.key, item);
+
+    if (old) {
+        ui.replaceNodeItem( dirView, old, item);
+    } else if (!ui.sortInTreeItem( dirView, item, item.key)) {
+        setItems( Array.from( items.values()).sort( (a,b) => a.key.localeCompare(b.key)));
+    }
+
+    if (pendingSavedKeys.has( item.key)) {
+        pendingSavedKeys.delete( item.key);
+        showItemEntity( item);
+        ui.selectNodePath( dirView, item.key);
+        odinCesium.requestRender();
+    } else if (old && isItemShowing( old)) {
+        showItemEntity( item); // update rendering
+        odinCesium.requestRender();
+    }
+
+    if (selItem && selItem.key == item.key) selItem = item;
+}
+
+function itemRemoved (key) {
+    if (items.delete( key)) {
+        if (selItem && selItem.key == key) selItem = undefined;
+        ui.removeTreeItemPath( dirView, key);
+        shareDataSource.entities.removeById( key);
+        odinCesium.requestRender();
+    }
+}
+
+//--- item selection and editing
 
 // tree list selection in dirView
 function selectShareEntry(event) {
     let e = ui.getSelectedListItem(dirView);
-    if (e) { // data item selected
-        if (e.value) {
-            let key = e.key;
-
-            selItem = e;
-
-            ui.setField( keyEntry, key);
-            ui.clearChoiceItems( complChoice); // nothing to complete
-            ui.setChoiceItems( typeChoice, typeCandidates, 0);
-            ui.setField( commentEntry, e.value.comment);
-            setDataEntry( JSON.stringify(e.value.data, 0, 2));
-            updateTypeCandidates(key,e);
-            return;
-        }
-    }
-
-    selItem = null;
-
-    let node = ui.getSelectedTreeNode( dirView);
-    if (node) { // parent (non-data) node selected
-        let key = node.collectNamesUp('/');
-        ui.setField( keyEntry, key);
-        updateKeyCompletions( key);
-        updateTypeCandidates( key);
-        ui.clearTextAreaContent(dataEntry);
+    if (e && e.type) { // data item selected
+        selItem = e;
+        ui.setField( keyEntry, e.key);
+        ui.selectChoiceItem( typeChoice, e.type);
+        ui.setCheckBox( localCb, e.isLocal == true);
+        ui.setField( commentEntry, e.comment);
+        setDataEntry( JSON.stringify(e.data, 0, 2));
+        updateEditorChoices();
         return;
     }
 
-    // nothing selected at all, reset entries
-    ui.setField( keyEntry, null);
-    ui.clearChoiceItems( complChoice);
-    ui.clearChoiceItems( typeChoice);
-    ui.setField( commentEntry, null);
-    ui.clearTextAreaContent(dataEntry);
+    selItem = null;
+    let node = ui.getSelectedTreeNode( dirView);
+    if (node) { // parent (non-data) node selected - use as key prefix
+        ui.setField( keyEntry, node.collectNamesUp('/') + '/');
+        ui.setField( commentEntry, null);
+        setTemplate();
+    }
 }
 
-function updateKeyCompletions(key) {
-    if (key) {
-        let choices = [];
-        for (var e of schema.keyCompletions) {
-            if (e.glob && key.match(e.glob)) {
-                e.completion.forEach( c=> choices.push(c));
-            }
-        }
-        if (choices.length > 0) {
-            ui.setChoiceItems( complChoice, choices, 0);
-            return;
-        }
-    }
-
-    ui.clearChoiceItems( complChoice);
-}
-
-function updateTypeCandidates(key, selItem = null) {
-    typeCandidates = selItem ? [selItem.value.type] : getTypeCandidates(key);
-
-    if (typeCandidates.length > 0) {
-        ui.setChoiceItems( typeChoice, typeCandidates, 0);
-    } else {
-        ui.clearChoiceItems( typeChoice);
-    }
+function selectType (event) {
+    if (!selItem || selItem.type != selectedType()) setTemplate();
     updateEditorChoices();
 }
 
-function getTypeCandidates (key) {
-    let candidates = [];
-    if (key) {
-        for (var e of schema.keyTypes) {
-            if (e.glob && key.match(e.glob)) {
-                for (let t of e.types) candidates.push(t);
-            }
-        }
-    }
-    return candidates;
+function selectedType () {
+    return ui.getSelectedChoiceValue( typeChoice);
 }
 
-// complChoice selection
-function completeKey (event) {
-    let completion = ui.getSelectedChoiceValue(event);
-    if (completion) {
-        let key = ui.getFieldValue(keyEntry) + completion;
-        ui.setField( keyEntry, key);
-
-        let i = key.indexOf(NAME_PLACEHOLDER);
-        ui.focusField(keyEntry);
-        if (i>=0) { // key not complete yet
-            ui.selectFieldRange( keyEntry, i, i+1);
-        } else {
-            ui.triggerFieldChange(keyEntry);
-        }
-
-        updateKeyCompletions(key);
-        updateTypeCandidates(key);
-    }
-}
-
-function selectType (event){
-    let type = ui.getSelectedChoiceValue( typeChoice);
-    let key = ui.getFieldValue( keyEntry);
-    if (!selItem && type) setTemplate( key, type);
-    updateEditorChoices();
-}
-
-function setTemplate (key, dataType) {
-    let templ = getTypeTemplate( key, dataType);
-    setDataEntry( templ);
-}
-
-function getTypeTemplate(key, dataType) {
-    for (var e of schema.keyTemplates) { // overrides our static type templates
-        if (e.glob && key.match(e.glob)) {
-            return e.template;
-        }
-    }
-
-    return main.typeTemplate( dataType);
+function setTemplate () {
+    let type = selectedType();
+    if (type) setDataEntry( main.typeTemplate( type));
 }
 
 function setDataEntry (src) {
     ui.setTextAreaContent( dataEntry, src);
 }
 
-// textarea change (triggered when loosing focus)
-function dataChanged(event) {
-}
-
 // triggered when keyEntry changed
 function keyChanged (event) {
-    let key = ui.getFieldValue(keyEntry);
-
-    if (!ui.selectNodePath( dirView, key)) { // key was not in our current list (NOTE this causes a select null)
-        ui.setField( keyEntry, key);
-        updateKeyCompletions(key);
-        updateTypeCandidates(key);
+    let key = main.canonicalShareKey( ui.getFieldValue(keyEntry));
+    let item = key ? items.get( key) : null;
+    if (item) {
+        ui.selectNodePath( dirView, key);
+    } else {
+        selItem = null;
         ui.setField( commentEntry, null);
-
-        if (typeCandidates.length == 0) {
-            typeCandidates = main.ALL_TYPES;
-            ui.setChoiceItems( typeChoice, typeCandidates, 0);
-            setTemplate( key, typeCandidates[0]);
-
-        } else if (typeCandidates.length == 1) {
-            setTemplate( key, typeCandidates[0]);
-        }
     }
 }
 
 function updateEditorChoices () {
-    let selType = ui.getSelectedChoiceValue( typeChoice);
-    if (selType) { // we only set editors once we know the type
-        let editors = main.getShareEditorEntriesForItemType( selType);
-        if (editors && editors.length > 0)  {
-            ui.setChoiceItems( editorChoice, editors, 0);
-            return;
-        }
-    }
-
-    ui.clearChoiceItems( editorChoice);
-}
-
-// triggered when pressing "delete" button
-function removeItem(event) {
-    let key = ui.getNonEmptyFieldValue(keyEntry);
-    let sharedItem = share.getSharedItem(key);
-    if (sharedItem) {
-        if (sharedItem == selItem) selItem = undefined;
-        share.removeSharedItem( sharedItem.key);
-        shareDataSource.entities.removeById( sharedItem.key); // in case it is showing
-        odinCesium.requestRender();
-
+    let type = selectedType();
+    let editors = type ? main.getShareEditorEntriesForItemType( type) : null;
+    if (editors && editors.length > 0)  {
+        ui.setChoiceItems( editorChoice, editors, 0);
     } else {
-        dialogs.alert("missing key or item not shared");
+        ui.clearChoiceItems( editorChoice);
     }
 }
 
-// triggered when pressing "save" button
-function saveItem(event) {
-    let key = ui.getNonEmptyFieldValue(keyEntry);
+// triggered when pressing "del" button
+async function removeItem (event) {
+    let key = main.canonicalShareKey( ui.getFieldValue(keyEntry));
+    let item = key ? items.get(key) : null;
+    if (item) {
+        if (await dialogs.confirm(`remove ${item.isLocal ? "local" : "shared"} item '${key}'?`)) {
+            let res = await main.deleteSharedItem( key, item.isLocal);
+            if (!res.ok) dialogs.alert( `failed to remove '${key}': ${res.error}`);
+        }
+    } else {
+        dialogs.alert("missing key or unknown item");
+    }
+}
+
+// triggered when pressing "save" button (or when an editor returns a value)
+async function saveItem (event) {
+    let key = main.canonicalShareKey( ui.getFieldValue(keyEntry));
     let comment = ui.getNonEmptyFieldValue(commentEntry);
     let dataSrc = ui.getTextAreaContent( dataEntry);
-    let isLocal =  ui.isCheckBoxSelected( localCb);
-    let dataType = ui.getSelectedChoiceValue( typeChoice);
+    let isLocal = ui.isCheckBoxSelected( localCb);
+    let type = selectedType();
 
-    if (key && dataType && dataSrc.length > 0) {
-        try {
-            let data = JSON.parse(dataSrc);
-            let templ = (dataType == main.JSON) ? null : getTypeTemplate(key, dataType);
-            if (!main.checkType( dataType, data, templ)) {
-                dialogs.alert("entered data does not correspond with template");
-                return;
-            }
+    if (!key) { dialogs.alert("missing or invalid item key"); return; }
+    if (!type || !dataSrc || dataSrc.length == 0) { dialogs.alert("missing item type or data"); return; }
 
-            pendingSavedKeys.add(key);
-            share.setSharedItem(key, dataType, data, isLocal, comment);
+    let data;
+    try {
+        data = JSON.parse(dataSrc);
+    } catch (error) {
+        dialogs.alert("invalid JSON: " + error);
+        return;
+    }
+    if (!main.checkType( type, data)) {
+        dialogs.alert(`data is not a valid ${type} value`);
+        return;
+    }
 
-        } catch (error) {
-            dialogs.alert("invalid JSON: " + error);
-        }
-    } else {
-        dialogs.alert("missing shared item key, type or data");
+    pendingSavedKeys.add(key);
+    let res = await main.putSharedItem( key, type, data, { isLocal, comment, overwrite: true });
+    if (!res.ok) {
+        pendingSavedKeys.delete(key);
+        dialogs.alert( `failed to save '${key}': ${res.error}`);
     }
 }
 
-function saveLocalItems() {
-    let sharedItems = share.findAllSharedItems( e=> e.isLocal);
-    if (sharedItems.length > 0) {
-        let json = JSON.stringify(sharedItems);
-        localStorage.setItem( LOCAL_SHARE, json);
-    }
+async function saveLocalItems() {
+    let localItems = (await main.queryShared()).filter( i => i.isLocal);
+    localStorage.setItem( LOCAL_SHARE, JSON.stringify( localItems));
+    dialogs.alert( `stored ${localItems.length} local items in browser storage`, "Store Local Items");
 }
 
-function loadLocalItems() {
+async function loadLocalItems() {
     let json = localStorage.getItem(LOCAL_SHARE);
-    if (json) {
-        let sharedItems = JSON.parse(json);
-        if (sharedItems && sharedItems.length > 0){
-            for (let e of sharedItems) {
-                share.setSharedItem(e.key, e.value.type, e.value.data, e.isLocal, e.value.comment);
-            }
-        }
+    let stored = json ? JSON.parse(json) : [];
+    for (let e of stored) {
+        if (e.value) e = { key: e.key, type: e.value.type, data: e.value.data, comment: e.value.comment }; // old format
+        await main.putSharedItem( e.key, e.type, e.data, { isLocal: true, comment: e.comment });
     }
+    if (stored.length == 0) dialogs.alert("no stored local items", "Load Local Items");
 }
 
-function clearLocalItems() {
-    let sharedItems = share.findAllSharedItems( e=> e.isLocal);
-    for (let e of sharedItems) {
-        share.removeSharedItem(e.key);
+async function clearLocalItems() {
+    let localItems = (await main.queryShared()).filter( i => i.isLocal);
+    if (localItems.length > 0 && await dialogs.confirm(`remove ${localItems.length} local items?`)) {
+        for (let e of localItems) await main.deleteSharedItem( e.key, true);
     }
 }
 
@@ -844,22 +837,19 @@ function clearLocalItems() {
 /* #region data entities ****************************************************************************/
 
 function runSelectedEditor(event) {
-    let key = ui.getNonEmptyFieldValue(keyEntry);
+    let key = main.canonicalShareKey( ui.getFieldValue(keyEntry));
 
     function valueCallback (data) {
-        let src = JSON.stringify(data, 0, 2);
-        setDataEntry( src);
+        setDataEntry( JSON.stringify(data, 0, 2));
         saveItem(null);
     }
 
-    if (isValidItemKey(key)) {
+    if (key) {
         let e = ui.getSelectedChoiceValue(editorChoice);
         if (e) {
             shareDataSource.entities.removeById(key); // don't keep the entity while we are editing
-            // TODO - we have to update the dir entry show status here
-
             ui.selectChoiceItem(typeChoice, e.type); // if we run the editor we select a type
-            e.editor( selItem ? selItem.value.data : null, valueCallback);
+            e.editor( (selItem && selItem.type == e.type) ? selItem.data : null, valueCallback);
         } else {
             dialogs.alert("no editor selected");
         }
@@ -868,16 +858,12 @@ function runSelectedEditor(event) {
     }
 }
 
-function isValidItemKey (key) {
-    return (key && key.length > 0 && key.indexOf(NAME_PLACEHOLDER) < 0);
-}
-
 function getItemLabelText (e) {
-    let s = (renderOpts.labelPath ? e.key : e.name());
+    let s = (renderOpts.labelPath ? e.key : main.shareKeyName(e.key));
 
     if (renderOpts.labelStats) {
-        let data = e.value.data;
-        switch (e.value.type) {
+        let data = e.data;
+        switch (e.type) {
             case "GeoLine": s += lineStats(data); break;
             case "GeoLineString": s += polylineStats(data); break;
             case "GeoRect": s += rectStats(data); break;
@@ -933,8 +919,8 @@ function polygonStats (geoPolygon) {
 }
 
 function getItemEntity (e) {
-    if (e.value) {
-        switch (e.value.type) {
+    if (e.type) {
+        switch (e.type) {
             case "GeoPoint": case "GeoPoint3": return createPointEntity(e);
             case "GeoLine": return createLineEntity(e);
             case "GeoLineString": return createLineStringEntity(e);
@@ -947,7 +933,7 @@ function getItemEntity (e) {
 }
 
 function createPointEntity(e) {
-    let d = e.value.data;
+    let d = e.data;
     return new Cesium.Entity({
         id: e.key,
         name: e.key,
@@ -965,7 +951,7 @@ function createPointEntity(e) {
 }
 
 function createLineEntity(e) {
-    let d = e.value.data;
+    let d = e.data;
     let points = [
         Cesium.Cartesian3.fromDegrees( d.start.lon, d.start.lat),
         Cesium.Cartesian3.fromDegrees( d.end.lon, d.end.lat),
@@ -990,7 +976,7 @@ function createLineEntity(e) {
 }
 
 function createLineStringEntity(e){
-    let d = e.value.data;
+    let d = e.data;
     let points = d.points.map( p=> Cesium.Cartesian3.fromDegrees( p.lon, p.lat));
     let idx = Math.floor(points.length/2);
     let pos = Cesium.Cartesian3.fromDegrees( (d.points[idx].lon + d.points[idx+1].lon)/2, (d.points[idx].lat + d.points[idx+1].lat)/2);
@@ -1013,7 +999,7 @@ function createLineStringEntity(e){
 }
 
 function createRectEntity(e) {
-    let d = e.value.data;
+    let d = e.data;
     let center =  Cesium.Cartesian3.fromDegrees( (d.east + d.west)/2, (d.north + d.south)/2);
 
     let colorMaterial = new Cesium.ColorMaterialProperty();
@@ -1053,7 +1039,7 @@ function createRectEntity(e) {
 }
 
 function createCircleEntity(e) {
-    let d = e.value.data;
+    let d = e.data;
     let center = Cesium.Cartesian3.fromDegrees( d.lon, d.lat);
 
     let colorMaterial = new Cesium.ColorMaterialProperty();
@@ -1101,7 +1087,7 @@ function createCircleEntity(e) {
 }
 
 function createPolygonEntity(e){
-    let d = e.value.data;
+    let d = e.data;
     let exterior = d.exterior.map( p=> Cesium.Cartesian3.fromDegrees( p.lon, p.lat));
     exterior.push( exterior[0]); // close the polygon
 
@@ -1156,13 +1142,13 @@ function entityLabel (key) {
 
 /* #region websocket messages ***********************************************************************/
 
-// this is how we get data and/or sync operations from the server
-function handleWsMessages(msgType, msg) {
-    switch (msgType) {
-        case "initSharedItems": handleInitSharedItems(msg); break;
-        case "setShared": handleSetShared(msg, false); break;
-        case "removeShared": handleRemoveShared(msg); break;
 
+/* #endregion data entities */
+
+/* #region role messages *****************************************************************************/
+
+function handleRoleMessages (msgType, msg) {
+    switch (msgType) {
         // own roles
         case "roleAccepted": handleRoleAccepted(msg); break;
         case "roleRejected": handleRoleRejected(msg); break;
@@ -1181,84 +1167,6 @@ function handleWsMessages(msgType, msg) {
         case "updateRole": handleUpdateRole(msg); break;
 
         default: console.log("ignoring unknown share message of type: ", msgType);
-    }
-}
-
-function handleInitSharedItems(sharedItems) {
-    let items = schema.keyCategories.slice(); // add the category entries // FIXME - this has to map objects
-
-    // we get this as a map (JS object with keys as properties)
-    for (let e of Object.entries(sharedItems)) { // add the values from the server
-        let item = new main.SharedItem( e[0], false, e[1]);
-        items.push(item);
-
-        share._set( item.key, item); // store the item in our share object
-    }
-
-    items.sort( (a,b)=> a.key.localeCompare(b.key));
-
-    let tree = ExpandableTreeNode.from( items, e=>e.key, e=>e.value == undefined ); // this classifies keyCategories as branch nodes
-    for (let e of schema.keyCategories) {
-        let node = tree.findNode( e.key);
-        if (node) {
-            node.setSticky( true);
-            node.setExpanded( e.expand);
-        }
-    }
-
-    ui.setTree( dirView, tree);
-
-    main.notifyShareHandlers( main.SHARE_INITIALIZED);
-}
-
-function handleSetShared(msg, isLocal) {
-    let key = msg.key;
-    let value = msg.value;
-    let updatedItem = share.getSharedItem(key); // this is the old item (if any)
-
-    if (value.type == main.JSON) {
-        value.data = JSON.parse(value.data);
-    }
-
-    let sharedItem = new main.SharedItem(key,isLocal,value);
-    share._set( sharedItem.key, sharedItem);
-    let isPending = pendingSavedKeys.has(key);
-    if (isPending) {
-        let entity = getItemEntity(sharedItem);
-        if (entity) {
-            shareDataSource.entities.removeById(key); // make sure we don't leave an old one around
-            shareDataSource.entities.add( entity);
-        }
-    }
-
-    if (updatedItem) {
-       ui.replaceNodeItem( dirView, updatedItem, sharedItem);
-    } else {
-        ui.sortInTreeItem( dirView, sharedItem, sharedItem.key);
-    }
-
-    if (isPending) {
-        pendingSavedKeys.delete(key);
-        ui.selectNodePath(dirView, key);
-    }
-
-    main.notifyShareHandlers({ setShared: sharedItem });
-
-    if (selItem && selItem.key == sharedItem.key) {
-        selItem = sharedItem;
-    }
-}
-
-function handleRemoveShared (msg) {
-    let sharedItem = share.getSharedItem(msg.key);
-
-    if (sharedItem) {
-        let key = sharedItem.key;
-        share._delete( key);
-
-        ui.removeTreeItemPath( dirView, key); // if visible this will trigger a select null
-
-        main.notifyShareHandlers( {removeShared: key});
     }
 }
 
@@ -1337,4 +1245,4 @@ function handlePublishMsg (publishedMsg){
     }
 }
 
-/* #endregion sebsocket messages */
+/* #endregion role messages */

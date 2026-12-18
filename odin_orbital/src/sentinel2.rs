@@ -27,12 +27,13 @@ use std::{collections::HashMap, sync::{Arc, Mutex}};
 use chrono::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
+use futures::{StreamExt, stream};
 use crate::{
     Overpass,
     copernicus::{TileKdTree, get_swath_tiles, get_swath_tiles_with_margin, load_kdtree},
     errors::{Result, OdinOrbitalError, op_failed},
     mosaic::{MosaicTileSource, ToneCorrection},
-    sentinel2_l1c::{band, estimate_dark_values, get_cdse_overpass_tiles, AwsL1cSource, L1cSource},
+    sentinel2_l1c::{band, estimate_dark_values, get_cdse_overpass_tiles, AwsL1cSource, L1cSource, L1cTile},
     mosaic_actor::MosaicSource,
     stac::{StacItem, StacSearch, search_items}
 };
@@ -148,6 +149,25 @@ impl MosaicSource for Sentinel2MosaicSource {
 /// swath margin (km) for tile prediction if the CDSE catalog is not available
 pub const SWATH_MARGIN_KM: f64 = 30.0;
 
+/// overpass haze values for a [`ToneCorrection`] of L1C true color images: the per channel minimum of the preview dark
+/// values of the given tiles (all tiles of an overpass to get consistent images). Returns None if no preview could be
+/// retrieved
+pub async fn estimate_tone (client: &Client, l1c: &Arc<dyn L1cSource>, tiles: &[L1cTile])->Option<ToneCorrection> {
+    let futs: Vec<_> = tiles.iter().map( |t| async move {
+        let data = l1c.download_band( client, t, band::PREVIEW).await.ok()?;
+        let t = t.clone();
+        tokio::task::spawn_blocking( move || estimate_dark_values( &t, data)).await.ok()?.ok()?
+    }).collect();
+    let darks: Vec<[u8;3]> = stream::iter( futs).buffer_unordered( MAX_CONCURRENT_PREVIEWS).filter_map( |d| async move { d }).collect().await;
+    if darks.is_empty() { return None }
+    let mut dark = [255u8;3];
+    for d in &darks { for c in 0..3 { dark[c] = dark[c].min( d[c]) } }
+    Some( ToneCorrection::new( dark))
+}
+
+/// max number of concurrent preview downloads for [`estimate_tone`]
+const MAX_CONCURRENT_PREVIEWS: usize = 16;
+
 /// the [`MosaicSource`] for Sentinel-2 true color mosaics from Level-1C `TCI.jp2` tiles (the default). Since L1C is
 /// not atmospherically corrected we apply a [`ToneCorrection`] whose haze values are estimated once per overpass from
 /// the previews of all tiles available at the first import (so that tiles of a mosaic are consistent). Tiles are
@@ -163,20 +183,6 @@ impl Sentinel2L1cMosaicSource {
         let kdtree = load_kdtree().map_err( |e| op_failed!("failed to load Sentinel-2 tile kd-tree: {e}"))?;
         let l1c: Arc<dyn L1cSource> = Arc::new( AwsL1cSource::new()?);
         Ok( Sentinel2L1cMosaicSource { kdtree, l1c, tones: Mutex::new( HashMap::new()) })
-    }
-
-    /// overpass haze values: per channel minimum of the preview dark values of all tiles
-    async fn estimate_tone (&self, client: &Client, tiles: &[crate::sentinel2_l1c::L1cTile])->Option<ToneCorrection> {
-        let futs: Vec<_> = tiles.iter().map( |t| async move {
-            let data = self.l1c.download_band( client, t, band::PREVIEW).await.ok()?;
-            let t = t.clone();
-            tokio::task::spawn_blocking( move || estimate_dark_values( &t, data)).await.ok()?.ok()?
-        }).collect();
-        let darks: Vec<[u8;3]> = futures::future::join_all( futs).await.into_iter().flatten().collect();
-        if darks.is_empty() { return None }
-        let mut dark = [255u8;3];
-        for d in &darks { for c in 0..3 { dark[c] = dark[c].min( d[c]) } }
-        Some( ToneCorrection::new( dark))
     }
 }
 
@@ -218,7 +224,7 @@ impl MosaicSource for Sentinel2L1cMosaicSource {
         let tone = match tone {
             Some(tone) => Some(tone),
             None => {
-                let tone = self.estimate_tone( client, &tiles).await;
+                let tone = estimate_tone( client, &self.l1c, &tiles).await;
                 if let Some(t) = &tone { self.tones.lock().unwrap().insert( name, *t); }
                 tone
             }

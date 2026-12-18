@@ -244,15 +244,15 @@ The main application pattern is to instantiate `OverpassActor`s and data product
 The micro services are split along the same lines: the `OrbitalOverpassService` is the base service (satellites,
 overpasses, `odin_orbital.js` module and the `orbital-data/` route for cached files), the `OrbitalHotspotService` only
 sends hotspots. Since the `odin_orbital.js` JS module supports user specified sub-regions (e.g. for incident areas) this
-pattern normally also involves a single [`odin_share::SharedStoreActor`](../odin_share/odin_share.md) so that such areas
-can be shared with other users.
+pattern normally also involves a [`odin_share::SharedStore`](../odin_share/odin_share.md) (accessed through the `ShareService`)
+so that such areas can be shared with other users.
 
 ```
-                OrbitalSatelliteInfo configs                shared_items.json data
+                OrbitalSatelliteInfo configs                 shared_items.db
                              │                                       │
                              ▼                                       ▼
                     ┌─────────────────┐                     ┌─────────────────┐
-                    │ OverpassActor N ├─┐                   │SharedStoreActor │
+                    │ OverpassActor N ├─┐                   │   SharedStore   │
                     └─┬──────┬────────┘ │                   └────────▲────────┘
           overpasses  │      └──────────┘                            │
           ┌───────────▼───────────┐    │ overpasses                  │
@@ -283,8 +283,8 @@ run_actor_system!( actor_system => {
     // we need to pre-instantiate a server handle since it is used as input for the other actors
     let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
 
-    // spawn a shared store actor so that we can share areas of interest with other users
-    let hshare = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), default_shared_items(), false)?;
+    // open the shared item store so that we can share areas of interest with other users
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
 
     // the macro region to calculate overpasses for and the hotspot data source config
     let region = load_region_config( &ARGS.region)?;
@@ -299,7 +299,7 @@ run_actor_system!( actor_system => {
         odin_server::load_config("spa_server.ron")?,
         "orbiters",
         orbital_actors.add_services( SpaServiceList::new())
-            .add( build_service!( let hshare = hshare.clone() => ShareService::new( "odin_share_schema.js", hshare)) )
+            .add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)) )
     ))?;
 
     Ok(())
@@ -862,6 +862,78 @@ Example: the S2B overpass of 2026-11-19 18:08 UTC (Mexico to Canada through AZ/U
 | WMS tile request (any zoom level) | ~0.1 s |
 
 CONUS sees 3-5 Sentinel-2 overpasses with ~400-750 tiles per day, i.e. about 40-70 GB of downloads and 5-10 GB of storage.
+
+## Sentinel-2 Snapshots
+
+Snapshots are true color images of user selected areas of Sentinel-2 overpasses at native (10m) resolution that are
+stored permanently, primarily to collect labeled images for training AI models (like `odin_lookout` does for ground
+based camera images). They do not depend on mosaics - images are read directly from the L1C `TCI.jp2` tiles of the
+overpass (module `sentinel2_snapshot`):
+
+- tile discovery for the snapshot area (CDSE catalog, fallback swath prediction) and tile lookup (`AwsL1cSource`)
+- a windowed GDAL warp of all covering tile parts (datastrips, overlapping tiles) into the UTM grid of the zone that
+  contains the area center. The grid is snapped to multiples of 10m, i.e. it is the native pixel grid of the tiles in
+  that zone (nearest neighbor, no resampling). Tiles of other zones are re-projected. The image covers the UTM envelope
+  of the requested geographic rectangle. Only the JPEG2000 blocks that cover the area are retrieved (a 9 x 6 km area
+  takes ~2s)
+- the `ToneCorrection` of the overpass (as for mosaics). Its haze values are estimated once from the previews of all
+  overpass tiles (~10s), then kept in memory and stored in the snapshot metadata (from where it is re-used after a
+  restart), i.e. all snapshots of an overpass are consistent
+- the hotspots of the overpass (from the cached hotspot list) within the image, with footprints in relative image
+  coordinates
+
+Snapshots are stored in dataset directories below `$ODIN_ROOT/data/odin_orbital/snapshot/` (max
+`MAX_SNAPSHOT_PATH_DEPTH` = 2 levels, e.g. `smoke_patterns/2026-12-16__BlackButte__fire`) as `<file>.jpg` (the image)
+and `<file>.json` (`SnapshotInfo` metadata: satellite, overpass, requested area, EPSG code and geo transform of the
+image, geographic image corners, L1C source products, tone correction and hotspots). Dataset paths and filenames are
+canonical relative paths (`[A-Za-z0-9_-]` names, see `odin_common::fs::is_canonical_rel_path`), i.e. they cannot contain
+whitespace or '.'. Filenames are chosen by the user and should follow the
+[data file name pattern](../conventions.md) convention (the UI suggests `<event>__<overpass-end>__<sat>`, e.g.
+`BlackButte__2026-12-16T1816Z__S2A`). Existing snapshots are not overwritten. Annotations are stored alongside as
+`<file>.txt` (label rectangles in YOLO format) and `<file>.yaml` (attributes), see `odin_common::label`. Snapshot `file`
+references in routes and messages are relative to the snapshot dir and have no extension (`<dataset-path>/<filename>`).
+
+The configuration (`sentinel2_snapshot.ron`) sets the max width/height of snapshot areas (`max_size` in meters), the JPEG
+`quality` and the max number of concurrent captures (`max_jobs`). `spawn_orbital_actors(..)` creates the snapshot store
+if there are Sentinel-2 satellites, the `OrbitalSnapshotService` provides the routes
+
+- POST `orbital-snapshot` (`{overpass, bbox, path, filename}`) - capture into an existing dataset `path`. Errors are
+  returned to the requester, new snapshots are broadcast to all clients (`snapshot` websocket message)
+- GET `orbital-snapshot/<file>.<jpg|json|txt|yaml>` - snapshot files
+- POST `orbital-snapshot-annotation` (`{file, rects, attributes, stamp}`) - store annotations (broadcast). Rejected
+  with 409 if `stamp` is not the current annotation stamp (changed by another user since it was loaded)
+- POST `orbital-snapshot-remove` (`{file}` or `{path}`) - remove a snapshot with all its files (broadcast as
+  `snapshotRemoved`) or a dataset path with all its contents (broadcast as `snapshotPathRemoved`, followed by `paths`)
+- GET `get-paths/<mod-path>/snapshot` and POST `add-path/<mod-path>/snapshot` (`{path}`) - list and add dataset paths.
+  Added paths are broadcast as `paths` message (`{root, maxDepth, paths, attributes}`, see
+  `odin_server::add_snapshot_path_routes`)
+- GET `dir-attributes/<mod-path>/snapshot/<path>` and POST `dir-attributes/<mod-path>/snapshot` (`{path, attributes,
+  stamp}`) - directory attributes (`<path>/_dir.yaml`), changes are broadcast as `paths` message
+
+New connections get a `snapshots` message (`{maxSize, satIds, snapshots}`) and a `paths` message.
+
+The "snapshots" panel of the `odin_orbital.js` UI window only shows the stored snapshots as a tree of dataset paths
+(greyed, with directory attributes and annotated/total snapshot counts) and snapshot files (`ui_windows.SnapshotTree`),
+a "draw hs" checkbox and a "capture" button that opens (or raises) the transient, non-modal
+`RectSnapshotWindow` (see `odin_server/assets/ui_windows.js`) to enter
+
+- the capture area (`GeoRectEntryGroup`, shown on the globe while the window is open, with its size in the status line)
+- the dataset path (tree of existing paths, new paths are added with "add" below the selected path)
+- the filename (reset to a new suggestion when another overpass is selected - the `<event>` placeholder has to be
+  replaced. Existing filenames are rejected)
+
+"capture" can be repeated while the window is open. It requires a selected Sentinel-2 overpass in the "completed" list
+that has tiles (i.e. a mosaic or a hotspot list), an area within the size limit and within the overpass swath (partial
+coverage has to be confirmed) - these checks are run when "capture" is clicked. Double clicking on a snapshot in the tree
+opens an `AnnotationImageWindow` to add label rectangles and YAML attributes (template: `snapshot_template.yaml`),
+double clicking on a directory opens an `AttributesWindow` for its `_dir.yaml` (template: `dir_template.yaml`). Open windows are updated if another user
+changes the annotation, windows with unsaved changes show a notice and saving asks if the other changes should be
+overwritten.
+"draw hs" toggles an overlay of the hotspot footprints in snapshot windows (the stored images do not contain overlays),
+"show ground position" displays the geographic position of the mouse pointer on the globe. The popup menu of the tree
+has a "remove" option that permanently removes the snapshot (image, metadata and annotations) or the dataset path (with
+all its sub-paths and snapshots) under the pointer after confirmation. Removals only update the tree in all clients,
+open windows of removed snapshots stay open.
 
 ## Ephemeris Data
 

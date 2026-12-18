@@ -373,7 +373,7 @@ the user interface - authorization is always enforced by the server.
 | `odin_server/assets/ws.js` | `__system__` messages, return to login document if the session ended |
 | `auth_admin` | user administration tool |
 
-The `auth` Cargo feature of `odin_server` (default) enables `odin_common/auth`, which adds the SQLite (`sqlx`),
+The `auth` Cargo feature of `odin_server` (default) enables `odin_common/auth`, which adds the SQLite (`rusqlite` and `tokio-rusqlite`),
 WebAuthn (`webauthn-rs`, which uses OpenSSL), TOTP (`totp-rs`) and password hashing (`password-auth`, argon2)
 dependencies. Other server types can use `odin_common::auth::Authenticator` directly, or `odin_server::auth` if they
 are axum based.

@@ -29,7 +29,7 @@ const MOD_PATH = "odin_n5::n5_service::N5Service";   // the name of the associat
 
 //--- 4. registering JS message handlers
 ws.addWsHandler( MOD_PATH, handleWsMessages);                 // incoming websocket messages for MOD_PATH
-//main.addShareHandler( handleShareMessage);                  // if module uses shared data items
+//main.watchShared( {key: "**/rect/**"}, handleShareChange); // if module uses shared data items
 //main.addSyncHandler( handleSyncMessage);                    // if module supports synchronization commands
 
 /* #region data type definitions, module variable initialization *****************************************/

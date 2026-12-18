@@ -26,7 +26,8 @@ Apart from normal mouse based Cesium view control
 - scroll wheel / swipe up/down : zoom in/out  
 - ctrl + left-click + drag : tilt and rotate
 
-We provide a number of additional mouse interactions and hotkeys to control both the virtual globe view and ui windows:
+We provide a number of additional mouse interactions and hotkeys to control both the virtual globe view and ui windows
+(please also check with the [UI library](../odin_server/ui_library.md) documentation for additional component hotkeys):
 
 - alt + left-click : center display on cursor position
 - alt + arrow-left/arrow-right or arrow-up/arrow-down :  move center display left/right or up/down
@@ -37,8 +38,10 @@ We provide a number of additional mouse interactions and hotkeys to control both
 - alt + '[' / ']' : decrease/increase brightness of the shown globe imagery in 0.1 steps (e.g. to make entities stand out)
 - esc : reset entity selection indicator (the green rectangle around selected objects)
 - alt + left-click in titlebar of ui window : move window to the left 
+- alt + 'c' : center top window
 - alt + 'l'/'r' or 't'/'b' : move top window to left/right or top/bottom
 - alt + 'n'/'p' : cycle forwards/backwards through ui windows
+- alt + 'u' : unset top window selections
 - alt + print-screen (or F13) : save a screenshot of the browser tab (globe plus ui windows) as an image file
 - alt + shift + print-screen (or F13) : start/stop recording the browser tab as a video file (webm, or mp4 on Safari).
   Recording can also be stopped with the browser's "Stop sharing" button. Resolution and bitrate are configured in the
@@ -237,24 +240,61 @@ environment in use - only limited type checking available. It is therefore good 
 since this applies to both the [`odin-rs` user interface](../odin_server/ui_library.md) and to CesiumJS / WebGL based service-specific
 data rendering.
 
-To simplify testing of UI and rendering without a fully functional `SpaService` we provide the `cesium_test` tool. This is a 
-test harness for `odin-rs` Javascript modules that can make full use of the `odin-rs` [UI library](../odin_server/ui_library.md) and
-the CesiumJS library (including its `odin-rs` specific extensions in `odin_cesium.js`). The test module is provided as an explicit
-file pathname when launching `cesium_test` like so:
+`odin_cesium` provides two test servers for this purpose:
+
+- `test_cesium_ui` - a testbed for the built-in UI components that interact with the globe
+- `test_cesium_module` - a test harness for custom (command line specified) Javascript modules
+
+### `test_cesium_ui` - Built-in UI Components on Top of the Globe
+
+`test_cesium_ui` is the globe counterpart of the `test_ui` tool of [`odin_server`](../odin_server/odin_server.md). It is
+basically the `basic_globe` application (globe, view, layers and imagery) with an additional "Globe UI Test" window
+(`odin_cesium/assets/test_cesium_ui.js`) to interactively test components that are shown on top of the Cesium canvas or
+use `odin_cesium.js` functions:
+
+- **geo entry** - the interactive `enterGeoPoint/Line/LineString/Polygon/Rect/Circle(..)` functions of `odin_cesium.js`
+  (click on the globe to add points, `Enter` completes, `Escape` cancels)
+- **geo editors** - the `editGeo*(..)` editor windows of `editor.js`, which are initialized with the last entered or
+  edited value of the respective type
+- **geo entry groups** - `ui.GeoRectEntryGroup` and `ui.GeoPointEntryGroup` that pick their values on the globe
+- **spotlight windows and dialogs** - `AnnotationImageWindow`, `AttributesWindow`, `RectSnapshotWindow` (with globe
+  picked area, paths are only kept locally) and the `ui_dialogs.js` alert, confirm and prompt dialogs
+- **globe events** - logging of globe mouse positions, clicks and keys (e.g. to check for hotkey collisions)
+
+All entered and edited geometries are rendered on the globe and logged in the "results" panel.
 
 ```shell
-cargo run --bin cesium_test  --  <JS-module-pathname>
+cargo run --bin test_cesium_ui
 ```
+
+The server uses the normal `odin_server` (`spa_server.ron`) and `odin_cesium` configs and serves the page as
+`http://<host>:<port>/test_cesium_ui`. New built-in UI components that interact with the globe should be added to this
+testbed.
+
+### `test_cesium_module` - Custom Javascript Modules
+
+To simplify testing of UI and rendering without a fully functional `SpaService` we provide the `test_cesium_module` tool.
+This is a test harness for custom `odin-rs` Javascript modules that can make full use of the `odin-rs`
+[UI library](../odin_server/ui_library.md) and the CesiumJS library (including its `odin-rs` specific extensions in
+`odin_cesium.js`). The page contains the same services as `basic_globe`, i.e. test modules do not have to initialize
+Cesium. The test module is provided as an explicit file pathname when launching `test_cesium_module` like so:
+
+```shell
+cargo run --bin test_cesium_module -- [--open] <JS-module-pathname> [<config-module-pathname>]
+```
+
+The optional config module is served as `<module-name>_config.js`, i.e. it can be imported by the test module with
+`import { config } from "./<module-name>_config.js"`. `--open` automatically opens the page (`/test`) in a browser.
 
 Test modules have to use the `exportFuncToMain(..)` function of `main.js` to set a global parameterless `start()` function that
 can be triggered by a respective "start" button which is automatically added to the right of the icon box at the top of the page.
-This function should in turn execute the behavior that is supposed to be tested. Look at the minimal `odin_cesium/test/test.js`
+This function should in turn execute the behavior that is supposed to be tested. Look at the minimal `odin_cesium/tests/test.js`
 example for details:
 
 ```javascript
 import * as main from "../odin_server/main.js";
 
-/* import on demand */
+/* import these on demand */
 // import * as util from "../odin_server/ui_util.js";
 // import * as data from "../odin_server/ui_data.js";
 // import * as ui from "../odin_server/ui.js";
@@ -269,6 +309,6 @@ main.exportFuncToMain(start);
 // your test functions/data goes here...
 ```
 
-Since `cesium_test` is a test and debug tool it automatically sets the `ODIN_RELOAD_ASSETS` environment variable used by
+Since `test_cesium_module` is a test and debug tool it automatically sets the `ODIN_RELOAD_ASSETS` environment variable used by
 [`odin_build`](../odin_build/odin_build.md) and therefore it does not have to be relaunched if any of the involved Javascript
 modules is changed - just refresh the page in the browser and hit "start" again to see the change effect.

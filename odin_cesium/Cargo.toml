@@ -53,6 +53,9 @@ imglayer_config = { file = "imglayer_config.js"}
 imglayer = { file = "imglayer.js"}
 imglayer_icon = { file = "imglayer.svg"}
 
+# only used by the test_cesium_ui binary
+test_cesium_ui_js = { file = "test_cesium_ui.js", bins = ["test_cesium_ui"] }
+
 [features]
 default = ["cesium_proxy", "terrain"]
 

@@ -32,8 +32,8 @@ cesium.viewerReadyPromise.then( (v) => { viewer = v; });
 /* #region test *****************************************************************************/
 
 /*
-/// cesium_test driver
-main.exportFuncToMain( function test() {
+/// test_cesium_module driver
+main.exportFuncToMain( function start() {
     function processResult (res) {
         console.log("edit result:", res);
     }

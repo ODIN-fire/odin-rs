@@ -21,8 +21,6 @@
 
 var main = {};
 
-export const SHARE_INITIALIZED = { SHARE_INITIALIZED: true };
-
 if (window) {
     if (!window.main) window.main = main; // used as an anchor for global properties available from document
 }
@@ -66,44 +64,14 @@ export async function resolvePostInitPromises() {
 
 /// post module init hook
 export function postInitialize() {
-    if (Object.is(defaultShare, main.share)) {
-        console.log("using default main.share object");
-        notifyShareHandlers( SHARE_INITIALIZED); // there might be modules processing it
-    }
     console.log("main.js postInitialize complete.");
 }
 
-//--- default data sharing interface
+//--- share editors and sync commands
 
-// we keep those outside of the share object since we don't want to impose the constraint that
-// handlers can only be set from a module's postInitialize()
-
-var shareInitialized = false; // set when sending SHARE_INITIALIZED
-
-var shareHandlers = []; // the list of share message handlers set by other modules
-var shareEditors = new Map(); // item_type -> {label,editor} map populated by client modules
-// var shareViewers = []; // TODO - item_type -> Entity ctor to display shared value
-var syncHandlers = [];
-
-export function addShareHandler (newHandler) {
-    shareHandlers.push( newHandler);
-}
-
-export function notifyShareHandlers (msg) {
-    if (msg.SHARE_INITIALIZED) {
-        shareInitialized = true;
-    }
-
-    for (let h of shareHandlers) {
-        try { // make sure one bad handler does not break all updates
-            h(msg);
-        } catch (error) {
-            console.error("share handler exception: ",error);
-        }
-    }
-}
-
-export function isShareInitialized() { return shareInitialized; }
+var shareEditors = new Map(); // item_type -> [{type,label,editor}] populated by client modules
+var syncHandlers = [];        // handlers for (received) sync commands
+var cmdPublisher = null;      // function to publish sync commands (set by a module that supports roles, e.g. odin_share.js)
 
 /// shareEditors are functions that take two arguments: `edit( selValue, processEditResult(value))`
 /// - `selValue` is the (optional) value that is used to initialize the editor
@@ -120,16 +88,6 @@ export function addShareEditor (dataType, label, editorFunc) {
     }
 }
 
-export function addSyncHandler (newHandler) {
-    syncHandlers.push( newHandler);
-}
-
-export function notifySyncHandlers (msg) {
-    for (let h of syncHandlers) {
-        h(msg);
-    }
-}
-
 export function getShareEditorEntriesForItemType (itemType) {
     return shareEditors.get(itemType);
 }
@@ -137,6 +95,30 @@ export function getShareEditorEntriesForItemType (itemType) {
 export function getDefaultShareEditorForItemType (itemType) {
     let editorEntries =  shareEditors.get(itemType);
     return editorEntries ? editorEntries[0].editor : null;
+}
+
+export function addSyncHandler (newHandler) {
+    syncHandlers.push( newHandler);
+}
+
+/// called by the module that receives sync commands from other users (if the user opted in)
+export function notifySyncHandlers (msg) {
+    for (let h of syncHandlers) {
+        try { // make sure one bad handler does not break all updates
+            h(msg);
+        } catch (error) {
+            console.error("sync handler exception: ", error);
+        }
+    }
+}
+
+export function setCmdPublisher (publisher) {
+    cmdPublisher = publisher;
+}
+
+/// publish a sync command (e.g. a view change) to other users. This is a no-op if there is no publisher
+export function publishCmd (cmd) {
+    if (cmdPublisher) cmdPublisher(cmd);
 }
 
 
@@ -568,314 +550,383 @@ export function typeTemplate (typeName) {
     }
 }
 
-// a shared value (of the above types) with addition instance meta data
-export class SharedValue {
-    constructor (type, comment, data) {
-        this.type = type;
-        this.comment = comment;
-        this.data = data;
-    }
-}
-
-// a named SharedValue that is either local (on client browser - to share between modules) or global (shared with all other users)
-export class SharedItem {
-    constructor (key, isLocal, value) {
-        this.key = key;
-        this.isLocal = isLocal;
-        this.value = value;
-    }
-
-    name () {
-        let idx = this.key.lastIndexOf('/');
-        return (idx >= 0) ? this.key.substring(idx+1) : this.key;
-    }
-}
-
-
-//--- default share object
-
-/// a default share implementation that only shares data between JS modules within the same client.
-/// Note this is not backed by an interactive UI and can only be used programmatically through above interface
-export class Share {
-    //--- shared data
-    _sharedItems = new Map(); // key -> SharedItem
-
-    //--- ownership / sync
-    // isCmdEnabled is a client-side opt-in for commands (in addition to messages): own roles only send commands if they
-    // are publishing and have isCmdEnabled set, commands from ext roles are only executed if we are subscribed and have
-    // isCmdEnabled set. This is to make sure users don't get surprised by remote commands (e.g. view changes)
-    _ownRoles = new Map(); // roles of this user: Map ( role -> { role, isPublishing, nSubscribers, isCmdEnabled } )
-    _extRoles = new Map();  // external roles: Map ( role -> { role, isPublishing, nSubscribers, isSubscribed, isCmdEnabled } )
-
-    constructor() {}
-
-    //--- protected members not supposed to be overridden by share modules
-
-    _set (key,sharedItem) {
-        this._sharedItems.set(key,sharedItem);
-    }
-
-    _get (key) {
-        return this._sharedItems.get(key);
-    }
-
-    _delete (key) {
-        this._sharedItems.delete(key);
-    }
-
-    _initExtRoles (roleEntries) {
-        let map = new Map();
-        for (let e of roleEntries) {
-            map.set( e.role, e);
-        }
-        this._extRoles = map;
-    }
-
-    _roleAccepted (roleEntry) {
-        this._ownRoles.set( roleEntry.role, roleEntry);
-    }
-
-    _extRoleAdded (roleEntry) {
-        this._extRoles.set( roleEntry.role, roleEntry);
-    }
-
-    _updateRole (roleEntry) {
-        let ownRolesChanged = false;
-        let extRolesChanged = false;
-
-        let e = this._ownRoles.get(roleEntry.role);
-        if (e) {
-            e.isPublishing = roleEntry.isPublishing;
-            e.nSubscribers = roleEntry.nSubscribers;
-            ownRolesChanged = true;
-        } else {
-            let e = this._extRoles.get(roleEntry.role);
-            if (e) {
-                e.isPublishing = roleEntry.isPublishing;
-                e.nSubscribers = roleEntry.nSubscribers;
-                extRolesChanged = true;
-            }
-        }
-
-        return { ownRolesChanged,extRolesChanged };
-    }
-
-    _dropRoles (roles) {
-        let ownRolesChanged = false;
-        let extRolesChanged = false;
-
-        // note that a role can be either own or ext but not both
-        for (let r of roles) {
-            let e = this._ownRoles.get(r);
-            if (e) {
-                this._ownRoles.delete(r);
-                ownRolesChanged = true;
-            } else {
-                e = this._extRoles.get(r);
-                if (e) {
-                    this._extRoles.delete( r);
-                    extRolesChanged = true;
-                }
-            }
-        }
-        return { ownRolesChanged,extRolesChanged };
-    }
-
-    _setExtRolePublished (role, isPublishing) {
-        let e = this._extRoles.get(role);
-        if (e && e.isPublishing != isPublishing) {
-            e.isPublishing = isPublishing;
-            return e;
-        }
-        return null;
-    }
-
-    _ownRolesList() {
-        return Array.from( this._ownRoles.values()).sort( (a,b)=> a.role.localeCompare(b.role));
-    }
-
-    _extRolesList() {
-        return Array.from( this._extRoles.values()).sort( (a,b)=> a.role.localeCompare(b.role));
-    }
-
-    _getOwnRole(role) {
-        return this._ownRoles.get(role);
-    }
-
-    _getExtRole(role) {
-        return this._extRoles.get(role);
-    }
-
-    _isSubscribedToExtRole (role) {
-        let e = this._extRoles.get(role);
-        return (e && e.isSubscribed);
-    }
-
-    // do we execute commands received from this ext role
-    _acceptsCmdsFromExtRole (role) {
-        let e = this._extRoles.get(role);
-        return (e && e.isSubscribed && e.isCmdEnabled);
-    }
-
-    // do we send commands for this own role
-    _sendsCmdsForOwnRole (role) {
-        let e = this._ownRoles.get(role);
-        return (e && e.isPublishing && e.isCmdEnabled);
-    }
-
-    //--- the public getters (can be called from any module using shared items)
-
-    getSharedItem (key) {
-        return this._sharedItems.get( key);
-    }
-
-    hasSharedItem (key) {
-        return this._sharedItems.get( key) != undefined;
-    }
-
-    // this returns a list of SharedItem objects with keys matching the provided regex
-    getAllMatchingSharedItems (regex) {
-        let matching = [];
-        for (let sharedItem of this._sharedItems.values()) {
-            if (sharedItem.key.match(regex)) matching.push(sharedItem);
-        }
-        matching.sort( (a,b) => a.key.localeCompare(b.key));
-        return matching;
-    }
-
-    getSharedItemsOfTypeName(sharedValueTypeName) {
-        let matching = [];
-        for (let sharedItem of this._sharedItems.values()) {
-            if (sharedItem.value.type === sharedValueTypeName) {
-                matching.push(sharedItem);
-            }
-        }
-        matching.sort( (a,b) => a.key.localeCompare(b.key));
-        return matching;
-    }
-
-    findAllSharedItems (pred) {
-        let matching = [];
-        for (let sharedItem of this._sharedItems.values()) {
-            if (pred(sharedItem)) matching.push(sharedItem);
-        }
-        matching.sort( (a,b) => a.key.localeCompare(b.key));
-        return matching;
-    }
-
-    requestRole (role) {
-        if (!this._ownRoles.get(role)) {
-            this._roleAccepted( {role, isPublishing: false, nSubscribers: 0});
-        }
-    }
-
-    releaseRole (role) {
-        if (this._ownRoles.get(role)) {
-            this._dropRoles( [role]);
-        }
-    }
-
-    publishRole (role, isPublishing) {
-        let e = this._ownRoles.get(role);
-        if (e && e.isPublishing != isPublishing) {
-            e.isPublishing = isPublishing;
-            return true;
-        }
-        return false;
-    }
-
-    subscribeToExtRole (role, isSubscribed) {
-        let e = this._extRoles.get(role);
-        if (e) {
-            e.isSubscribed = isSubscribed;
-        }
-    }
-
-    // enable/disable commands for an own role (sending) or ext role (accepting). Returns true if the role is known
-    setRoleCmdEnabled (role, isCmdEnabled) {
-        let e = this._ownRoles.get(role) || this._extRoles.get(role);
-        if (e) {
-            e.isCmdEnabled = isCmdEnabled;
-            return true;
-        }
-        return false;
-    }
-
-    publishCmd (cmd) {
-        // nothing to do locally - we don't have to sync with ourselves
-    }
-
-    setSharedItem (key, type, data, isLocal=false, comment=null) {
-        let value = new SharedValue( type, comment, data);
-        let sharedItem = new SharedItem( key, isLocal, value);
-
-        this._sharedItems.set( key, sharedItem);
-        notifyShareHandlers( {setShared: sharedItem} );
-    }
-
-    removeSharedItem (key) {
-        let sharedItem = this._sharedItems.get(key);
-        if (sharedItem) {
-            this._sharedItems.delete( key);
-            notifyShareHandlers( {removeShared: key});
-        }
-    }
-}
-
-
-var defaultShare = new Share();
-main.share = defaultShare;
-
-//--- the share API used by other modules - forwarding to the main.share object so that we don't have to hand out its reference
-
-export function setShareObj (newShare) {
-    console.log("setting share object");
-
-    let oldItems = main.share._sharedItems;
-    main.share = newShare;
-
-    if (oldItems.size > 0) {
-        // carry over existing shared items
-        oldItems.forEach( (sharedItem,key) => {
-            if (sharedItem.isLocal && !newShare._sharedItems.has(key)) {
-                // we can't do server updates through the websocket yet so this can only copy over local shared items
-                newShare._set( sharedItem.key, sharedItem);
-            }
-        })
-    }
-}
-
-export function getSharedItem (key) {
-    return main.share.getSharedItem(key);
-}
-
-// valid typenames are GEO_POINT, GEO_RECT etc.
-export function getSharedItemsOfTypeName(sharedValueTypeName) {
-    return main.share.getSharedItemsOfTypeName(sharedValueTypeName);
-}
-
-// this matches shared item keys against the provided regex
-export function getAllMatchingSharedItems (regex) {
-    return main.share.getAllMatchingSharedItems(regex);
-}
-
-export function findAllSharedItems (pred) {
-    return main.share.findAllSharedItems(pred);
-}
-
-export function setSharedItem (key, valType, data, isLocal=false, comment=null) {
-    main.share.setSharedItem(key, valType, data, isLocal, comment);
-}
-
-export function removeSharedItem (key) {
-    main.share.removeSharedItem(key);
-}
-
-export function publishCmd (cmd) {
-    main.share.publishCmd(cmd);
-}
-
 export function getClass(obj) {
   if (obj === null || typeof obj !== 'object') return undefined;
   return Object.getPrototypeOf(obj)?.constructor;
 }
+
+/* #region query based shared items *********************************************************************************/
+
+// Shared items are plain objects `{ key, type, data, comment?, owner?, created, modified, isLocal? }`. Keys are '/'
+// separated paths, `type` is one of the type names above (or a client defined type name) and `data` the JSON value.
+//
+// Items are either client-local (only shared between the modules of this document, `isLocal: true`) or stored in a
+// server side store. The server store is only available if a share backend has been registered with
+// `setShareBackend(..)` (this is done by the odin_share client module). Without a backend all items are local.
+//
+// Key patterns use glob syntax: `*` matches any character sequence (including '/'), `?` a single char, `[..]` char
+// classes (`[^..]` negated), `{a,b}` alternatives and `**/` or `/**` zero or more path elements (e.g. `**/rect`
+// matches both `rect` and `incident/czu/rect`). This is the same syntax the server uses.
+//
+// Queries are objects `{ key?: <pattern>, types?: [<type-name>..], bbox?: {west,south,east,north}, modifiedAfter?: <epoch-ms>, limit?: <n> }`.
+// All set constraints have to be satisfied.
+
+/// the share backend interface (all methods return promises):
+///   query(query) -> [item]
+///   children(prefix) -> [{name, path, nItems, itemType?}]
+///   watch(query, onChange) -> {id, items}    with onChange({op: "set"|"remove"|"reset", key, type, item, items})
+///   unwatch(id)
+///   put(item, overwrite) -> {ok, error?}
+///   remove(key) -> {ok, removed, error?}
+var shareBackend = null;
+
+var localItems = new Map(); // key -> item
+var localWatches = new Map(); // id -> { query, matcher, onChange }
+var watchCount = 0;
+
+export function setShareBackend (backend) { shareBackend = backend; }
+export function hasShareBackend () { return shareBackend != null; }
+
+//--- share type registry (text format/parse are used by generic input elements)
+
+var shareTypes = new Map(); // type name -> { check(data), template, format(data)->string, parse(string)->data|null, placeHolder }
+
+/// register (or override) a share type. `spec` can have
+///   check(data)->bool, template (JSON text), format(data)->string, parse(text)->data or null, placeHolder (input hint)
+export function registerShareType (typeName, spec) {
+    let e = shareTypes.get(typeName) || {};
+    shareTypes.set( typeName, Object.assign( e, spec));
+}
+
+export function getShareType (typeName) { return shareTypes.get(typeName); }
+
+function fmtNum (x, maxDigits=5) { return Number.parseFloat( x.toFixed(maxDigits)).toString(); }
+
+/// parse a comma (or whitespace) separated list of numbers, returns null if count or values are invalid
+export function parseNumbers (text, n) {
+    if (!text) return null;
+    let a = text.trim().split(/\s*[,\s]\s*/).filter( s => s.length > 0).map( s => Number(s));
+    return (a.length == n && a.every( x => Number.isFinite(x))) ? a : null;
+}
+
+registerShareType( GEO_POINT, {
+    check: GeoPoint.checkType, template: GeoPoint.template, placeHolder: "lon,lat (deg)",
+    format: (p) => `${fmtNum(p.lon)},${fmtNum(p.lat)}`,
+    parse: (s) => {
+        let a = parseNumbers(s, 2);
+        return (a && Math.abs(a[0]) <= 180 && Math.abs(a[1]) <= 90) ? new GeoPoint(a[0], a[1]) : null;
+    }
+});
+registerShareType( GEO_POINT3, {
+    check: GeoPoint3.checkType, template: GeoPoint3.template, placeHolder: "lon,lat (deg),alt (m)",
+    format: (p) => `${fmtNum(p.lon)},${fmtNum(p.lat)},${fmtNum(p.alt,1)}`,
+    parse: (s) => {
+        let a = parseNumbers(s, 3);
+        return (a && Math.abs(a[0]) <= 180 && Math.abs(a[1]) <= 90) ? new GeoPoint3(a[0], a[1], a[2]) : null;
+    }
+});
+registerShareType( GEO_RECT, {
+    check: GeoRect.checkType, template: GeoRect.template, placeHolder: "west,south,east,north (deg)",
+    format: (r) => `${fmtNum(r.west)},${fmtNum(r.south)},${fmtNum(r.east)},${fmtNum(r.north)}`,
+    parse: (s) => {
+        let a = parseNumbers(s, 4);
+        return (a && a[0] < a[2] && a[1] < a[3] && Math.abs(a[0]) <= 180 && Math.abs(a[2]) <= 180 && Math.abs(a[1]) <= 90 && Math.abs(a[3]) <= 90)
+            ? new GeoRect(a[0], a[1], a[2], a[3]) : null;
+    }
+});
+registerShareType( STRING, { format: (s) => s, parse: (s) => s });
+registerShareType( F64, { format: (x) => x.toString(), parse: (s) => { let x = Number(s); return Number.isFinite(x) ? x : null; } });
+registerShareType( I64, { format: (x) => x.toString(), parse: (s) => { let x = Number(s); return Number.isInteger(x) ? x : null; } });
+
+/// text representation of a shared value (falls back to JSON)
+export function formatShareValue (typeName, data) {
+    let t = shareTypes.get(typeName);
+    if (t && t.format) {
+        try { return t.format(data); } catch (e) {}
+    }
+    return globalThis.JSON.stringify(data);
+}
+
+/// parse text into a shared value of the given type, returns null if the text is not valid
+export function parseShareValue (typeName, text) {
+    let t = shareTypes.get(typeName);
+    if (t && t.parse) return t.parse(text);
+    try {
+        let data = globalThis.JSON.parse(text);
+        return checkType( typeName, data) ? data : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+//--- keys and patterns
+
+/// canonical form of a key (no empty path elements) or null if the key is not valid
+export function canonicalShareKey (key) {
+    if (typeof key !== "string" || /[*?\[\]{}\x00-\x1f]/.test(key)) return null;
+    let elems = key.trim().split('/').filter( e => e.length > 0);
+    return elems.length > 0 ? elems.join('/') : null;
+}
+
+/// the last element of a key
+export function shareKeyName (key) {
+    let idx = key.lastIndexOf('/');
+    return (idx >= 0) ? key.substring(idx+1) : key;
+}
+
+const RE_SPECIAL = /[.+^$()|\\]/; // note "/" does not need to be escaped in RegExp ctor sources
+
+/// translate a key pattern (see above) into an anchored RegExp. Throws an Error if the pattern is not valid
+export function shareKeyRegExp (pattern) {
+    let p = pattern.trim().replace(/^\/+/, "");
+    if (p.length == 0) throw new Error("empty key pattern");
+
+    let re = "^";
+    let depth = 0;
+    let i = 0;
+    let atElemStart = true;
+
+    while (i < p.length) {
+        let c = p[i];
+        if (c == '*') {
+            let j = i;
+            while (j < p.length && p[j] == '*') j++;
+            let isDouble = (j - i) >= 2;
+            if (isDouble && atElemStart && p[j] == '/') { // "**/" -> zero or more leading path elements
+                re += "(?:.*/)?";
+                i = j + 1;
+                continue;
+            }
+            if (isDouble && re.endsWith("/") && (j == p.length || p[j] == '}' || p[j] == ',')) { // trailing "/**" -> optional sub path
+                re = re.substring(0, re.length-1) + "(?:/.*)?";
+                i = j;
+                continue;
+            }
+            re += ".*";
+            i = j;
+        } else if (c == '?') {
+            re += "."; i++;
+        } else if (c == '[') {
+            let j = i + 1;
+            if (p[j] == '^') j++;
+            if (p[j] == ']') j++; // literal ']' as first class char
+            while (j < p.length && p[j] != ']') j++;
+            if (j >= p.length) return /(?!)/; // unterminated class never matches (same as SQLite)
+            let body = p.substring(i+1, j);
+            let neg = body.startsWith('^');
+            if (neg) body = body.substring(1);
+            re += "[" + (neg ? "^" : "") + body.replace(/[\\\]\[]/g, (m) => "\\" + m) + "]";
+            i = j + 1;
+        } else if (c == '{') {
+            re += "(?:"; depth++; i++;
+        } else if (c == '}') {
+            if (depth == 0) throw new Error(`unbalanced '}' in pattern '${pattern}'`);
+            re += ")"; depth--; i++;
+        } else if (c == ',' && depth > 0) {
+            re += "|"; i++;
+        } else {
+            re += RE_SPECIAL.test(c) ? "\\" + c : c;
+            i++;
+        }
+        atElemStart = (c == '/' || c == '{' || (c == ',' && depth > 0));
+    }
+    if (depth > 0) throw new Error(`unbalanced '{' in pattern '${pattern}'`);
+    return new RegExp(re + "$");
+}
+
+//--- bounds of geo values (same rules as the server: nested lon/lat, west/south/east/north, radius/semiMajor in meters)
+
+export function shareValueBounds (data) {
+    let b = null;
+    let add = (w,s,e,n) => {
+        if (b) { b.west = Math.min(b.west,w); b.south = Math.min(b.south,s); b.east = Math.max(b.east,e); b.north = Math.max(b.north,n); }
+        else b = {west: w, south: s, east: e, north: n};
+    };
+    let collect = (v) => {
+        if (Array.isArray(v)) { v.forEach(collect); }
+        else if (v && typeof v === "object") {
+            if (typeof v.lon === "number" && typeof v.lat === "number") {
+                let r = (typeof v.radius === "number") ? v.radius : (typeof v.semiMajor === "number") ? v.semiMajor : 0;
+                let dlat = r / 111320.0;
+                let dlon = dlat / Math.max( Math.abs( Math.cos( toRadians(v.lat))), 1e-6);
+                add( v.lon - dlon, Math.max(v.lat - dlat, -90), v.lon + dlon, Math.min(v.lat + dlat, 90));
+            } else if (["west","south","east","north"].every( k => typeof v[k] === "number")) {
+                add( v.west, v.south, v.east, v.north);
+            } else {
+                Object.values(v).forEach(collect);
+            }
+        }
+    };
+    collect(data);
+    return b;
+}
+
+function boundsIntersect (a, b) {
+    return a.west <= b.east && a.east >= b.west && a.south <= b.north && a.north >= b.south;
+}
+
+/// a predicate function for items matching `query`. Throws an Error if the key pattern is not valid
+export function shareQueryMatcher (query={}) {
+    let keyType = shareKeyTypeMatcher(query);
+    return (item) => {
+        if (!keyType(item)) return false;
+        if (query.modifiedAfter && !(item.modified > query.modifiedAfter)) return false;
+        if (query.bbox) {
+            if (!item.type.startsWith("Geo")) return false;
+            let b = shareValueBounds(item.data);
+            if (!b || !boundsIntersect(b, query.bbox)) return false;
+        }
+        return true;
+    };
+}
+
+/// a predicate that only checks key pattern and types of `query`
+function shareKeyTypeMatcher (query={}) {
+    let re = query.key ? shareKeyRegExp(query.key) : null;
+    let types = (query.types && query.types.length > 0) ? query.types : null;
+    return (item) => (!re || re.test(item.key)) && (!types || types.includes(item.type));
+}
+
+function compareKeys (a,b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); }
+
+//--- the query API
+
+/// get items matching `query` (local and server items, ordered by key). Local items shadow server items with the same
+/// key. Resolves to an array of items
+export async function queryShared (query={}) {
+    let matcher = shareQueryMatcher(query);
+    let items = Array.from( localItems.values()).filter( matcher);
+    if (shareBackend) {
+        let remote = await shareBackend.query(query);
+        items = items.concat( remote.filter( i => !localItems.has(i.key))); // local items shadow server items with the same key
+    }
+    items.sort( compareKeys);
+    return (query.limit && items.length > query.limit) ? items.slice(0, query.limit) : items;
+}
+
+/// get a single item (local items take precedence). Resolves to the item or null
+export async function getShared (key) {
+    let k = canonicalShareKey(key);
+    if (!k) return null;
+    let item = localItems.get(k);
+    if (item) return item;
+    if (shareBackend) {
+        let items = await shareBackend.query( {key: k}); // canonical keys don't contain pattern meta chars
+        return items.find( i => i.key == k) || null;
+    }
+    return null;
+}
+
+/// get the direct child nodes of a key prefix ("" for root). Resolves to [{name, path, nItems, itemType?, isLocal?}]
+export async function getSharedChildren (prefix="") {
+    let p = prefix.trim().replace(/^\/+|\/+$/g, "");
+    let nodes = new Map();
+    let addNode = (n) => {
+        let e = nodes.get(n.name);
+        if (e) { e.nItems += n.nItems; if (n.itemType) e.itemType = n.itemType; }
+        else nodes.set(n.name, Object.assign({}, n));
+    };
+
+    let pp = p.length > 0 ? p + "/" : "";
+    for (let item of localItems.values()) {
+        if (pp.length == 0 || item.key.startsWith(pp)) {
+            let rest = item.key.substring(pp.length);
+            let idx = rest.indexOf('/');
+            let name = idx >= 0 ? rest.substring(0, idx) : rest;
+            addNode( {name, path: pp + name, nItems: 1, itemType: idx >= 0 ? undefined : item.type, isLocal: true});
+        }
+    }
+    if (shareBackend) (await shareBackend.children(p)).forEach( addNode);
+    return Array.from(nodes.values()).sort( (a,b) => a.name < b.name ? -1 : (a.name > b.name ? 1 : 0));
+}
+
+/// watch items matching `query`. `onChange` is called with `{op, key, type, item}` for each change (`op` is "set" or
+/// "remove"), or with `{op: "reset", items}` if the watched items had to be re-queried (e.g. after a reconnect).
+/// Resolves to `{items, unwatch()}` with `items` being the currently matching items
+export async function watchShared (query, onChange) {
+    let matcher = shareQueryMatcher(query);
+    let localId = ++watchCount;
+    localWatches.set( localId, { matcher, keyTypeMatcher: shareKeyTypeMatcher(query), onChange });
+
+    let items = Array.from( localItems.values()).filter( matcher);
+    let remoteId = null;
+    if (shareBackend) {
+        try {
+            let res = await shareBackend.watch( query, onChange);
+            remoteId = res.id;
+            items = items.concat( res.items.filter( i => !localItems.has(i.key)));
+        } catch (e) {
+            localWatches.delete( localId);
+            throw e;
+        }
+    }
+    items.sort( compareKeys);
+
+    return {
+        items,
+        unwatch: () => {
+            localWatches.delete( localId);
+            if (remoteId != null && shareBackend) shareBackend.unwatch( remoteId);
+        }
+    };
+}
+
+// notify local watches about a change of a local item. A set that does not satisfy the bbox/time constraints of a
+// watch (anymore) is reported as a remove (same as for server items)
+function notifyLocalWatches (op, item) {
+    for (let w of localWatches.values()) {
+        if (w.keyTypeMatcher(item)) {
+            let change = (op == "set" && w.matcher(item))
+                ? { op: "set", key: item.key, type: item.type, item }
+                : { op: "remove", key: item.key, type: item.type };
+            try { w.onChange( change); } catch (e) { console.error("share watch callback failed: ", e); }
+        }
+    }
+}
+
+/// store an item. `opts` = { isLocal: false, comment: null, overwrite: true }. Without a share backend items are always
+/// local. Resolves to `{ok, key, isLocal, error?}` (failures are not thrown but returned)
+export async function putSharedItem (key, type, data, opts={}) {
+    let k = canonicalShareKey(key);
+    if (!k) return { ok: false, key, error: `invalid key '${key}'` };
+
+    let t = shareTypes.get(type);
+    if (t && t.check && !t.check(data)) return { ok: false, key: k, error: `not a valid ${type} value` };
+
+    let overwrite = (opts.overwrite === undefined) ? true : opts.overwrite;
+    let isLocal = opts.isLocal || !shareBackend;
+    let now = Date.now();
+
+    if (isLocal) {
+        let old = localItems.get(k);
+        if (old && !overwrite) return { ok: false, key: k, isLocal, error: `key exists: ${k}` };
+        let item = { key: k, type, data, comment: opts.comment || undefined, created: old ? old.created : now, modified: now, isLocal: true };
+        localItems.set( k, item);
+        notifyLocalWatches( "set", item);
+        return { ok: true, key: k, isLocal };
+
+    } else {
+        let item = { key: k, type, data, comment: opts.comment || undefined };
+        let res = await shareBackend.put( item, overwrite);
+        return Object.assign( { key: k, isLocal: false }, res);
+    }
+}
+
+/// remove an item. Resolves to `{ok, key, removed, error?}`
+export async function deleteSharedItem (key, isLocal=false) {
+    let k = canonicalShareKey(key);
+    if (!k) return { ok: false, key, removed: false, error: `invalid key '${key}'` };
+
+    if (isLocal || !shareBackend) {
+        let old = localItems.get(k);
+        if (old) {
+            localItems.delete(k);
+            notifyLocalWatches( "remove", old);
+        }
+        return { ok: true, key: k, removed: old != undefined };
+    } else {
+        return Object.assign( { key: k }, await shareBackend.remove(k));
+    }
+}
+
+/* #endregion query based shared items */

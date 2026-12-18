@@ -1,0 +1,9 @@
+// configuration for the SQLite based shared item store (odin_share::store::SharedStoreConfig)
+// relative paths are resolved against the odin_share data dir ($ODIN_ROOT/data/odin_share)
+SharedStoreConfig(
+    db: "shared_items.db",
+    import: Some("shared_items.json"), // only imported when the db is created
+    change_poll_interval: "2s",
+    max_change_age: "24h",
+    change_queue: 1024,
+)

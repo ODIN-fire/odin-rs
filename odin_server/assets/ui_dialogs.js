@@ -26,6 +26,7 @@
 // note ui.js also imports this module - the cycle is safe since we only use ui functions when a dialog is shown
 import * as ui from "./ui.js";
 import * as data from "./ui_data.js";
+import * as main from "./main.js";
 
 var openDialogs = [];
 
@@ -308,6 +309,194 @@ export function joinLogicalPath (dir, filename) {
     return parts.join("/");
 }
 
+//--- shared item dialogs (using the main.js query API, i.e. these work with or without a server side share store)
+
+/// let the user select a shared item. `opts`:
+///   title, message   - dialog title and optional message
+///   key              - key pattern (glob) of selectable items (default all)
+///   types            - array of accepted type names (default all)
+///   bbox             - optional {west,south,east,north} the item bounds have to intersect
+///   validate(item)   - optional (async) callback that can reject a selection by returning an error message string
+///                      (anything else accepts the selection)
+///   rows             - number of visible tree rows
+/// Resolves to the selected item `{key, type, data, comment?, owner?, ..}` or null if cancelled
+export async function selectShared (opts={}) {
+    let query = { key: opts.key || undefined, types: opts.types || undefined, bbox: opts.bbox || undefined };
+    let contents = [];
+    if (opts.message) contents.push( createMessage( opts.message));
+    contents.push( createMessage( queryDescription( query)));
+
+    let treeContainer = document.createElement("DIV");
+    treeContainer.classList.add("ui_dialog_path_tree");
+    let tree = ui.TreeList( null, opts.rows || 12, "100%");
+    treeContainer.appendChild( tree);
+
+    let details = document.createElement("DIV");
+    details.classList.add("ui_dialog_item_details");
+
+    let error = createError("");
+    let showError = (msg) => { error.textContent = msg || ""; error.style.display = msg ? "" : "none"; };
+    showError(null);
+
+    contents.push( treeContainer, details, error);
+
+    let selectButton = createButton("Select", "select", true);
+    let dlg = createDialog( opts.title || "Select Shared Item", contents, [createButton("Cancel", "cancel"), selectButton]);
+
+    let selectedItem = () => { let node = ui.getSelectedTreeNode( tree); return node ? node.data : null; };
+    let update = () => {
+        let item = selectedItem();
+        details.textContent = item ? itemDescription( item) : "";
+        selectButton.disabled = !item;
+        showError(null);
+    };
+
+    let result = null;
+    let trySelect = async () => {
+        let item = selectedItem();
+        if (item) {
+            let rejected = opts.validate ? await opts.validate( item) : null;
+            if (typeof rejected === "string" && rejected.length > 0) {
+                showError( rejected);
+            } else {
+                result = item;
+                dlg.close("select");
+            }
+        }
+    };
+
+    selectButton.addEventListener( "click", trySelect);
+    tree.addEventListener( "click", update);
+    tree.addEventListener( "selectionChanged", update);
+    tree.addEventListener( "dblclick", () => { update(); trySelect(); });
+    tree.addEventListener( "keydown", (event) => { if (event.key == "Enter") { event.preventDefault(); trySelect(); }});
+
+    ui.initializeElement( treeContainer); // ui.js lists need a parent to initialize (wrapper)
+    update();
+
+    let done = runDialog( dlg, tree);
+    try {
+        let items = await main.queryShared( query);
+        if (items.length == 0) {
+            showError("no matching items");
+        } else {
+            let expand = items.length <= 20 ? 10 : 1;
+            ui.setTree( tree, data.ExpandableTreeNode.from( items, (item) => item.key, (item) => false, (item) => false, expand));
+        }
+    } catch (e) {
+        showError( `cannot get shared items: ${e.message}`);
+    }
+
+    await done;
+    return result;
+}
+
+/// let the user store a value as a shared item. `opts`:
+///   title, message   - dialog title and optional message
+///   type             - type name of the value (required)
+///   data             - the value (required)
+///   key              - key suggestion
+///   comment          - comment suggestion
+///   isLocal          - initial state of the "local" checkbox (default true: only shared between modules of this document)
+///   overwrite        - initial state of the "overwrite" checkbox (default false: fail if there is an item with that key)
+/// The update is performed when the "Share" button is pressed, the dialog stays open to show the result.
+/// Resolves to the result of the last successful update `{ok, key, isLocal}` or null if nothing was stored
+export async function saveShared (opts={}) {
+    let contents = [];
+    if (opts.message) contents.push( createMessage( opts.message));
+
+    let value = document.createElement("DIV");
+    value.classList.add("ui_dialog_item_details");
+    value.textContent = `${opts.type}: ${main.formatShareValue( opts.type, opts.data)}`;
+
+    let key = createField( "key", "text", opts.key || "", "off");
+    let comment = createField( "comment", "text", opts.comment || "", "off");
+
+    let isLocal = createCheckBox( "local (only shared within this document)", opts.isLocal === undefined ? true : opts.isLocal);
+    let overwrite = createCheckBox( "overwrite existing item", opts.overwrite || false);
+    if (!main.hasShareBackend()) { // there is no server store, all items are local
+        isLocal.input.checked = true;
+        isLocal.input.disabled = true;
+    }
+
+    let status = createMessage("");
+    status.classList.add("ui_dialog_status");
+    let error = createError("");
+    let showStatus = (msg, isError) => {
+        status.textContent = isError ? "" : (msg || "");
+        error.textContent = isError ? msg : "";
+        status.style.display = (!isError && msg) ? "" : "none";
+        error.style.display = (isError && msg) ? "" : "none";
+    };
+    showStatus(null);
+
+    contents.push( value, key.row, comment.row, isLocal.row, overwrite.row, status, error);
+
+    let shareButton = createButton("Share", "share", true);
+    let closeButton = createButton("Cancel", "cancel");
+    let dlg = createDialog( opts.title || "Share Item", contents, [closeButton, shareButton]);
+
+    let result = null;
+    let checkKey = () => {
+        let k = main.canonicalShareKey( key.input.value);
+        shareButton.disabled = !k;
+        return k;
+    };
+
+    let share = async () => {
+        let k = checkKey();
+        if (!k) { showStatus( "invalid key", true); return; }
+
+        shareButton.disabled = true;
+        showStatus( "sharing..");
+        let res;
+        try {
+            res = await main.putSharedItem( k, opts.type, opts.data, {
+                isLocal: isLocal.input.checked,
+                comment: comment.input.value.trim() || null,
+                overwrite: overwrite.input.checked
+            });
+        } catch (e) {
+            res = { ok: false, error: e.message };
+        }
+
+        if (res.ok) {
+            result = res;
+            showStatus( `stored ${res.isLocal ? "local" : "shared"} item '${res.key}'`);
+            closeButton.value = "Close";
+        } else {
+            showStatus( res.error || "failed", true);
+        }
+        checkKey();
+    };
+
+    shareButton.addEventListener( "click", share);
+    key.input.addEventListener( "input", () => { checkKey(); showStatus(null); });
+    key.input.addEventListener( "keydown", (e) => { if (e.key == "Enter" && !shareButton.disabled) share(); });
+    checkKey();
+
+    let done = runDialog( dlg, key.input);
+    let n = key.input.value.length;
+    key.input.setSelectionRange( n, n); // the key suggestion is usually a prefix that has to be completed - don't select it
+    await done;
+    return result;
+}
+
+function queryDescription (query) {
+    let parts = [];
+    parts.push( `key: ${query.key || "*"}`);
+    if (query.types && query.types.length > 0) parts.push( `type: ${query.types.join(" | ")}`);
+    if (query.bbox) parts.push( `within: ${main.formatShareValue( main.GEO_RECT, query.bbox)}`);
+    return parts.join(",  ");
+}
+
+function itemDescription (item) {
+    let s = `${item.type}${item.isLocal ? " (local)" : ""}: ${main.formatShareValue( item.type, item.data)}`;
+    if (item.comment) s += `\n${item.comment}`;
+    if (item.owner) s += `\nowner: ${item.owner}`;
+    return s;
+}
+
 //--- internal functions
 
 async function toBlob (data, mimeType) {
@@ -335,7 +524,7 @@ function createDialog (title, contents, buttons) {
     let buttonBar = document.createElement("DIV");
     buttonBar.classList.add("ui_dialog_buttons");
     buttons.forEach( b => {
-        b.addEventListener("click", () => dlg.close(b.dataset.result));
+        if (!b._noClose) b.addEventListener("click", () => dlg.close(b.dataset.result));
         buttonBar.appendChild(b);
     });
     buttonBar.addEventListener("keydown", (event) => { // Left/Right arrows move focus between buttons, Enter activates
@@ -436,12 +625,34 @@ function createTextInput (value) {
     return e;
 }
 
-function createButton (label, result) {
+// `noClose` buttons don't close the dialog when clicked (the caller has to add a click handler)
+function createButton (label, result, noClose=false) {
     let e = document.createElement("INPUT");
+    if (noClose) e._noClose = true;
     e.type = "button";
     e.tabIndex = 0; // make button tab-traversable (not default on Safari)
     e.classList.add("ui_button");
     e.value = label;
     e.dataset.result = result;
     return e;
+}
+
+// a labeled checkbox row. Returns {row, input}
+function createCheckBox (label, isChecked) {
+    let row = document.createElement("DIV");
+    row.classList.add("ui_dialog_checkbox");
+    let id = "ui_dialog_cb_" + label.replace(/\W/g, "_");
+
+    let input = document.createElement("INPUT");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = isChecked;
+    row.appendChild(input);
+
+    let le = document.createElement("LABEL");
+    le.textContent = label;
+    le.htmlFor = id;
+    row.appendChild(le);
+
+    return {row, input};
 }

@@ -17,6 +17,7 @@
 /// a synthesized document that includes a command line argument specified Javascript test module.
 /// This module does not have to initialize Cesium and should have an exported "main.start()" function
 /// that kicks off whatever is supposed to be tested.
+/// Use `test_cesium_ui` to test the built-in UI components (editors, spotlight windows etc.) on top of the globe.
 
 use std::{path::{Path,PathBuf}, fs::{self,File}, env};
 use axum::{http::StatusCode,routing::get,response::IntoResponse};
@@ -72,7 +73,7 @@ impl SpaService for TestService {
         spa.add_module( format!("./asset/odin_cesium/{}", mod_filename));
 
         spa.add_body_fragment(r#"
-            <input id="button" type="button" value="start" onclick="main.test()" style="position:absolute;top:5px;left:250px;height:28px;font-size:medium;z-index:1;">
+            <input id="button" type="button" value="start" onclick="main.start()" style="position:absolute;top:5px;left:250px;height:28px;font-size:medium;z-index:1;">
         "#);
 
 

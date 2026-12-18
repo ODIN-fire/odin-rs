@@ -43,6 +43,8 @@ use crate::{
     overpass_service::{OverpassSat, OrbitalOverpassService},
     mosaic_actor::{MosaicOverpasses, MosaicSource, MosaicStore, MosaicUpdate, OrbitalMosaicActor, OrbitalMosaicActorMsg, OrbitalMosaicConfig},
     mosaic_service::{OrbitalMosaic, OrbitalMosaicService},
+    sentinel2_snapshot::Sentinel2SnapshotConfig,
+    snapshot_service::{OrbitalSnapshotService, Sentinel2Snapshots},
     sentinel2::Sentinel2L1cMosaicSource,
     sentinel2_hotspots::{Sentinel2HotspotConfig, Sentinel2HotspotImporter},
     edge_hotspots::EdgeHotspotImporter,
@@ -374,18 +376,23 @@ pub struct OrbitalActors {
     pub overpass_sats: Vec<OverpassSat>,
     pub hotspot_sats: Vec<HotspotSat>,
     pub mosaic: Option<OrbitalMosaic>,
+    pub snapshots: Option<(Arc<Sentinel2Snapshots>, ActorHandle<SpaServerMsg>)>,
 }
 
 impl OrbitalActors {
     /// add the micro services for our actors (the overpass service has to come first since it also provides the
     /// JS module and the satellite list)
     pub fn add_services (self, svc_list: SpaServiceList)->SpaServiceList {
-        let OrbitalActors { overpass_sats, hotspot_sats, mosaic } = self;
+        let OrbitalActors { overpass_sats, hotspot_sats, mosaic, snapshots } = self;
         let svc_list = svc_list
             .add( build_service!( => OrbitalOverpassService::new( overpass_sats)))
             .add( build_service!( => OrbitalHotspotService::new( hotspot_sats)));
-        match mosaic {
+        let svc_list = match mosaic {
             Some(mosaic) => svc_list.add( build_service!( => OrbitalMosaicService::new( mosaic))),
+            None => svc_list
+        };
+        match snapshots {
+            Some((snapshots, hserver)) => svc_list.add( build_service!( => OrbitalSnapshotService::new( snapshots, hserver))),
             None => svc_list
         }
     }
@@ -415,8 +422,30 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
                 Some( spawn_mosaic_actor( actor_system, &hserver, "sentinel2-mosaics", config, source)?)
             } else { None }
         }
-        None => None
+        None => {
+            let names: Vec<&str> = sat_infos.iter()
+                .filter( |si| crate::sentinel2::platform_for_sat_id( si.sat_id).is_some())
+                .map( |si| si.name.as_str()).collect();
+            if !names.is_empty() {
+                println!("NOTE: true color mosaics for {} are disabled (no mosaic config, e.g. --mosaic sentinel2_mosaic.ron)", names.join(", "));
+            }
+            None
+        }
     };
+
+    //--- the Sentinel-2 snapshot store (no actor, captures are executed by the service route handlers)
+    let snapshots = if sat_infos.iter().any( |si| crate::sentinel2::platform_for_sat_id( si.sat_id).is_some()) {
+        match load_config::<Sentinel2SnapshotConfig>( "sentinel2_snapshot.ron") {
+            Ok(config) => match Sentinel2Snapshots::new( config, &sat_infos) {
+                Ok(snapshots) => snapshots.map( |s| (Arc::new(s), hserver.clone())),
+                Err(e) => { odin_common::report_config_error( format!("no Sentinel-2 snapshots: {e}")); None }
+            }
+            Err(e) => {
+                odin_common::report_config_error( format!("no Sentinel-2 snapshots: invalid or missing sentinel2_snapshot.ron config: {e}"));
+                None
+            }
+        }
+    } else { None };
 
     for sat_info in sat_infos {
         let name = sat_info.name.clone();
@@ -530,7 +559,7 @@ pub fn spawn_orbital_actors (actor_system: &mut ActorSystem, hserver: ActorHandl
         overpass_sats.push( OverpassSat::new( sat_info, hoverpass));
     }
 
-    Ok( OrbitalActors { overpass_sats, hotspot_sats, mosaic })
+    Ok( OrbitalActors { overpass_sats, hotspot_sats, mosaic, snapshots })
 }
 
 /// the shared CDSE client, created from `cdse.ron` when we first need it

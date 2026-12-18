@@ -1,156 +1,85 @@
 # odin_share
 
-The `odin_share` system crate provides the means to share string labeled data between [actors](../odin_actor/odin_actor.md) and
-[micro services](../odin_server/odin_server.md). It therefore is also the basis for sharing interactively created data between users of
-the same ODIN server.
+The `odin_share` system crate provides a persistent store for *shared items* - typed values that are identified by
+path-like keys - and the `ShareService` micro service that makes this store available to the users of an ODIN server.
+Shared items are used both to share data between components (actors, micro services and their JS modules) and to share
+interactively created data such as areas of interest, view positions or incident geometries between users.
 
-The data model on which `odin_server` is built is a homogenous, statically typed key value store. Keys are path-like strings and the value type is the generic type parameter of the store. The basic abstraction is an object-safe `SharedStore<T>` trait that resembles the
-interface of a standard `HashMap`:
+## Data Model
 
-```rust
-    pub trait SharedStore<T> : Send + Sync where T: SharedStoreValueConstraints {
-        fn ref_iter<'a>(&'a self)->Box<dyn Iterator<Item=(&'a String,&'a T)> + 'a>;
-        fn clone_iter(&self)->Box<dyn Iterator<Item=(String,T)> + '_>;
+A shared item consists of
 
-        fn insert(&mut self, k: String, v: T)->Option<T>;
-        fn remove (&mut self, k: &str)->Option<T>;
-        fn get (&self, k: &str)->Option<&T>;
+- a **key**: a path-like string with non-empty, `/` separated elements (e.g. `incident/czu/origin`). Keys must not
+  contain glob meta characters (`*?[]{}`)
+- a **type** name: one of the built-in types `GeoPoint`, `GeoPoint3`, `GeoLine`, `GeoLineString`, `GeoRect`,
+  `GeoPolygon`, `GeoCircle`, `GeoEllipse`, `String`, `I64`, `F64`, `Bool` and `Json` - or a client defined type name
+  (values of unknown types only have to be valid JSON)
+- the **data** (stored as JSON, using the serialization format of the respective `odin_common::geo` types)
+- an optional **comment** and **owner** (the authenticated user that created the item)
+- **created** and **modified** times (epoch milliseconds)
 
-        fn glob_ref_iter<'a>(&'a self, glob_pattern: &str)->Result<Box<dyn Iterator<Item=(&'a String,&'a T)> + 'a>, OdinShareError>;
-        fn glob_clone_iter(&self, glob_pattern: &str)->Result<Box<dyn Iterator<Item=(String,T)> + '_>, OdinShareError>;
-        ...
-    }
+The built-in type names match the client side data model of [`main.js`](../odin_server/client.md). For geographic values
+the store also keeps the lon/lat bounding box so that queries can be constrained to an area.
 
-    pub trait SharedStoreValueConstraints = Clone + Send + Sync + Debug + 'static + for<'a> Deserialize<'a> + Serialize;
-```
+Items are selected through **key patterns**, which use SQLite `GLOB` semantics (case sensitive, `*` matches any sequence
+including `/`, `?` any single character, `[..]` character classes) extended by
 
-This resemblance is intentional - our general use case is a in-memory database of relatively few (<1000>) items, for which a
-`std::collections::HashMap` is a valid choice. Apart from normal item getters/setters the primary operation is to iterate over store items.
-Out of the box `odin_share` therefoer includes a `SharedStore` impl for `std::collections::HashMap`.
+- `**` - like `*`, but `**/` and `/**` also match zero path elements (e.g. `**/view/**` matches `view/a` and `incident/czu/view/b`)
+- `{a,b,..}` - alternatives
 
-Persistency is supported by providing a `PersistentHashMapStore` struct that encapsulates a `HashMap` which is initialized from and
-stored to a JSON file.
+A `Query` combines a key pattern with optional type names, a geographic bounding box the item bounds have to intersect,
+a minimum modification time and a result limit.
 
-The abstraction should also support larger data sets that require disk storage, caches and query mechanisms. Since our data model
-is simple we constrain queries to [glob pattern searches](https://en.wikipedia.org/wiki/Glob_(programming)) which are supported by the specialized `glob_.._iter()` iterators.
+## `SharedStore`
 
-`SharedStoreValueConstraints` reflects the need to serialize/deserialize store content, send items as messages and to use store trait objects
-from async code.
-
-## Server-side `SharedStore` sharing via `SharedStoreActor`
-
-How do we use a `SharedStore` within an ODIN server? While `SharedStore` implementors could be global they are inherently mutable
-and hence a global store would require locking patterns such as:
+The store is a [SQLite](https://sqlite.org/) database that is accessed through `tokio_rusqlite`, i.e. all operations are
+`async` and do not block the caller. `SharedStore` is a cheap-to-clone handle that can be passed to any number of actors
+and micro services - there is no store actor:
 
 ```rust
-    use std::sync::{LazyLock,RwLock};
-    ...
-    static MY_STORE: LazyLock<RwLock<MyStore>> = ...
-```
-
-Moreover, since the shared-ness is a critical aspect we also require a notification mechanism that allows callbacks on mutable clients
-once a store changes, which makes the use of global objects quite unwieldy (especially in an `async` context). Hence our primary
-use of `SharedStore` instances is the [actor](../odin_actor/odin_actor.md):
-
-```rust
-pub struct SharedStoreActor<T,S,A> where T: SharedStoreValueConstraints, S: SharedStore<T>, A: DataAction<SharedStoreChange<T>> {
-    store: S,
-    change_action: A,
-    ...
-}
-
-define_actor_msg_set! { pub SharedStoreActorMsg<T> where T: SharedStoreValueConstraints = 
-    SetSharedStoreValue<T> | RemoveSharedStoreValue | Query<String,Option<T>> | ExecSnapshotAction<T>
-}
-```
-
-To make the `SharedStoreActor` type re-usable across different application domains we parameterize it not only with the store item type `T`, the store type `S` but also with a generic [odin action](../odin_action/odin_action.md) type `A` of a actor constructor parameter
-which defines the "callback" actions to be performed when the store changes. Upon store mutation this `odin_action::DataAction` is
-executed with a 
-
-```rust
-pub enum SharedStoreChange<T> where T: SharedStoreValueConstraints {
-    Set { hstore: ActorHandle<SharedStoreActorMsg<T>>, key: String },
-    Remove { hstore: ActorHandle<SharedStoreActorMsg<T>>, key: String },
-    ...
-}
-```
-
-parameter which can be sent to other actors. Recipients of such `SharedStoreChange` messages can then use its `hstore` actor handle
-to query the changed store values by sending a `Query<String,Option<T>>` query message to the store actor, or by sending a
-
-```rust
-    struct ExecSnapshotAction<T>( pub DynSharedStoreAction<T> )
-```
-
-message to the store with an action trait object that will be executed by the store with its own `SharedStore<T>` trait object parameter.
-These patterns look like so in a client actor using the store:
-
-```rust
-use odin_actor::prelude::*;
 use odin_share::prelude::*;
+use odin_common::geo::GeoRect;
+...
+let store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
 
-enum StoreItem {...}
-
-struct Client {...}
-
-#[derive(Debug)] struct SomeClientMsg (ActorHandle<SharedStoreActorMsg<StoreItem>>);
-define_actor_msg_set! { ClientMsg = SharedStoreChange<StoreItem> | SomeClientMsg }
-
-impl_actor! { match msg for Actor<Client,ClientMsg> as
-    SharedStoreChange<StoreItem> => cont! { // store has changed, query value
-        match msg {
-            SharedStoreChange::Set{ hstore, key } => {
-                println!("client received update for key: {:?}, now querying value..", key);
-                match timeout_query_ref( &hstore, key, secs(1)).await {
-                    Ok(response) => match response {
-                        Some( value ) => ...
-                    }
-                }
-            }
-            ...
-        }
-    }
-    ...
-    SomeClientMsg => cont! { // iterate over store items
-        let action = dyn_shared_store_action!( => |store as &dyn SharedStore<StoreItem>| {
-            for (k,v) in store.ref_iter() {
-                ... // process key-value items
-            }
-            Ok(())
-        });
-        msg.0.send_msg( ExecSnapshotAction(action)).await;
-    }
-}   
+store.set( "incident/czu/rect", &GeoRect::from_wsen_degrees( -122.3, 37.0, -122.0, 37.3), ItemMeta::comment("CZU")).await?;
+let rect: Option<GeoRect> = store.get_value( "incident/czu/rect").await?;
+let rects: Vec<SharedItem<GeoRect>> = store.query( &Query::key("incident/**").of_type::<GeoRect>()).await?;
+let n = store.remove_matching( &Query::key("tmp/**")).await?;
 ```
 
-The actor system construction in turn uses the change action to register clients in the store:
+Apart from the typed accessors (`get`, `get_value`, `set`, `create`, `query` for types implementing the `ShareValue`
+trait) there are untyped JSON variants (`get_raw`, `set_raw`, `query_raw`), `children(prefix)` to navigate the key
+hierarchy, `count`, `remove` and JSON `import_json` / `export_json`. Other crates can register their own value types
+with `odin_share::value::register_value_type::<T>()`.
+
+Clients that need to know about store changes call `store.subscribe()` to obtain a `tokio::sync::broadcast::Receiver<Change>`.
+Changes are recorded by database triggers, i.e. they also include modifications by other processes using the same
+database file (e.g. the `share_db` tool), which are picked up within the configured `change_poll_interval`.
+
+The store is configured with `odin_share/shared_store.ron`:
 
 ```rust
-use odin_actor::prelude::*;
-use odin_share::prelude::*;
-
-run_actor_system!( asys => {
-    let client = PreActorHandle::new( &asys, "client"); 
-
-    let hstore = spawn_actor!( asys, "store", SharedStoreActor::new(
-        HashMap::new(),
-        data_action!( let client: ActorHandle<ClientMsg> = client.to_actor_handle() => 
-            |update: SharedStoreChange<StoreItem>| Ok( client.try_send_msg( update)? )
-        )
-    ))?;
-    ...
-    let client = spawn_pre_actor!( asys, client, Client::new(...))?;
-    ...
-    Ok(())
-}
+SharedStoreConfig(
+    db: "shared_items.db",             // relative paths are resolved against the odin_share data dir
+    import: Some("shared_items.json"), // only imported when the db is created
+    change_poll_interval: "2s",
+    max_change_age: "24h",
+    change_queue: 1024,
+)
 ```
 
-See the `enum_store.rs` example for further details.
+The `import` file has the format `{ <key>: { type, data, comment?, owner? }, .. }`, which is also the format of the
+`shared_items.json` files used by previous `odin_share` versions, i.e. existing data is migrated automatically when the
+database is created.
 
-While there is no reason `SharedStoreActors` cannot be used by any other actor the most common use is as a storage backend for a
-[`SpaServer` actor](../odin_server/odin_server.md). To simplify spawning the `SharedStoreActor` (and explicitly setting up respective
-init and change actions) we therefore provide a `odin_share::spawn_server_share_actor(..)` method that can be use like so:
+The `share_db` tool can be used to inspect and maintain shared item databases from the command line
+(`share_db list|query|children|get|export|import|remove`).
+
+## `ShareService`
+
+`ShareService` is the [`SpaService`](../odin_server/odin_server.md) that makes a `SharedStore` available to browser
+clients. It is created with a store handle:
 
 ```rust
 use odin_actor::prelude::*;
@@ -158,36 +87,40 @@ use odin_server::prelude::*;
 use odin_share::prelude::*;
 
 run_actor_system!( actor_system => {
-    let pre_server = PreActorHandle::with_bounds( &actor_system, "server", server_channel_bounds());
-
-    let hstore = spawn_server_share_actor(&mut actor_system, "share", pre_server.to_actor_handle(), &"examples/shared_items.json", false)?;
-
-    let hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(
-        ...
+    let shared_store = SharedStore::open( &odin_share::load_config( "shared_store.ron")?).await?;
+    ...
+    let hserver = spawn_actor!( actor_system, "server", SpaServer::new(
+        odin_server::load_config("spa_server.ron")?,
+        "main",
         SpaServiceList::new()
             ...
-            .add( build_service!( let hstore = hstore.clone() => ShareService::new( hstore)) )
+            .add( build_service!( let shared_store = shared_store.clone() => ShareService::new( shared_store)))
     ))?;
     Ok(())
 });
 ```
 
-## Abstract Sharing Model
+The service adds three JS modules:
 
-TODO - explain SharedItem (pathname keys), owner, role, subscription
+- `odin_share_store.js` registers the server store as the share backend of the [`main.js`](../odin_server/client.md)
+  item API (`queryShared`, `watchShared`, `putSharedItem` etc.), i.e. other JS modules don't need to import anything
+  from `odin_share`. Without a `ShareService` the same API only supports local (document internal) items
+- `odin_share.js` is the UI with a "Shared Data" window (a tree of the items matching a key filter, item editing, rendering
+  of geographic items on the globe and storing/loading of local items in browser storage) and a "Messages" window for roles
+- `odin_share_config.js` configures the rendering of the UI
 
+`ShareService::with_ui(false)` omits the UI modules and the `CesiumService` dependency they require (e.g. for
+applications that only use the shared item API). The `share_store_server` example shows both variants (`--ui`).
 
-## Client-side `SharedStore` sharing via `ShareService`
+Item requests from clients are processed in order of arrival. Clients that watch items get change notifications for
+all modifications of the store - regardless of whether they were made by other clients or by server side code.
+Items can only be modified or removed by their owner (if they have one). Access to the websocket messages of the
+service (e.g. `setShared` or `removeShared`) can be restricted with the [authorization](../odin_server/auth.md)
+configuration (module path `odin_share::share_service::ShareService`).
 
-While the previous section was about how to use `SharedStore` between components (actors) *within* an ODIN server, we
-also use this mechanism to share interactively entered data between *users* of such an ODIN server. Technically this means
-we need to provide a [`odin_server::SpaService`](../odin_server/odin_server.md) implementation that updates store values
-through incoming websocket message handlers and distributes the store changes to other users through outgoing websocket
-messages, which are then distributed on the client side to respective `SpaService` Javascript modules. This is the
-purpose of `ShareService` and its associated `odin_share.js` Javascript module asset, which in turn depends on and
-extends the general `main.js` module provided by [`odin_server`](../odin_server/client.md).
+## Roles and Synchronized Operations
 
-In addition to the sharing data values `SharedStore` also supports synchronizing operations between users. It is important 
+In addition to sharing data values `ShareService` also supports synchronizing operations between users. It is important 
 to note this is not unidirectional like screen sharing in video conferencing but allows to perform certain actions such as
 view selection remotely. Although such actions are confined to the browser sandbox this is of course security relevant and hence
 only takes place if the user explicitly allows it and specifies from whom such shared commands are accepted. This is based
@@ -229,16 +162,20 @@ or outgoing through
    ...
 ```
 
-The general API for synchronized operations is provided by [`main.js](../odin_server/client.md) and consists of the
-following functions:
+Sync commands are published through `main.publishCmd(cmd)`, which forwards to the command publisher that `odin_share.js`
+registers with `main.setCmdPublisher(..)` (`publishCmd` is a no-op if there is none). The role state itself is kept in
+`odin_share.js`, which provides the role UI and implements
 
 - `requestRole (role)` - try to obtain a role (will fail if already registered on the server)
 - `releaseRole (role)` - the converse (will fail if this is not an own role)
-- `publishRole (role, isPublishing)` - start/stop publishing under specified role 
+- `publishRole (role, isPublishing)` - start/stop publishing under specified role
 - `subscribeToExtRole (role, isSubscribed)` - start/end subscription to an external role
 - `setRoleCmdEnabled (role, isCmdEnabled)` - enable/disable sending (own role) or accepting (external role) commands
 - `publishCmd (cmd)` - send command to other users if there is a publishing own role with enabled commands and at least
   one remote subscriber (which only executes it if it has enabled commands for this role)
+- `publishMsg (role, msg, content)` - send a text message (with optional multi-line content) to subscribers of an own role
 
-Only `publishCmd` is used by general JS modules, all other functions are just for speciality modules such as `odin_share.js`
-that implement remote sharing (normally through a dedicated UI).
+General JS modules only use `main.publishCmd(..)` and `main.addSyncHandler(..)`.
+
+Messages published under a role are logged by the server into daily text files `messages-YYYY-MM-DD.txt` in the
+`logs/` sub-directory of the `odin_share` data dir (`ShareService::with_message_log(None)` turns this off).

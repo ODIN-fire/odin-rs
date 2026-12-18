@@ -253,6 +253,24 @@ pub fn path_str_to_fname (path: &str)->String {
     path.replace('/', "-")
 }
 
+/// make a string usable as file name component (only ASCII alphanumerics, '-' and '.' are kept, others become '_')
+pub fn sanitize_filename (s: &str)->String {
+    s.chars().map( |c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
+}
+
+/// check if `path` is a canonical relative path of user provided (snapshot/dataset) directories or filename stems:
+/// 1..=`max_depth` '/' separated components that only consist of ASCII alphanumeric chars, '_' and '-'. This excludes
+/// whitespace, '.' (no "..", hidden or "._*" files and only the file extension has a '.' - see data file name pattern
+/// convention), '\' and absolute paths. This is the server side check of client side `ui.PathInput` values
+pub fn is_canonical_rel_path (path: &str, max_depth: usize)->bool {
+    let mut n = 0;
+    for c in path.split('/') {
+        n += 1;
+        if n > max_depth || c.is_empty() || !c.chars().all( |c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { return false }
+    }
+    n > 0
+}
+
 /// encode decimal points as single 'p' chars: "12.34" -> "12p34"
 pub fn fp_to_fname (x: f64)->String {
     x.to_string().replace('.', "p")

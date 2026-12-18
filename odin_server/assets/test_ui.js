@@ -4,6 +4,7 @@ import * as ui from "../odin_server/ui.js";
 import * as dialogs from "../odin_server/ui_dialogs.js";
 import * as code from "../odin_server/ui_code_input.js";
 import * as wnd from "../odin_server/ui_windows.js";
+import * as main from "../odin_server/main.js";
 
 const TEST_IMAGE = "./asset/odin_server/fire.webp";
 
@@ -108,7 +109,7 @@ function createWindow() {
   return ui.Window("UI Test", "test", "./asset/odin_server/img.svg")(
       ui.Panel("panel 1", true)(
         (textEntry = ui.TextInput("area","orbital.bounds", "20rem", { placeHolder: "enter lat,lon bounds", changeAction: setAreaFromInput, isFixed: true })),
-        (list1View = ui.List("list1", 8, selectEntry)),
+        (list1View = ui.List("list1", 4, selectEntry)),
         (choice = ui.Choice("chose", "test.cb")),
         // all inputs have their sample text as placeholder, WKT and YAML start empty (Alt+Enter turns the placeholder into input)
         ui.TabbedContainer()(
@@ -130,6 +131,34 @@ function createWindow() {
         ui.RowContainer()(
             ui.Button("save path", openSavePathDialog)
         )
+    ),
+    ui.Panel("shared items", false)(
+        ui.GeoRectEntryGroup("test.area", {
+            key: "**/rect/**",
+            pick: pickTestRect,
+            validate: validateArea,
+            keySuggestion: "test/rect/",
+            onChange: (v,src) => logShare(`area ${src}: ${v ? main.formatShareValue(main.GEO_RECT, v) : "-"}`),
+            zoom: (v) => logShare(`zoom to area ${main.formatShareValue(main.GEO_RECT, v)}`),
+            clear: () => logShare("clear area rendering")
+        }),
+        ui.GeoPointEntryGroup("test.point", {
+            pick: (setValue) => setTimeout( () => setValue( new main.GeoPoint(-122.2854, 37.137)), 300), // async setter
+            keySuggestion: (p) => `test/point/${p.lon.toFixed(2)}_${p.lat.toFixed(2)}`,
+            onChange: (v,src,item) => logShare(`point ${src}${item ? " (" + item.key + ")" : ""}: ${v ? main.formatShareValue(main.GEO_POINT, v) : "-"}`)
+        }),
+        ui.GeoPoint3EntryGroup("test.view", {
+            key: "view/**",
+            keySuggestion: "view/",
+            onChange: (v,src) => logShare(`view ${src}: ${v ? main.formatShareValue(main.GEO_POINT3, v) : "-"}`),
+            zoom: (v) => logShare(`zoom to view ${main.formatShareValue(main.GEO_POINT3, v)}`)
+        }),
+        ui.TextArea("test.share_log", "30rem", "6lh", { isDisabled: true }),
+        ui.RowContainer()(
+            ui.Button("select any", selectAnySharedItem),
+            ui.Button("watch", toggleShareWatch),
+            ui.Button("clear log", () => { shareLog = []; ui.setTextAreaContent("test.share_log", ""); })
+        )
     )
   )
 }
@@ -145,9 +174,14 @@ function initList1View() {
 function initData() {
     ui.setChoiceItems(choice, ["WindNinja", "Wx 10m", "Wx 80m"], 0);
 
+    let now = Date.now();
     let list = [
-        new Entry(Date.now(), 37.12345, -121.45678),
-        new Entry(Date.now() + 3600000, 38.4321, -122.1112)
+        new Entry(now, 37.12345, -121.45678),
+        new Entry(now + 3600000, 38.4321, -122.1112),
+        new Entry(now + 2*3600000, 39.3221, -122.1534),
+        new Entry(now + 3*3600000, 39.4523, -122.1783),
+        new Entry(now + 4*3600000, 39.8723, -122.1923),
+        new Entry(now + 5*3600000, 39.9222, -121.9353)
     ];
     ui.setListItems(list1View, list);
 
@@ -155,7 +189,60 @@ function initData() {
 
     nmlCode.value = NML_TEXT;
     jsonCode.value = JSON_TEXT;
+
+    initSharedItems();
 }
+
+/* #region shared items */
+
+let shareLog = [];
+let shareWatch = null;
+
+// some local items so that the select dialogs have something to show without a server side share store
+async function initSharedItems() {
+    let local = { isLocal: true };
+    await main.putSharedItem( "test/rect/BigSurNorth", main.GEO_RECT, new main.GeoRect(-121.94, 36.137, -121.327, 36.574), Object.assign( {comment: "Big Sur North bbox"}, local));
+    await main.putSharedItem( "test/rect/huge", main.GEO_RECT, new main.GeoRect(-125, 30, -110, 45), Object.assign( {comment: "too large (rejected by validate)"}, local));
+    await main.putSharedItem( "incident/czu/origin", main.GEO_POINT, new main.GeoPoint(-122.2854, 37.137), local);
+    await main.putSharedItem( "view/local/BayArea", main.GEO_POINT3, new main.GeoPoint3(-122.4, 37.6, 150000), local);
+    await main.putSharedItem( "incident/czu/cause", main.STRING, "dry lightning", local);
+}
+
+function logShare (msg) {
+    shareLog.push( msg);
+    if (shareLog.length > 50) shareLog.shift();
+    ui.setTextAreaContent( "test.share_log", shareLog.join("\n"));
+}
+
+function pickTestRect (setValue) { // simulates interactive entry (e.g. odinCesium.enterGeoRect) - returns a Promise
+    return new Promise( (resolve) => setTimeout( () => resolve( new main.GeoRect(-122.6, 37.2, -122.0, 37.9)), 300));
+}
+
+function validateArea (item) {
+    let r = item.data;
+    let area = (r.east - r.west) * (r.north - r.south);
+    return (area > 4) ? `area of '${item.key}' too large (${area.toFixed(1)} deg², max 4)` : null;
+}
+
+async function selectAnySharedItem () {
+    let item = await dialogs.selectShared({ title: "Select Any Shared Item" });
+    logShare( item ? `selected ${item.key}: ${item.type} = ${main.formatShareValue(item.type, item.data)}` : "selection cancelled");
+}
+
+async function toggleShareWatch () {
+    if (shareWatch) {
+        shareWatch.unwatch();
+        shareWatch = null;
+        logShare("watch stopped");
+    } else {
+        shareWatch = await main.watchShared( { key: "**" }, (c) => {
+            logShare( c.op == "reset" ? `watch reset: ${c.items.length} items` : `watch ${c.op}: ${c.key} (${c.type})`);
+        });
+        logShare(`watching ${shareWatch.items.length} items`);
+    }
+}
+
+/* #endregion shared items */
 
 function selectEntry(e) {
     console.log("selected: ", e);

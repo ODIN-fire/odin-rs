@@ -4,6 +4,15 @@ export const config = {
       description: "lookout cameras (ALERTWest and others)",
       show: true,
     },
+    // initial expanded state of window panels. For labeling stored snapshots (e.g. with a stand-alone show_lookout that
+    // has no pre-configured cameras) set snapshots: true, collapse the others and increase snapshotRows
+    panels: {
+      subscribedCameras: true,
+      data: true,
+      snapshots: false,
+    },
+    snapshotRows: 8, // initial max number of rows shown in the "snapshots" panel tree
+
     maxAlertAge: 15 * 60, // [secs] cameras that have not been updated for 15min are flagged
     color: Cesium.Color.fromCssColorString('#00ffff'),
     staticColor: Cesium.Color.fromCssColorString('#7fd4ff'),
@@ -76,8 +85,8 @@ export const config = {
     // image annotation (label rectangles stored in YOLO format as <img-basename>.txt, attributes as <img-basename>.yaml)
     annotation: {
       attributesTemplate: "./asset/odin_lookout/annotation_template.yaml", // file with placeholder text for attributes
+      dirAttributesTemplate: "./asset/odin_lookout/dir_template.yaml", // placeholder text for snapshot directory attributes
       attributesHeight: "8lh",
-      datasetsRoot: "datasets",  // logical root of the server side datasets dir (where annotated images are copied to)
       labelsSymbol: "◳",         // dataView symbol for images with label rectangles
       attributesSymbol: "✎",     // dataView symbol for images with attributes
       alertSymbol: "🔥",         // dataView symbol for images with fire/smoke detection

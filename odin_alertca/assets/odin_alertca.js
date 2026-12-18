@@ -26,7 +26,7 @@ import * as odinCesium from "../odin_cesium/odin_cesium.js";  // virtual globe r
 const MOD_PATH = "odin_alertca::alertca_service::AlertCaService";   // the name of the associated odin-rs SpaService
 
 ws.addWsHandler( MOD_PATH, handleWsMessages);                 // incoming websocket messages for MOD_PATH
-//main.addShareHandler( handleShareMessage);                  // if module uses shared data items
+//main.watchShared( {key: "**/rect/**"}, handleShareChange); // if module uses shared data items
 //main.addSyncHandler( handleSyncMessage);                    // if module supports synchronization commands
 
 /* #region types ***************************************************************************************/

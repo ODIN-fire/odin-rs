@@ -182,12 +182,19 @@ subscription replies, catalog query results and changes, viewshed status, errors
 
 Clients don't get the camera catalog on connection but on demand, when the "available cameras" panel is enabled and
 an area is set (interactively, from the current view, from text input or from shared `GeoRect` items with `bbox` in
-their path). The `queryCameras {bbox, watch}` request returns all cameras in the area (up to `max_catalog_items`, the
-ones closest to the area center), and with `watch` set the client subsequently gets `catalogChanges` messages with
-added, changed (moved, online status, name) and removed cameras within its area. This is what supports mobile cameras
-that come and go.
+their path), or a name is entered in the "filter" field. The `queryCameras {bbox, pattern, watch}` request returns all
+cameras in the area and/or with a name or key matching the (case insensitive) glob `pattern`, up to
+`max_catalog_items` (the ones closest to the area center, or the first ones by name if there is no area). With `watch`
+set the client subsequently gets `catalogChanges` messages with added, changed (moved, online status, name) and removed
+cameras matching its query. This is what supports mobile cameras that come and go.
 
-The client filters the result by name/key glob pattern, camera type and online status. Catalog cameras are only shown
+The "filter" field takes a name/key glob pattern (`*`, `?` and `{a,b}` alternatives) that is matched as a substring.
+If an area is set the client uses it to filter the cameras of the area query. If there is no area the pattern is
+sent to the server to look up matching cameras from the whole catalog, i.e. cameras can be found and subscribed by
+name without knowing where they are. Setting an area or entering a pattern without area automatically enables the
+panel. Without area and pattern no query is made since the global catalog can contain many thousands of cameras.
+
+The client also filters by camera type and online status. Catalog cameras are only shown
 on the globe (as unrotated `<kind>-avail.png` symbols that can be selected) while the panel is enabled - only
 subscribed cameras are always shown (as `<kind>-sym.png` symbols rotated to the view direction).
 
@@ -282,12 +289,45 @@ Saving an annotation
    (`POST lookout-annotation` with `{image, rects, attributes}`). Empty rectangle lists or attributes remove the
    respective file. The new annotation status is broadcast to all connections (`annotation` message), and the
    `labels`/`attributes` flags of camera data entries are shown in the "ann" column of the data list
-2. opens a `savePath` dialog (`odin_server/assets/ui_dialogs.js`) with the directory tree under
-   `$ODIN_ROOT/data/odin_lookout/datasets/` (served by `get-paths/odin_lookout::lookout_service::LookoutService/datasets`, see
-   `odin_server::add_get_paths_route`) and the canonical image name as default
-   filename. If not cancelled the image is copied together with its label and attribute files to the selected dataset
-   path (`POST lookout-dataset` with `{image, path}`), i.e. datasets always contain consistent image/label/attribute
-   triples. Cancelling keeps the annotation only in the cache
+2. opens (or raises) the non-modal "Copy to Dataset" `SnapshotWindow` (`odin_server/assets/ui_windows.js`) for the
+   saved image. The window shows the tree of dataset paths below `$ODIN_ROOT/data/odin_lookout/snapshot/` (max
+   `MAX_SNAPSHOT_PATH_DEPTH` = 2 levels, e.g. `early_incident/2026-11-09__Nimshew__fire`), lets the user add new paths
+   (`add-path/odin_lookout::lookout_service::LookoutService/snapshot`, broadcast to all clients as `paths` message, see
+   `odin_server::add_snapshot_path_routes`) and has the canonical image name as filename suggestion. Paths and
+   filenames are canonical relative paths (`[A-Za-z0-9_-]` names, see `odin_common::fs::is_canonical_rel_path`). "copy"
+   copies the image together with its label and attribute files to the selected dataset path (`POST lookout-snapshot`
+   with `{image, path, filename}`), i.e. datasets always contain consistent image/label/attribute triples. Existing
+   snapshots are never replaced (the window shows "file exists", the server rejects them with 409, see
+   `odin_server::check_new_snapshot`) since other users might have annotated them - stored snapshots are only changed
+   through their own annotation windows (see below). The window can stay open while annotating other images - it always refers to the
+   last saved image (shown in its status line). Not copying keeps the annotation only in the cache
+
+Stored snapshots are shown in the "snapshots" panel (below "data"), which is a `ui_windows.SnapshotTree` (see
+[client](../odin_server/client.md) docs) of dataset paths and snapshot images. Directory rows show if the directory has
+attributes (✎) and how many of the snapshots below it (all levels) are annotated (e.g. `12/15`), snapshot rows show their
+annotation status. The tree is sent on connection (`snapshots` message with `{snapshots: [{file, url, labels,
+attributes, stamp}]}`, `file` being `<dataset-path>/<filename>`) and updated by broadcasts of new or changed snapshots
+(`snapshot` message with a single entry) and of paths/directory attributes (`paths` message). Snapshot files are served
+as `lookout-snapshot/<dataset-path>/<filename>.<ext>`.
+
+Double clicking a snapshot opens an `AnnotationImageWindow` on it, whose "save" stores the annotation files of the
+snapshot itself (`POST lookout-snapshot-annotation` with `{file, rects, attributes, stamp}`), not the cache. Since
+snapshots don't have camera information these windows have no viewpoint tracking. Double clicking a directory opens an
+`AttributesWindow` for its `_dir.yaml` file (e.g. to describe the event, placeholder template:
+`config.annotation.dirAttributesTemplate`, default `odin_lookout/assets/dir_template.yaml`), which is kept inside of the directory so that
+it is not lost when the directory is copied or moved (`_dir` is not a valid snapshot filename). Open windows are updated
+if another user changes the annotation or directory attributes. Windows with unsaved changes keep them and show a
+notice - their "save" is rejected by the server (409, the `stamp` of the loaded version does not match) and the user is
+asked if the other changes should be overwritten. The context menu of the tree removes the selected snapshot (image and
+annotation files) or dataset path (with all its contents) after confirmation (`POST lookout-snapshot-remove` with
+`{file}` or `{path}`, broadcast as `snapshotRemoved` / `snapshotPathRemoved` plus new `paths`). Removals only update
+the tree, open image windows of removed snapshots stay open
+
+`show_lookout` can be used as a stand-alone labeling server for large numbers of stored snapshots: with a `LookoutConfig`
+that has no pre-configured cameras and an `odin_lookout_config.js` (e.g. in `$ODIN_ROOT/assets/odin_lookout/`) that
+sets the initial panel states (`panels: {subscribedCameras, data, snapshots}`) and an enlarged snapshot tree
+(`snapshotRows`, the initial max number of rows of the tree), the window starts with the "snapshots" panel. Cameras
+can still be looked up by name and subscribed on demand in the "available cameras" panel (see above)
 
 Existing annotations are loaded when an image window is opened. In "show latest" mode the window is only re-used for a
 new image if it has no unsaved changes (`ImageWindow.isModified()`). Otherwise it becomes the explicit window of its
@@ -298,7 +338,7 @@ with unsaved changes (close button, unchecking its "show" checkbox or "clear") h
 Note that the cache dir is subject to cache scrubbing (`odin_scrub`, e.g. started by `show_lookout`), i.e. cached images
 *and their annotation files* are deleted once they exceed the configured max age (by default 8h, see
 `odin_scrub/configs/scrub.ron`). Only images that have been copied
-to a dataset are kept permanently. This is intentional - the max age should be long enough to finish labeling and
+to a dataset (`snapshot/` dir) are kept permanently. This is intentional - the max age should be long enough to finish labeling and
 attribute entry of an image, annotations that are not copied to a dataset within that time are considered abandoned.
 If labeling sessions take longer the max age of the scrub config has to be increased accordingly. The first column of the data list is reserved for
 fire/smoke detection alerts (🔥, set by future inference models).
@@ -312,7 +352,7 @@ OCR (`odin_image::ocr` with the PP-OCR models in `$ODIN_ROOT/data/odin_image/ocr
 feature). The live connector does not need this since the ALERTWest endpoints report PTZ values (see above), but the
 overlay is the authoritative source to identify recorded images (screenshots, downloads). The `normalize_files` tool
 uses it to store images under canonical, unambiguous names that serve as the standard source for image labeling tools
-and AI datasets (e.g. `$ODIN_ROOT/data/odin_lookout/early_incidents`):
+and AI datasets (e.g. `$ODIN_ROOT/data/odin_lookout/snapshot/early_incident/`):
 
 ```
 <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext>     e.g. oregonmt__2026-10-21_114657__3__37.jpg
@@ -409,6 +449,11 @@ Remaining exposure:
 | server    | `catalogChanges` | `{date, added: [..], changed: [..], removed: [keys]}` |
 | server    | `viewshed`       | `{key, status, url?, reason?, date?}` |
 | server    | `annotation`     | `{date, image, labels, attributes}` - broadcast to all connections |
+| server    | `paths`          | `{root, maxDepth, paths: [..], attributes: {path: stamp}}` - snapshot dataset paths and directory attribute stamps, on connection and broadcast if changed |
+| server    | `snapshots`      | `{snapshots: [{file, url, labels, attributes, stamp}]}` - stored snapshots, sent for each new connection |
+| server    | `snapshot`       | `{file, url, labels, attributes, stamp}` - new or updated stored snapshot, broadcast to all connections |
+| server    | `snapshotRemoved` | `{file}` - removed stored snapshot, broadcast to all connections |
+| server    | `snapshotPathRemoved` | `{path}` - removed dataset path (with all its contents), broadcast to all connections |
 | server    | `error`          | `{msg}` |
 
 ## Configuration

@@ -1,0 +1,7 @@
+// Sentinel2SnapshotConfig - true color snapshots of user selected areas of Sentinel-2 overpasses at native (10m)
+// resolution, stored in $ODIN_ROOT/data/odin_orbital/snapshot/ (see odin_orbital::sentinel2_snapshot)
+Sentinel2SnapshotConfig(
+    max_size: 30000.0,  // [m] max width and height of snapshot areas (30km is a 3000x3000 pixel image)
+    quality: 95,        // JPEG quality of stored images (snapshots are meant to be used as training data)
+    max_jobs: 2,        // concurrently processed snapshot requests
+)
