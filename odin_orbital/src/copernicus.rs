@@ -74,7 +74,7 @@ pub fn get_overpass_tiles (kdtree: &TileKdTree, overpass: &Overpass, radius: Len
 }
 
 /// get the tiles within `radius` of the ground track points of `overpass` that are inside of the optional `bbox`
-/// [west,south,east,north] (degrees). Without bbox this is the same as [`get_overpass_tiles`]
+/// \[west,south,east,north\] (degrees). Without bbox this is the same as [`get_overpass_tiles`]
 pub fn get_overpass_tiles_in_bbox (kdtree: &TileKdTree, overpass: &Overpass, radius: Length, bbox: Option<[f64;4]>)->Vec<String> {
     let Some(bbox) = bbox else { return get_overpass_tiles( kdtree, overpass, radius) };
 
@@ -98,7 +98,7 @@ pub fn get_overpass_tiles_in_bbox (kdtree: &TileKdTree, overpass: &Overpass, rad
     tiles
 }
 
-/// get the tiles that cover the swath of `overpass` (inside of the optional `bbox` [west,south,east,north] degrees).
+/// get the tiles that cover the swath of `overpass` (inside of the optional `bbox` \[west,south,east,north\] degrees).
 /// This samples the swath area on a regular grid with about `step_km` spacing and returns the tiles with the nearest
 /// center for each sample point, i.e. it is more accurate than [`get_overpass_tiles`] (which has to use a search radius
 /// that either misses swath edge tiles or includes tiles outside of the swath). The bbox and the swath are extended by

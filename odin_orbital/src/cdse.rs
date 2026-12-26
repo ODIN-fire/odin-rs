@@ -153,7 +153,7 @@ impl Token {
     }
 }
 
-/// a OData geography polygon for a lon/lat bbox [west,south,east,north]
+/// a OData geography polygon for a lon/lat bbox \[west,south,east,north\]
 pub fn odata_polygon (b: &[f64;4])->String {
     format!("geography'SRID=4326;POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))'", w=b[0], s=b[1], e=b[2], n=b[3])
 }

@@ -23,7 +23,6 @@ tokio = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }
 itertools = { workspace = true }
-interp = { workspace = true }
 kiddo = { workspace = true }
 rkyv = { workspace = true }
 

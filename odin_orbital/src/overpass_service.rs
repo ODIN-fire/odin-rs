@@ -13,7 +13,7 @@
  * and limitations under the License.
  */
 
-//! micro service for orbital satellites and their overpasses (as computed by [`OverpassActor`]s). This is the base
+//! micro service for orbital satellites and their overpasses (as computed by [`crate::overpass_actor::OverpassActor`]s). This is the base
 //! service of all orbital data product services (hotspots, mosaics) since it provides the `odin_orbital.js` module,
 //! the satellite list and the `orbital-data/` route to retrieve cached files (overpass tracks, data products).
 //!

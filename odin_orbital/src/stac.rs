@@ -112,7 +112,7 @@ struct StacItemCollection {
     links: Vec<StacLink>,
 }
 
-/// search the STAC API at `api_url` (e.g. "https://earth-search.aws.element84.com/v1") and return all matching items
+/// search the STAC API at `api_url` (e.g. <https://earth-search.aws.element84.com/v1>) and return all matching items
 pub async fn search_items (client: &Client, api_url: &str, search: &StacSearch)->Result<Vec<StacItem>> {
     let mut url = format!("{}/search", api_url.trim_end_matches('/'));
     let mut body: Value = serde_json::to_value( search).map_err( |e| op_failed!("invalid STAC search: {e}"))?;

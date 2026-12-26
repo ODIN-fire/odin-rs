@@ -175,7 +175,7 @@ impl Overpass {
         }
     }
 
-    /// approximate geographic bounding box [west,south,east,north] (degrees) of the area covered by the swath, i.e.
+    /// approximate geographic bounding box \[west,south,east,north\] (degrees) of the area covered by the swath, i.e.
     /// the ground track extended by the (single side) mean swath width. Note this does not handle tracks that cross
     /// the antimeridian. Returns None if there is no track
     pub fn swath_bbox (&self)->Option<[f64;4]> {

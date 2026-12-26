@@ -4,8 +4,11 @@ version = "0.6.0"
 edition = "2024"
 
 [dependencies]
-anyhow = { workspace = true }
 kanal = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
+
+[dev-dependencies]
+odin_common = { workspace = true } # examples only
+anyhow = { workspace = true } # examples only

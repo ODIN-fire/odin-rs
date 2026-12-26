@@ -40,13 +40,12 @@ As of this time the strategic 3rd party crates used by `odin-rs` are:
 
 - server/client development: [Axum](https://docs.rs/axum/latest/axum/) and [Reqwest](https://docs.rs/reqwest/latest/reqwest/)
 - serialization/deserialization: [serde](https://serde.rs/)
-- geo-spatial processing: [GeoRust](https://georust.org/) - esp. [geo](https://docs.rs/geo/latest/geo/) and [gdal](https://docs.rs/gdal/latest/gdal/,
-  [nalgebra](https://nalgebra.org/))
+- geo-spatial processing: [gdal](https://docs.rs/gdal/latest/gdal/)
 - physical computation: [uom](https://docs.rs/uom/latest/uom/)
 - asynchronous programming: [Tokio](https://tokio.rs/)
 
 These are defined as workspace dependencies (in the `odin-rs` `Cargo.toml`) to make sure versions are compatible 
-across all `odin-rs` sub crates.
+across all `odin-rs` sub crates. ODIN should always support the latest versions of its strategic dependencies.
 
 
 The client code (browser scripts/modules) in `odin-rs` does not strictly follow the rule of using existing libraries. This code runs in many 
@@ -109,4 +108,3 @@ compatible units of measure (e.g. SI vs. Imperial). As a simple example, the cor
 
 Again we can use the Rust type system to our advantage. By means of using [uom](https://docs.rs/uom/latest/uom/) types (such as
 `Length` based on SI and `f64`), and/or by using the [*NewType* pattern](https://rust-unofficial.github.io/patterns/patterns/behavioural/newtype.html) and overloadable Rust [`std::ops`](https://doc.rust-lang.org/std/ops/index.html) traits we can add specific types that catch most potential errors at compile time without introducing runtime overhead.
-

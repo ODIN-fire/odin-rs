@@ -48,7 +48,7 @@ use crate::{
 /// configuration of Sentinel-2 snapshots (`sentinel2_snapshot.ron`)
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Sentinel2SnapshotConfig {
-    /// max width and height of snapshot areas [m]
+    /// max width and height of snapshot areas \[m\]
     pub max_size: f64,
 
     /// JPEG quality [1-100] of stored snapshot images
@@ -64,7 +64,7 @@ pub struct SnapshotHotspot {
     pub conf: u8,
     pub lon: f64,
     pub lat: f64,
-    /// footprint polygon in relative image coordinates [0,1] (origin is the top left corner)
+    /// footprint polygon in relative image coordinates \[0,1\] (origin is the top left corner)
     pub footprint: Vec<[f64;2]>,
 }
 
@@ -85,7 +85,7 @@ pub struct SnapshotInfo {
     #[serde(with="chrono::serde::ts_milliseconds")]
     pub captured: DateTime<Utc>,
 
-    /// requested area [west,south,east,north] (degrees)
+    /// requested area \[west,south,east,north\] (degrees)
     pub bbox: [f64;4],
 
     /// UTM coordinate system of the image
@@ -94,7 +94,7 @@ pub struct SnapshotInfo {
     pub geo_transform: [f64;6],
     pub width: usize,
     pub height: usize,
-    /// [lon,lat] (degrees) of the image corners: top left, top right, bottom right, bottom left
+    /// \[lon,lat\] (degrees) of the image corners: top left, top right, bottom right, bottom left
     pub corners: [[f64;2];4],
 
     /// the L1C products the image was created from
@@ -126,7 +126,7 @@ pub struct SnapshotGrid {
 }
 
 impl SnapshotGrid {
-    /// the grid of the UTM envelope of `bbox` [west,south,east,north] (degrees) in the zone of its center, snapped
+    /// the grid of the UTM envelope of `bbox` \[west,south,east,north\] (degrees) in the zone of its center, snapped
     /// outwards to multiples of `res` (which is the native pixel grid of Sentinel-2 tiles in this zone)
     pub fn for_bbox (bbox: &[f64;4], res: f64)->Result<Self> {
         let [w, s, e, n] = *bbox;
@@ -160,14 +160,14 @@ impl SnapshotGrid {
 
     pub fn geo_transform (&self)->[f64;6] { [self.west, self.res, 0.0, self.north, 0.0, -self.res] }
 
-    /// relative image coordinates [x,y] (origin top left) of a geographic position (degrees). Values are outside
-    /// of [0,1] for positions outside of the image
+    /// relative image coordinates \[x,y\] (origin top left) of a geographic position (degrees). Values are outside
+    /// of \[0,1\] for positions outside of the image
     pub fn relative_pos (&self, lon: f64, lat: f64)->Option<[f64;2]> {
         let p = geo_to_utm_zone( &GeoPoint::from_lon_lat_degrees( lon, lat), self.zone)?;
         Some( [ (p.easting - self.west) / self.width_m(), (self.north - p.northing) / self.height_m() ])
     }
 
-    /// [lon,lat] (degrees) of the image corners: top left, top right, bottom right, bottom left
+    /// \[lon,lat\] (degrees) of the image corners: top left, top right, bottom right, bottom left
     pub fn corners (&self)->[[f64;2];4] {
         let geo = |x: f64, y: f64| {
             let g = utm_to_geo( &UtmPoint { easting: x, northing: y, utm_zone: self.zone });

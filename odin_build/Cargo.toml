@@ -11,12 +11,10 @@ name = "odin_keygen"
 
 [dependencies]
 lazy_static = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 ron = { workspace = true }
 bytes = { workspace = true }
-rand = { workspace = true }
 
 toml = "0.9.5"
 cargo_toml = "0.22.3"

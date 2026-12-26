@@ -315,7 +315,7 @@ impl <I,A,H> OrbitalHotspotActor <I,A,H>
 #[derive(Debug)] pub struct ExecSnapshotAction(pub DynDataRefAction<HotspotActorData>);
 
 /// internal message from a retrieval task that returns the importer and the retrieved hotspots. The payload is a
-/// type erased [`RetrievalResult`] since actor message sets can't be generic over the importer type
+/// type erased `RetrievalResult` since actor message sets can't be generic over the importer type
 pub struct RetrievalDone(Box<dyn Any + Send>);
 impl std::fmt::Debug for RetrievalDone {
     fn fmt (&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result { write!( f, "RetrievalDone") }

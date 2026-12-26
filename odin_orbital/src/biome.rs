@@ -106,7 +106,7 @@ impl BiomeMap {
 
     pub fn path (&self)->&Path { &self.path }
 
-    /// read the biome grid for a geographic bbox [west,south,east,north] (degrees). Blocking call
+    /// read the biome grid for a geographic bbox \[west,south,east,north\] (degrees). Blocking call
     pub fn grid (&self, bbox: [f64;4])->Result<BiomeGrid> {
         let ds = Dataset::open( &self.path).map_err( |e| op_failed!("failed to open biome map {}: {e}", self.path.display()))?;
         let gt = ds.geo_transform()?;

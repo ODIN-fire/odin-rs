@@ -108,7 +108,7 @@ impl FilenameBuilder {
         self
     }
 
-    /// add a "<tag>_<value>" group (e.g. "epsg_4326"). The value is sanitized like [`push_str`](Self::push_str)
+    /// add a `"<tag>_<value>"` group (e.g. "epsg_4326"). The value is sanitized like [`push_str`](Self::push_str)
     pub fn push_tagged (mut self, tag: &str, value: &str)->Self {
         self = self.push_str( tag);
         self.buf.push('_');
@@ -152,14 +152,14 @@ impl FilenameBuilder {
         self.push_float_unit( len.get::<meter>(), decimals, "m")
     }
 
-    /// add grid or image dimensions as "<width>x<height>"
+    /// add grid or image dimensions as `"<width>x<height>"`
     pub fn push_dims (mut self, width: u32, height: u32)->Self {
         self.start_group();
         self.buf.push_str( &format!("{width}x{height}"));
         self
     }
 
-    /// add a (x,y) resolution pair as "<x>_<y>"
+    /// add a (x,y) resolution pair as `"<x>_<y>"`
     pub fn push_res (mut self, res_x: f64, res_y: f64, decimals: usize)->Self {
         self.start_group();
         push_fmt_float( &mut self.buf, res_x, decimals);
@@ -217,16 +217,16 @@ impl FilenameBuilder {
 
     //--- durations
 
-    /// add a duration as "<secs>s"
+    /// add a duration as `"<secs>s"`
     pub fn push_secs_duration (self, dur: Duration)->Self { self.push_unit_duration( dur.as_secs(), "s") }
 
-    /// add a duration as "<minutes>min" (truncated)
+    /// add a duration as `"<minutes>min"` (truncated)
     pub fn push_mins_duration (self, dur: Duration)->Self { self.push_unit_duration( dur.as_secs() / 60, "min") }
 
-    /// add a duration as "<hours>h" (truncated)
+    /// add a duration as `"<hours>h"` (truncated)
     pub fn push_hours_duration (self, dur: Duration)->Self { self.push_unit_duration( dur.as_secs() / 3600, "h") }
 
-    /// add a duration as "<days>d" (truncated)
+    /// add a duration as `"<days>d"` (truncated)
     pub fn push_days_duration (self, dur: Duration)->Self { self.push_unit_duration( dur.as_secs() / (24*3600), "d") }
 
     /// add a duration in the largest unit (d, h, min, s, ms) that represents it without loss, e.g. "90min" or "2h"
@@ -251,21 +251,21 @@ impl FilenameBuilder {
 
     //--- spatial
 
-    /// add a GeoRect as "<west>_<south>_<east>_<north>" (degrees)
+    /// add a GeoRect as `"<west>_<south>_<east>_<north>"` (degrees)
     pub fn push_geo_rect (mut self, rect: &GeoRect, decimals: usize)->Self {
         self.start_group();
         push_wsen( &mut self.buf, rect.west().degrees(), rect.south().degrees(), rect.east().degrees(), rect.north().degrees(), decimals);
         self
     }
 
-    /// add a BoundingBox as "<west>_<south>_<east>_<north>"
+    /// add a BoundingBox as `"<west>_<south>_<east>_<north>"`
     pub fn push_bbox (mut self, bbox: &BoundingBox<f64>, decimals: usize)->Self {
         self.start_group();
         push_wsen( &mut self.buf, bbox.west, bbox.south, bbox.east, bbox.north, decimals);
         self
     }
 
-    /// add a GeoPoint as "<lon>_<lat>" (degrees)
+    /// add a GeoPoint as `"<lon>_<lat>"` (degrees)
     pub fn push_geo_point (mut self, p: &GeoPoint, decimals: usize)->Self {
         self.start_group();
         push_fmt_float( &mut self.buf, p.longitude_degrees(), decimals);
@@ -274,21 +274,21 @@ impl FilenameBuilder {
         self
     }
 
-    /// add a spatial reference system as "epsg_<number>"
+    /// add a spatial reference system as `"epsg_<number>"`
     pub fn push_epsg (mut self, epsg: u32)->Self {
         self.start_group();
         self.buf.push_str( &format!("epsg_{epsg}"));
         self
     }
 
-    /// add a UTM zone as "utm_<zone><MGRS latitude band>", e.g. "utm_10S"
+    /// add a UTM zone as `"utm_<zone><MGRS latitude band>"`, e.g. "utm_10S"
     pub fn push_utm_zone (mut self, zone: &UtmZone)->Self {
         self.start_group();
         push_utm_zone( &mut self.buf, zone);
         self
     }
 
-    /// add a UtmRect as "utm_<zone><MGRS latitude band>_<west>_<south>_<east>_<north>" (meters), e.g. "utm_10S_550000_4180000_560000_4190000"
+    /// add a UtmRect as `"utm_<zone><MGRS latitude band>_<west>_<south>_<east>_<north>"` (meters), e.g. "utm_10S_550000_4180000_560000_4190000"
     pub fn push_utm_rect (mut self, rect: &UtmRect, decimals: usize)->Self {
         self.start_group();
         push_utm_zone( &mut self.buf, &rect.utm_zone);
@@ -515,7 +515,7 @@ impl<'a> FilenameParser<'a> {
         Ok( if grp == EMPTY_GROUP { Vec::new() } else { grp.split( LIST_SEPARATOR).collect() })
     }
 
-    /// value of a "<tag>_<value>" group (see [`FilenameBuilder::push_tagged`])
+    /// value of a `"<tag>_<value>"` group (see [`FilenameBuilder::push_tagged`])
     pub fn tagged (&self, idx: usize, tag: &str)->FilenameParseResult<&'a str> {
         let grp = self.group( idx)?;
         grp.strip_prefix( tag).and_then( |s| s.strip_prefix('_')).filter( |s| !s.is_empty())
@@ -546,14 +546,14 @@ impl<'a> FilenameParser<'a> {
         Ok( Length::new::<meter>( self.float_unit( idx, "m")?) )
     }
 
-    /// "<width>x<height>" dimensions
+    /// `"<width>x<height>"` dimensions
     pub fn dims (&self, idx: usize)->FilenameParseResult<(u32,u32)> {
         let grp = self.group( idx)?;
         let (w,h) = grp.split_once('x').ok_or_else( || self.err( idx, "not a '<width>x<height>' group"))?;
         Ok( (self.parse_num( idx, w, "width")?, self.parse_num( idx, h, "height")?) )
     }
 
-    /// "<x>_<y>" resolution pair
+    /// `"<x>_<y>"` resolution pair
     pub fn res (&self, idx: usize)->FilenameParseResult<(f64,f64)> {
         let v = self.floats::<2>( idx, self.group( idx)?, "resolution")?;
         Ok( (v[0], v[1]) )
@@ -624,22 +624,22 @@ impl<'a> FilenameParser<'a> {
 
     //--- durations
 
-    /// "<secs>s" duration
+    /// `"<secs>s"` duration
     pub fn secs_duration (&self, idx: usize)->FilenameParseResult<Duration> {
         Ok( Duration::from_secs( self.unit_duration( idx, "s")?))
     }
 
-    /// "<minutes>min" duration
+    /// `"<minutes>min"` duration
     pub fn mins_duration (&self, idx: usize)->FilenameParseResult<Duration> {
         Ok( Duration::from_secs( self.unit_duration( idx, "min")? * 60))
     }
 
-    /// "<hours>h" duration
+    /// `"<hours>h"` duration
     pub fn hours_duration (&self, idx: usize)->FilenameParseResult<Duration> {
         Ok( Duration::from_secs( self.unit_duration( idx, "h")? * 3600))
     }
 
-    /// "<days>d" duration
+    /// `"<days>d"` duration
     pub fn days_duration (&self, idx: usize)->FilenameParseResult<Duration> {
         Ok( Duration::from_secs( self.unit_duration( idx, "d")? * 24*3600))
     }
@@ -664,7 +664,7 @@ impl<'a> FilenameParser<'a> {
 
     //--- spatial
 
-    /// "<west>_<south>_<east>_<north>" GeoRect (degrees)
+    /// `"<west>_<south>_<east>_<north>"` GeoRect (degrees)
     pub fn geo_rect (&self, idx: usize)->FilenameParseResult<GeoRect> {
         let [west,south,east,north] = self.floats::<4>( idx, self.group( idx)?, "GeoRect")?;
 
@@ -676,13 +676,13 @@ impl<'a> FilenameParser<'a> {
         Ok( GeoRect::from_wsen_degrees( west, south, east, north) )
     }
 
-    /// "<west>_<south>_<east>_<north>" BoundingBox (any units)
+    /// `"<west>_<south>_<east>_<north>"` BoundingBox (any units)
     pub fn bbox (&self, idx: usize)->FilenameParseResult<BoundingBox<f64>> {
         let [west,south,east,north] = self.floats::<4>( idx, self.group( idx)?, "BoundingBox")?;
         Ok( BoundingBox { west, south, east, north } )
     }
 
-    /// "<lon>_<lat>" GeoPoint (degrees)
+    /// `"<lon>_<lat>"` GeoPoint (degrees)
     pub fn geo_point (&self, idx: usize)->FilenameParseResult<GeoPoint> {
         let [lon,lat] = self.floats::<2>( idx, self.group( idx)?, "GeoPoint")?;
 
@@ -692,19 +692,19 @@ impl<'a> FilenameParser<'a> {
         Ok( GeoPoint::from_lon_lat_degrees( lon, lat) )
     }
 
-    /// "epsg_<number>" spatial reference system
+    /// `"epsg_<number>"` spatial reference system
     pub fn epsg (&self, idx: usize)->FilenameParseResult<u32> {
         let epsg: u32 = self.parse_num( idx, self.tagged( idx, "epsg")?, "EPSG number")?;
         if epsg < 1024 || epsg > 32766 { return Err( self.err( idx, "EPSG number out of range")) }
         Ok( epsg )
     }
 
-    /// "utm_<zone><MGRS latitude band>" UTM zone
+    /// `"utm_<zone><MGRS latitude band>"` UTM zone
     pub fn utm_zone (&self, idx: usize)->FilenameParseResult<UtmZone> {
         self.parse_utm_zone( idx, self.tagged( idx, "utm")?)
     }
 
-    /// "utm_<zone><MGRS latitude band>_<west>_<south>_<east>_<north>" UtmRect (meters)
+    /// `"utm_<zone><MGRS latitude band>_<west>_<south>_<east>_<north>"` UtmRect (meters)
     pub fn utm_rect (&self, idx: usize)->FilenameParseResult<UtmRect> {
         let s = self.tagged( idx, "utm")?;
         let (zone, wsen) = s.split_once('_').ok_or_else( || self.err( idx, "no UtmRect bounds"))?;

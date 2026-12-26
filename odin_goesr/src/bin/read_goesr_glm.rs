@@ -28,15 +28,15 @@ use odin_goesr::glm::{read_glm_file, FedGrid, save_u8_png, DEFAULT_FED_CELL_DEG,
 #[derive(Parser, Debug)]
 #[command(version, about = "read GOES-R GLM-L2-LCFA files and compute flash extent density")]
 struct Args {
-    /// bounding box as west,south,east,north [deg] (default is CONUS)
+    /// bounding box as west,south,east,north (deg) (default is CONUS)
     #[arg(long, default_value = "-128.0,22.0,-64.0,52.0", allow_hyphen_values = true)]
     bbox: String,
 
-    /// FED grid cell size [deg]
+    /// FED grid cell size (deg)
     #[arg(long, default_value_t = DEFAULT_FED_CELL_DEG)]
     cell_deg: f64,
 
-    /// GLM pixel size at nadir [km]
+    /// GLM pixel size at nadir (km)
     #[arg(long, default_value_t = GLM_NADIR_PIXEL_KM)]
     nadir_km: f64,
 
@@ -56,7 +56,7 @@ struct Args {
     #[arg(long)]
     png: Option<PathBuf>,
 
-    /// Gaussian smoothing sigma [km] for PNG output (0: no smoothing)
+    /// Gaussian smoothing sigma (km) for PNG output (0: no smoothing)
     #[arg(long, default_value_t = DEFAULT_FED_SMOOTH_KM)]
     smooth_km: f64,
 

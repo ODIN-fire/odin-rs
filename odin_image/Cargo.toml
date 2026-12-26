@@ -15,7 +15,6 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 trait-set = { workspace = true }
 flate2 = { workspace = true }
-miniz_oxide = { workspace = true }
 memchr = { workspace = true }
 image = { workspace = true }
 bit-set = { workspace = true }

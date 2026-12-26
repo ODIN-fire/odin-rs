@@ -15,7 +15,7 @@
 
 //! image annotations (e.g. to collect training data for AI models). Annotations of an image are stored alongside the
 //! image as `<img-basename>.txt` (label rectangles in YOLO format) and `<img-basename>.yaml` (free form attributes).
-//! Label rectangles use relative image coordinates in [0,1] with the origin at the top left image corner, which is
+//! Label rectangles use relative image coordinates in `[0,1]` with the origin at the top left image corner, which is
 //! also what clients use (see `LabeledImg` in `odin_server/assets/ui_windows.js`)
 
 use std::path::{Path,PathBuf};
@@ -24,7 +24,7 @@ use serde::{Serialize,Deserialize};
 pub const LABELS_EXT: &str = "txt";
 pub const ATTRIBUTES_EXT: &str = "yaml";
 
-/// max size of attribute text [bytes] we accept from clients
+/// max size of attribute text (bytes) we accept from clients
 pub const MAX_ATTRIBUTES_LEN: usize = 64 * 1024;
 
 /// the (labels,attributes) file paths of an image
@@ -54,7 +54,7 @@ pub fn annotation_stamp (image_path: &Path)->u64 {
     file_stamp( &labels).max( file_stamp( &attrs))
 }
 
-/// a label rectangle with relative image coordinates in [0,1] (origin is the top left corner) as used by clients
+/// a label rectangle with relative image coordinates in `[0,1]` (origin is the top left corner) as used by clients
 #[derive(Deserialize,Serialize,Debug,Clone,PartialEq)]
 pub struct LabelRect {
     pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,

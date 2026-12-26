@@ -35,11 +35,20 @@ is not acceptable. Report the offending path/value in the message, and check con
 
 ### general
 
-- External dependencies (crates) used by more than one odin crate are declared (with version and common features)
-  in the `[workspace.dependencies]` section of the workspace `Cargo.toml`, and dependent crates reference them as
-  `<dep> = { workspace = true }` (adding crate specific `features` there if needed). This avoids linking different
-  versions of the same dependency. Before adding a dependency, check if the workspace already has it (or an
-  alternative).
+- External dependencies (crates) fall into three tiers (see also `odin_book/src/design_principles.md`):
+  (a) shared 1st tier (strategic) dependencies such as gdal, tokio, axum, reqwest, uom and serde. ODIN always has to be
+  compatible with the latest versions of these crates.
+  (b) shared 2nd tier dependencies, i.e. crates used by more than one odin crate (or anticipated to become shared).
+  ODIN should strive to use their latest versions.
+  (c) local dependencies that are only used by a single odin crate. These can be kept in the respective crate's
+  `Cargo.toml`.
+- Tier (a) and (b) dependencies are declared (with version and common features) in the `[workspace.dependencies]`
+  section of the workspace `Cargo.toml`, and dependent crates reference them as `<dep> = { workspace = true }`
+  (adding crate specific `features` there if needed). This avoids linking different versions of the same dependency.
+  Before adding a dependency, check if the workspace already has it (or an alternative).
+- Version conflict workarounds for tier (a) and (b) dependencies (e.g. using the github source of `gdal` instead of
+  its crates.io release) are only acceptable temporarily. They have to be pinned to a specific commit (`rev = ".."`),
+  since `Cargo.lock` is not checked in, and need a comment explaining when they can be reverted.
 - Config fields with the same purpose in different configs use the same name and type.
 - Helpers shared between modules of a crate go into its `lib.rs`, cross-crate helpers into the lowest common crate
   (odin_common, odin_gdal, odin_server).

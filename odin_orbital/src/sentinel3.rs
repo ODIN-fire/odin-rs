@@ -82,7 +82,7 @@ fn product_creation (name: &str)->&str {
 }
 
 /// get the granules of a product type and timeliness that overlap with `overpass` (in time) and intersect with `bbox`
-/// [west,south,east,north] (or the overpass swath bounding box if not set). If there are several versions of the same
+/// \[west,south,east,north\] (or the overpass swath bounding box if not set). If there are several versions of the same
 /// granule (same sensing start) we only keep the latest one. Result is ordered by sensing start time
 pub async fn get_overpass_granules (cdse: &CdseClient, overpass: &Overpass, product_type: &str, timeliness: Timeliness,
                                     bbox: Option<[f64;4]>)->Result<Vec<CdseProduct>>
@@ -91,8 +91,8 @@ pub async fn get_overpass_granules (cdse: &CdseClient, overpass: &Overpass, prod
     get_granules( cdse, overpass.sat_id, product_type, timeliness, overpass.start, overpass.end, &bbox).await
 }
 
-/// get the granules of a satellite, product type and timeliness that overlap with the time interval [start,end] and
-/// intersect with `bbox` [west,south,east,north]. If there are several versions of the same granule (same sensing
+/// get the granules of a satellite, product type and timeliness that overlap with the time interval \[start,end\] and
+/// intersect with `bbox` \[west,south,east,north\]. If there are several versions of the same granule (same sensing
 /// start) we only keep the latest one. Result is ordered by sensing start time
 pub async fn get_granules (cdse: &CdseClient, sat_id: u32, product_type: &str, timeliness: Timeliness,
                            start: DateTime<Utc>, end: DateTime<Utc>, bbox: &[f64;4])->Result<Vec<CdseProduct>>
@@ -112,7 +112,7 @@ pub async fn get_granules (cdse: &CdseClient, sat_id: u32, product_type: &str, t
     Ok( granules.into_values().collect())
 }
 
-/// do the (sorted) `granules` cover the time interval [start,end] without gaps larger than `max_gap`
+/// do the (sorted) `granules` cover the time interval \[start,end\] without gaps larger than `max_gap`
 pub fn granules_cover (granules: &[CdseProduct], start: DateTime<Utc>, end: DateTime<Utc>, max_gap: TimeDelta)->bool {
     let mut t = start;
     for g in granules {

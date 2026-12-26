@@ -701,7 +701,7 @@ pub struct DeltaEdgeClient {
 }
 
 impl DeltaEdgeClient {
-    /// `server_url` is the delta edge server base url including its name (e.g. "http://edge.local:9010/s2_hotspots")
+    /// `server_url` is the delta edge server base url including its name (e.g. `"http://edge.local:9010/s2_hotspots"`)
     pub fn new (client: reqwest::Client, server_url: &str, product: &str)->Self {
         let product_url = format!("{}/{}", server_url.trim_end_matches('/'), product);
         DeltaEdgeClient { client, product_url, api_key: None, epoch: None, seq: None }

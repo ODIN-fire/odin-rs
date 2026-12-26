@@ -278,7 +278,7 @@ impl Sentinel2Snapshots {
 pub struct CaptureRequest {
     /// the (cache) filename of the overpass
     pub overpass: String,
-    /// [west,south,east,north] (degrees)
+    /// \[west,south,east,north\] (degrees)
     pub bbox: [f64;4],
     /// existing dataset path (relative to the snapshot dir)
     pub path: String,

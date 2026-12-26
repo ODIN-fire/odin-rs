@@ -87,7 +87,7 @@ pub fn pending_partition_update (overpass: &Overpass, next_update: Option<DateTi
 /// config for importing hotspots from a delta edge server
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct EdgeHotspotConfig {
-    /// base url of the edge server including its name, e.g. "http://edge.local:9010/s2_hotspots"
+    /// base url of the edge server including its name, e.g. <http://edge.local:9010/s2_hotspots>
     pub url: String,
 
     /// product name (default is `<sat-name>-hotspots`)

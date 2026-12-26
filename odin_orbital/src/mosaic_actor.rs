@@ -52,7 +52,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct OrbitalMosaicConfig {
-    /// optional area of interest [west,south,east,north] in degrees - if not set we import the whole overpass
+    /// optional area of interest \[west,south,east,north\] in degrees - if not set we import the whole overpass
     pub bbox: Option<[f64;4]>,
 
     /// delay after overpass end until we start polling for tiles

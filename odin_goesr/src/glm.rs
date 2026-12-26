@@ -56,16 +56,16 @@ use odin_gdal::{
 
 use crate::{Result, misc_error, parse_goesr_dtg};
 
-/// GLM pixel size at nadir [km]
+/// GLM pixel size at nadir \[km\]
 pub const GLM_NADIR_PIXEL_KM: f64 = 8.0;
 
 /// ratio of max (edge of field of view) and nadir GLM pixel size (~14km / 8km)
 pub const GLM_MAX_PIXEL_RATIO: f64 = 1.75;
 
-/// default FED grid cell size [deg] (~2km in latitude, comparable to the 2km ABI fixed grid used by NOAA)
+/// default FED grid cell size \[deg\] (~2km in latitude, comparable to the 2km ABI fixed grid used by NOAA)
 pub const DEFAULT_FED_CELL_DEG: f64 = 0.02;
 
-/// default Gaussian smoothing sigma [km] of published FED frames
+/// default Gaussian smoothing sigma \[km\] of published FED frames
 pub const DEFAULT_FED_SMOOTH_KM: f64 = 2.5;
 
 const KM_PER_DEG: f64 = 111.195;
@@ -302,7 +302,7 @@ fn secs_to_delta (secs: f64)->TimeDelta {
 
 /* #region flash extent density ************************************************************************************/
 
-/// side length [km] of the (square) approximation of a GLM pixel footprint at the given location. The GLM pixel size
+/// side length \[km\] of the (square) approximation of a GLM pixel footprint at the given location. The GLM pixel size
 /// grows from 8km at nadir to ~14km at the edge of the field of view. We scale the nadir size with the slant range
 /// and use the geometric mean of the foreshortened (radial) and unaffected (tangential) pixel dimensions. Since the
 /// GLM focal plane uses a variable pixel pitch (to limit the ground pixel size) we cap the result at 14/8 of the
@@ -631,14 +631,14 @@ pub struct GoesrGlmActorConfig {
     #[serde(deserialize_with="deserialize_duration")]
     pub fed_window: Duration,
 
-    /// FED grid cell size [deg]
+    /// FED grid cell size \[deg\]
     pub fed_cell_deg: f64,
 
-    /// GLM pixel size at nadir [km] for event footprints
+    /// GLM pixel size at nadir \[km\] for event footprints
     #[serde(default="default_nadir_pixel_km")]
     pub nadir_pixel_km: f64,
 
-    /// Gaussian smoothing (sigma) [km] of published FED frames to avoid blocky GLM pixel footprints (0: no smoothing)
+    /// Gaussian smoothing (sigma) \[km\] of published FED frames to avoid blocky GLM pixel footprints (0: no smoothing)
     #[serde(default="default_fed_smooth_km")]
     pub fed_smooth_km: f64,
 

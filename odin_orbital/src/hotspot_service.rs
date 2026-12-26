@@ -14,9 +14,9 @@
 
 #![allow(unused)]
 
-//! micro service for hotspots of orbital satellites (as imported by [`OrbitalHotspotActor`]s). This service requires
+//! micro service for hotspots of orbital satellites (as imported by [`crate::hotspot_actor::OrbitalHotspotActor`]s). This service requires
 //! the [`crate::overpass_service::OrbitalOverpassService`], which provides the `odin_orbital.js` module, the satellite
-//! list and the overpasses the hotspots refer to (use [`crate::actor::OrbitalActors::add_services`] to add both).
+//! list and the overpasses the hotspots refer to (use [`crate::hotspot_actor::OrbitalActors::add_services`] to add both).
 //!
 //! Websocket messages: "hotspots" (collapsed hotspot lists - clients retrieve the full lists through `orbital-data/`)
 

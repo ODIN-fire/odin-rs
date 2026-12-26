@@ -9,7 +9,6 @@ edition = "2024"
 # our ODIN crates
 odin_build = { workspace = true }
 odin_common = { workspace = true }
-odin_server = { workspace = true }
 
 lazy_static = { workspace = true }
 clap = { workspace = true }

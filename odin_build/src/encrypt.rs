@@ -36,7 +36,7 @@ pub const RECIPIENTS_ENV: &str = "ODIN_ENCRYPT_RECIPIENTS";
 pub const IDENTITY_ENV: &str = "ODIN_IDENTITY";
 
 /// max number of pass-phrase prompts
-const MAX_PROMPTS: usize = 3;
+pub const MAX_PROMPTS: usize = 3;
 
 /// header of age files (identity files that are pass-phrase protected are age files)
 const AGE_HEADER: &[u8] = b"age-encryption.org/v1";
