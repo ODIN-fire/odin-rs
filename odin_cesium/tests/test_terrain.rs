@@ -24,7 +24,14 @@ use odin_cesium::terrain::*;
 const N: usize = 1200;          // pixels per source tile
 const RES: f64 = 1.0 / 1200.0;  // 3 arcsec
 const SRC_NODATA: f32 = -999999.0;
-const GEOID_PATH: &str = "/opt/homebrew/share/proj/us_nga_egm08_25.tif";
+const GEOID_FILE: &str = "us_nga_egm08_25.tif"; // ~80MB, too large for resources/ - test is skipped if not installed
+
+/// look up the EGM2008 geoid grid in the PROJ data dir ($PROJ_DATA or the standard homebrew and Linux package locations)
+fn geoid_path ()->Option<PathBuf> {
+    let dirs = std::env::var("PROJ_DATA").ok().into_iter()
+        .chain( ["/opt/homebrew/share/proj", "/usr/local/share/proj", "/usr/share/proj"].iter().map( |s| s.to_string()));
+    dirs.map( |d| PathBuf::from(d).join( GEOID_FILE)).find( |p| p.is_file())
+}
 
 struct TestDir(PathBuf);
 impl TestDir {
@@ -181,8 +188,8 @@ fn test_terrain_tiles () {
 
 #[test]
 fn test_geoid () {
-    if !Path::new( GEOID_PATH).is_file() { println!("no {GEOID_PATH}, skipping"); return }
-    let g = GeoidGrid::load( Path::new( GEOID_PATH), 1.0/12.0).unwrap();
+    let Some(geoid_path) = geoid_path() else { println!("no {GEOID_FILE} in PROJ data dirs, skipping"); return };
+    let g = GeoidGrid::load( &geoid_path, 1.0/12.0).unwrap();
     // gdallocationinfo -wgs84 -valonly us_nga_egm08_25.tif -122.4 37.8  -> -32.1386
     let n = g.undulation( -122.4, 37.8);
     assert!( (n + 32.14).abs() < 0.1, "undulation {n}");
@@ -191,7 +198,7 @@ fn test_geoid () {
 
     let td = TestDir::new("geoid");
     let vrt = create_vrt( &td.0);
-    let tiles = TerrainTiles::new( &config( &td.0, &vrt, Some(GEOID_PATH))).unwrap();
+    let tiles = TerrainTiles::new( &config( &td.0, &vrt, geoid_path.to_str())).unwrap();
     let r = TileRange::for_bounds( 12, -122.41, 37.79, -122.40, 37.80).unwrap();
     let (hs, _) = decode( &tiles.get_tile( 12, r.x0, r.y0).unwrap());
     let (west, _, _, north) = tile_bounds( 12, r.x0, r.y0);

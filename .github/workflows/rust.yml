@@ -12,6 +12,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   # Limit parallel rustc/linker jobs to prevent OOM kills on 7 GB runners
   CARGO_BUILD_JOBS: 2
+  # override the build.rustflags of .cargo/config.toml: "-Ctarget-cpu=native" artifacts restored from the cache by a
+  # runner with a different CPU (hosted runners vary) abort with SIGILL (in rustc when loading proc-macros, or in test
+  # binaries), and "-g" would add debug info despite the CARGO_PROFILE_*_DEBUG settings above (disk space)
+  RUSTFLAGS: "--cfg tokio_unstable -D warnings"
 
 jobs:
   build:
