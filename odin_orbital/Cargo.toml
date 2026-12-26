@@ -45,7 +45,6 @@ rkyv = { workspace = true }
 
 satkit = "0.25"
 numeris = "0.7"
-static_init = { workspace = true }
 
 kml = "0.14"
 

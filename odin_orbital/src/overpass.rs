@@ -354,6 +354,7 @@ impl <T: TleStore> OverpassCalculator<T> {
     /// This is the main reason why we have an OverpassCalculator
     /// Note this might include overpasses with start/end times that are outside the provided interval as we always want to check full orbits
     pub async fn get_overpasses (&mut self, t_start: Instant, dur: Duration, max_overpasses: usize) -> Result<Vec<Overpass>> {
+        crate::init_orbital_data_async().await?; // don't block an async worker with a (first time) satkit data download
         let sat_id = self.sat_info.sat_id;
         let max_scan_angle = self.sat_info.max_scan_angle;
         let oc = &self.oc;

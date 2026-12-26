@@ -22,7 +22,7 @@ use std::fs::File;
 use std::cell::Cell;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use warp::Filter;
+use axum::{extract::Request, middleware::{self, Next}, response::Response};
 use odin_common::define_cli;
 
 
@@ -60,14 +60,24 @@ async fn main() {
         println!("terminate with Ctrl-C ..");
 
         let aso = Arc::new(Mutex::new(srv));
+        let mut app = routes::gps_route(aso);
         if ARGS.verbose {
             println!("verbose logging enabled");
-            let log = warp::log::custom(|info| {  println!("{} {} -> {}", info.method(), info.path(), info.status()) });
-            warp::serve( routes::gps_route(aso).with(log) ).run(socket_addr).await
-          } else {
-            warp::serve( routes::gps_route(aso)).run(socket_addr).await
-          }
+            app = app.layer( middleware::from_fn( log_request));
+        }
+
+        match tokio::net::TcpListener::bind( socket_addr).await {
+            Ok(listener) => if let Err(e) = axum::serve( listener, app).await { eprintln!("server failed: {e}") }
+            Err(e) => eprintln!("cannot bind to {socket_addr}: {e}")
+        }
     }
+}
+
+async fn log_request (req: Request, next: Next)->Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let res = next.run( req).await;
+    println!("{} {} -> {}", method, path, res.status());
+    res
 }
 
 fn create_server_opts() -> SrvOpts {

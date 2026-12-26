@@ -68,7 +68,8 @@ fn test_json_color_map () {
         { "color": "#e6e640", "code": "106", "descr": "GR6﹕grass 1-2' ▒ ⛆" },
         { "color": "#ffffff", "code": "-9999", "descr": "Fill-NoData" }
     ]"##;
-    let path = std::path::PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( "test_cmap.json");
+    let tmp = odin_build::TestDir::new( "lf_cmap");
+    let path = tmp.join( "test_cmap.json");
     std::fs::write( &path, json).unwrap();
 
     let entries = read_lf_cmap( &path).unwrap(); // selected by file extension

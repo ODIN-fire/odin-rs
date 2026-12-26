@@ -65,6 +65,8 @@ pub struct OrbitInfo {
 impl OrbitInfo {
 
     pub fn new (sat_id: u32, step_dur: Duration, tle: TLE)->Result<Self> {
+        crate::init_orbital_data()?; // satkit needs its data files for frame transformations
+
         let mut dist_stats = MinMaxAvg::new();
         let mut asc_node  = OrbitNode{ t: f64::NAN, longitude_deg: 0.0};
         let mut desc_node = OrbitNode{ t: f64::NAN, longitude_deg: 0.0};

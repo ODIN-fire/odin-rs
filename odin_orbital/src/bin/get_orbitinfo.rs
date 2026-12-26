@@ -21,7 +21,7 @@ use chrono::{DateTime,Utc};
 use satkit;
 use odin_common::{datetime::{parse_optional_datetime_or,utc_now}, define_cli};
 use odin_orbital::{
-    init_orbital_data, instant_from_datetime, load_config, 
+    instant_from_datetime, load_config, 
     OrbitInfo, OrbitalSatelliteInfo, TleStore,
     tle_store::{SpaceTrackConfig,SpaceTrackTleStore}, errors::OdinOrbitalError, 
 };
@@ -37,7 +37,6 @@ async fn main() -> Result<()> {
     odin_build::set_bin_context!();
 
     let dir = pkg_cache_dir!();
-    init_orbital_data();
 
     let config: SpaceTrackConfig = load_config("spacetrack.ron")?;
     let sat_info: Arc<OrbitalSatelliteInfo> = Arc::new( load_config( &ARGS.sat_info)?);

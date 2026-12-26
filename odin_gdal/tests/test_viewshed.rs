@@ -88,10 +88,10 @@ fn test_viewshed_geojson () {
     let (x, y) = cell_center( 30, 50);
     let params = ViewshedParams { observer_height: 10.0, max_distance: 0.0, simplify: 0.0, ..Default::default() }; // exact cell boundaries
 
-    let path = std::env::temp_dir().join("odin_gdal_test_viewshed.geojson");
+    let tmp = odin_build::TestDir::new( "viewshed");
+    let path = tmp.join( "viewshed.geojson");
     let n = write_viewshed_geojson( &dem, x, y, &params, r#"{"id":"test"}"#, &path).unwrap();
     let json: serde_json::Value = serde_json::from_reader( std::fs::File::open( &path).unwrap()).unwrap();
-    let _ = std::fs::remove_file( &path);
 
     assert_eq!( n, 1); // everything west of the wall (including the wall)
     let feature = &json["features"][0];

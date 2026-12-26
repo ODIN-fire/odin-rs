@@ -69,6 +69,20 @@ and has the additional benefit that tests can only use the public API of the cra
 examples of how to use it. Tests that require optional crate features should be gated with `#[cfg(feature="..")]`
 (either for the whole file or for a module/function within it).
 
+Tests must not reach into the living `ODIN_ROOT` tree of the developer (configs, data, cache), or into any other
+location outside of the repository. They have to run on a fresh checkout without an `ODIN_ROOT` (e.g. in the GitHub CI)
+and must not modify or depend on local data:
+
+- test data that is too complex to be created by the test itself goes into `<crate>/resources/`
+- tests that only need a directory to store files use a `odin_build::TestDir`, which creates a uniquely named
+  temporary directory that is removed (with all its contents) when the `TestDir` is dropped, also if the test fails
+- tests for which storing files below `ODIN_ROOT` is part of the tested functionality (e.g. cached data products) use a
+  `odin_build::TestRoot`, which sets `ODIN_ROOT` to a temporary directory that is removed when the last `TestRoot` of
+  the test binary is dropped. It has to be created at the start of the test, before anything accesses `ODIN_ROOT` dirs
+- tests don't write into the source tree, and use unique file names (tests of the same binary run concurrently)
+
+Tests should only assert values they define themselves - configs shipped in the crate are only parse-checked.
+
 
 ### data file name pattern
 

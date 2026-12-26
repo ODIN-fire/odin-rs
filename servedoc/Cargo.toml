@@ -7,6 +7,7 @@ edition = "2024"
 lazy_static = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
-warp = "0.3.7"
+axum = { workspace = true }
+tower-http = { workspace = true }
 
 odin_common = { workspace = true }

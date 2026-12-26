@@ -181,6 +181,11 @@ pub fn get_network_stats ()->String {
 extern "C" fn _initialize_gdal() {
     gdal::config::set_error_handler(no_error_output);
 
+    // initialize libhdf5 and look up H5Eset_auto2 while we are still single threaded. HDF5 library initialization is
+    // not thread safe, i.e. doing this on first use races with the first HDF5 call of the GDAL netCDF driver in other
+    // threads (observed as SIGSEGV in H5D_init)
+    std::sync::LazyLock::force( &H5E_SET_AUTO);
+
     // gdal.ron is optional, but if there is one it has to be valid. Panics would abort the process (we are not in main yet)
     let res = std::panic::catch_unwind( || load_config::<GdalConfig>( "gdal.ron"));
     match res {
@@ -1818,10 +1823,10 @@ pub fn copy_proj (src_ds: &Dataset, tgt_ds: &mut Dataset)->Result<()> {
 type H5EsetAuto2Fn = unsafe extern "C" fn(i64, *const c_void, *mut c_void) -> i32;
 type H5openFn = unsafe extern "C" fn() -> i32;
 
-/// the one-time looked up `libhdf5` `H5Eset_auto2()` function, wrapped into a Mutex since HDF5 might not be built
-/// threadsafe (concurrent first calls from different threads race in the HDF5 library initialization and abort).
-/// To keep the init race window small we also initialize the library (`H5open()`) as part of the lookup, which is
-/// executed only once. Since the functions are resolved from the symbols of already loaded libraries (RTLD_DEFAULT)
+/// the one-time looked up `libhdf5` `H5Eset_auto2()` function, wrapped into a Mutex to serialize our own calls.
+/// The lookup also initializes the library (`H5open()`) since HDF5 library initialization is not thread safe - it is
+/// forced from the crate initializer (before `main`, i.e. single threaded) so that it can't race with the first
+/// HDF5 call of the GDAL netCDF driver in another thread (or with concurrent first silencing calls). Since the functions are resolved from the symbols of already loaded libraries (RTLD_DEFAULT)
 /// this is `None` if libhdf5 is not linked or only loaded with RTLD_LOCAL (e.g. GDAL netCDF driver plugins), in which
 /// case silencing is a no-op
 #[cfg(unix)]

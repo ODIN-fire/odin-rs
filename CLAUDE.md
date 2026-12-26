@@ -54,6 +54,11 @@ is not acceptable. Report the offending path/value in the message, and check con
   (odin_common, odin_gdal, odin_server).
 - Tests go into `<crate>/tests/`, never into inline `#[cfg(test)]` modules. Tests only assert values they define
   themselves - shipped config files are only parse-checked.
+- Don't write tests that reach into the living ODIN_ROOT tree (or anywhere else outside the repository) - they have to
+  pass on a fresh checkout without ODIN_ROOT (GitHub CI). Complex test data goes into `<crate>/resources/`. Tests only
+  write into temp dirs they clean up: `odin_build::TestDir` if they just need a directory, `odin_build::TestRoot` (a
+  temporary ODIN_ROOT) if storing files below ODIN_ROOT is part of the tested functionality. Use unique file names,
+  tests of the same binary run concurrently (see the "tests" section of `odin_book/src/conventions.md`).
 - New files get an Apache 2.0 license header with the copyright of their author. Don't copy the NASA header of older
   files into new files (see CLAUDE.local.md for the exact header of the respective developer).
 - Don't rename or move persistent data (files below `$ODIN_ROOT/data`) as part of a code change - point it out instead.

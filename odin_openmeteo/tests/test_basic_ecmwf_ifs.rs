@@ -53,11 +53,15 @@ fn test_gridding_aus ()->Result<()> {
     let start_date = Utc::now();
     let end_date = start_date + hours(6);
 
-    let paths = convert::wn_path_to_hrrr::<_,_,BasicData>( &region, &model_name, &bbox, "resources/aus-basic-ecmwf_ifs.json", "../../cache/odin_openmeteo")?;
+    let tgt_dir = std::env::temp_dir().join( format!("odin_test_openmeteo_{}", std::process::id()));
+    fs::create_dir_all( &tgt_dir)?;
+
+    let paths = convert::wn_path_to_hrrr::<_,_,BasicData>( &region, &model_name, &bbox, "resources/aus-basic-ecmwf_ifs.json", &tgt_dir)?;
     for path in &paths {
         println!("wrote {:?}", path);
-        fs::remove_file( path.as_ref())?;
+        assert!( path.starts_with( &tgt_dir) && path.is_file());
     }
+    fs::remove_dir_all( &tgt_dir)?;
 
     Ok(())
 }

@@ -23,12 +23,13 @@ use tokio;
 use ron;
 use anyhow::{Result};
 
-use odin_build;
+use odin_build::{self, TestDir, TestRoot};
 use odin_gdal::{geods::{GeoDs, GeoDsSrs},geods_srv::run_server};
 
 /// run with "cargo test --test test_geods test_file -- --nocapture"
 #[tokio::test]
 async fn test_file ()->Result<()> {
+    let _root = TestRoot::new(); // GeoDs caches cropped/resampled files in ODIN_ROOT/cache/odin_gdal
     println!("== running file-system GeoDsSource tests");
     let geo_src: GeoDs = odin_build::load_config_path( "resources/SFBay_file.ron")?;
     Ok( run_client( geo_src).await? )
@@ -37,6 +38,7 @@ async fn test_file ()->Result<()> {
 
 #[tokio::test]
 async fn test_server ()->Result<()> {
+    let _root = TestRoot::new();
     println!("== running server based GeoDsSource tests");
     let geo_src: GeoDs = odin_build::load_config_path( "resources/SFBay_server.ron")?;
 
@@ -85,10 +87,8 @@ async fn run_client (geo_src: GeoDs)->Result<()> {
         north: 37.208684
     };
 
-    let path = Path::new("test_grid.tif").to_path_buf();
-    if path.is_file() {
-        std::fs::remove_file( &path)?;
-    }
+    let tmp = TestDir::new( "geods");
+    let path = tmp.join( "test_grid.tif");
     geo_src.get_res_file( "slope", &bbox, srs, 0.01, 0.01, Some(-9999.0), odin_gdal::geods::GeoDsImgType::TIF, &path).await?;
     assert!( path.is_file());
 

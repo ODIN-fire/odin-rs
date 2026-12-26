@@ -33,7 +33,6 @@ define_cli! { ARGS [about="monitor overpasses and hotspots for given satellite"]
 
 run_actor_system!( actor_system => {
     let cache_dir = pkg_cache_dir!();
-    init_orbital_data();
     let sat_info: Arc<OrbitalSatelliteInfo> =  Arc::new( load_config( &ARGS.sat_info)?);
     let region: Arc<GeoPolygon> = Arc::new( load_region_config( &ARGS.region)?);
 

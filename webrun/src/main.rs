@@ -12,9 +12,9 @@
  * and limitations under the License.
  */
 
-use warp::Filter;
-use bytes::Bytes;
 use std::process::Command;
+use axum::{Router, body::Bytes, http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE}, routing::post};
+use tower_http::cors::CorsLayer;
 use odin_common::define_cli;
 
 
@@ -48,39 +48,43 @@ static PATH: &str = "run";
 async fn main() {
   let port = OPT.base_port + OPT.console;
 
-  let cors = warp::cors()
-    //.allow_any_origin() // this would allow us to run slides from the file system but leaves webrun wide open
-    .allow_origin( ORIGIN)  // note this means we have to run slides through servedoc
-    .allow_headers(vec!["content-type"])
-    .allow_methods(vec!["POST"]);
+  let cors = CorsLayer::new()
+    //.allow_origin( tower_http::cors::Any) // this would allow us to run slides from the file system but leaves webrun wide open
+    .allow_origin( HeaderValue::from_static( ORIGIN))  // note this means we have to run slides through servedoc
+    .allow_headers( [CONTENT_TYPE])
+    .allow_methods( [Method::POST]);
 
   print_prompt();
 
   // POST /run {body: "<prog> <arg>.."}
-  let run_request = warp::post()
-    .and( warp::path(PATH))
-    .and( warp::body::bytes())
-    .map( move |bytes: Bytes| {
-      let content = std::str::from_utf8(&bytes[..]).unwrap();
+  let app = Router::new().route( &format!("/{PATH}"), post( run_command)).layer( cors);
 
-      println!("> {}", content);
+  match tokio::net::TcpListener::bind( ("127.0.0.1", port)).await {
+    Ok(listener) => if let Err(e) = axum::serve( listener, app).await { eprintln!("server failed: {e}") }
+    Err(e) => eprintln!("cannot bind to port {port}: {e}")
+  }
+}
 
-      let mut parts = content.split(" ");
-      let prog = parts.next().unwrap();
-      let args: Vec<&str> = parts.collect();
+async fn run_command (bytes: Bytes)->(StatusCode, &'static str) {
+  let Ok(content) = std::str::from_utf8( &bytes[..]).map( |s| s.to_string()) else {
+    return (StatusCode::BAD_REQUEST, "command is not valid utf-8")
+  };
+  println!("> {}", content);
 
-      let _status = Command::new(prog)
-        .args(args)
-        .status()
-        .expect("command failed to start");
+  // the command runs in the console of this webrun instance, i.e. we wait for it to terminate before we respond
+  let res = tokio::task::spawn_blocking( move || {
+    let mut parts = content.split(" ");
+    let prog = parts.next().unwrap_or_default();
+    let args: Vec<&str> = parts.collect();
+    Command::new(prog).args(args).status()
+  }).await;
 
-      print_prompt();
-      "done" // what we return to the client
-    });
-
-  warp::serve(run_request.with(cors))
-      .run(([127, 0, 0, 1], port))
-      .await;
+  print_prompt();
+  match res {
+    Ok(Ok(_status)) => (StatusCode::OK, "done"), // what we return to the client
+    Ok(Err(e)) => { eprintln!("command failed to start: {e}"); (StatusCode::INTERNAL_SERVER_ERROR, "command failed to start") }
+    Err(e) => { eprintln!("command task failed: {e}"); (StatusCode::INTERNAL_SERVER_ERROR, "command failed") }
+  }
 }
 
 fn print_prompt () {

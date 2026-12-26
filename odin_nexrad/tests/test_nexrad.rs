@@ -63,9 +63,9 @@ fn test_config () {
 fn test_config_stations () {
     for cfg_src in [ include_str!("../configs/norcal_nexrad.ron"), include_str!("../configs/wa_nexrad.ron") ] {
         let mut cfg: NexradConfig = ron::from_str( cfg_src).unwrap();
-        cfg.stations_csv = Some( odin_common::fs::EnvPathBuf( PathBuf::from( env!("CARGO_MANIFEST_DIR")).join("../../data/odin_nexrad/Weather_Radar_Stations.csv")));
+        cfg.stations_csv = Some( odin_common::fs::EnvPathBuf( PathBuf::from( "resources/Weather_Radar_Stations.csv")));
         let csv = csv_stations( &cfg);
-        if csv.is_empty() { println!("no station CSV - skipped"); return }
+        assert!( !csv.is_empty(), "no stations in resources/Weather_Radar_Stations.csv");
 
         let available = available_stations( &cfg);
         for r in &cfg.regions {
@@ -141,7 +141,8 @@ fn test_stations () {
     assert!( kmux.name.contains("San Francisco"));
     assert!( get_station( "XXXX", &[]).is_none());
 
-    let path = PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( "nexrad_stations.csv");
+    let tmp = odin_build::TestDir::new( "nexrad_stations");
+    let path = tmp.join( "nexrad_stations.csv");
     std::fs::write( &path, "index,X,Y,OBJECTID,siteID,siteName,radarType,antennaElevation\n\
                             0,-98.41304599968552,45.45583300028834,1,KABR,ABERDEEN,NEXRAD,Unknown\n\
                             1,127.0,37.0,2,RKSG,CAMP HUMPHREYS,NEXRAD,52\n\
@@ -242,8 +243,8 @@ fn test_store () {
 
 #[test]
 fn test_cache_rebuild () {
-    let dir = PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( "nexrad_cache");
-    let _ = std::fs::remove_dir_all( &dir);
+    let tmp = odin_build::TestDir::new( "nexrad_cache");
+    let dir = tmp.join( "cache");
     for m in [5, 10, 15] {
         let path = entry_path( &dir, "KMUX", NexradProduct::BaseReflectivity, &t(0,m,0));
         std::fs::create_dir_all( path.parent().unwrap()).unwrap();
@@ -281,8 +282,8 @@ fn test_compute_products () {
     let Ok(dir) = std::env::var("ODIN_NEXRAD_SAMPLES") else { println!("ODIN_NEXRAD_SAMPLES not set - skipped"); return };
     let data = std::fs::read( Path::new(&dir).join("KMUX20261116_235440_V06")).unwrap();
     let scan = decode_volume( data).unwrap();
-    let cache_dir = PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( "nexrad_products");
-    let _ = std::fs::remove_dir_all( &cache_dir);
+    let tmp = odin_build::TestDir::new( "nexrad_products");
+    let cache_dir = tmp.join( "products");
 
     let t0 = std::time::Instant::now();
     let entries = compute_products( &scan, &station("KMUX"), &NexradProduct::ALL, t(0,0,0), 250.0, 5.0, &cache_dir).unwrap();

@@ -20,7 +20,7 @@ use odin_actor::prelude::*;
 use odin_build::pkg_cache_dir;
 use odin_common::{define_cli, geo::GeoPolygon};
 use odin_orbital::{
-    init_orbital_data, load_config, load_region_config, OrbitalSatelliteInfo,
+    load_config, load_region_config, OrbitalSatelliteInfo,
     overpass_actor::{OverpassActor, OverpassStore, OverpassUpdate},
     tle_store::SpaceTrackTleStore
 };
@@ -32,7 +32,6 @@ define_cli! { ARGS [about="monitor overpasses of given satellites"] =
 
 run_actor_system!( actor_system => {
     let cache_dir = pkg_cache_dir!();
-    init_orbital_data();
     let region: Arc<GeoPolygon> = Arc::new( load_region_config( &ARGS.region)?);
 
     for fname in &ARGS.sat_infos {

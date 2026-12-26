@@ -113,4 +113,4 @@ jobs:
         cache-on-failure: false
 
     - name: Doc
-      run: cargo doc
+      run: cargo doc --workspace --no-deps

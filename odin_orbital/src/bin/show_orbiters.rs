@@ -21,7 +21,7 @@ use odin_common::define_cli;
 use odin_server::prelude::*;
 use odin_share::prelude::*;
 use odin_orbital::{
-    init_orbital_data, load_config, load_region_config,
+    load_config, load_region_config,
     hotspot_actor::spawn_orbital_actors,
     firms::FirmsConfig
 };

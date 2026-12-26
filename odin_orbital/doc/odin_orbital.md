@@ -952,7 +952,10 @@ $> cargo run --bin get_ephemeris [-- [--force] [--dir <path>]]
 Static files (ephemeris, gravity models) are only downloaded if they are missing, regularly updated files (EOP, space weather) are
 refreshed according to their publication cadence. `--force` re-fetches all files, `--dir` stores files in an alternative directory.
 
-When `odin_orbital` is initialized it automatically retrieves the files if there is no ephemeris yet, and it updates them if the last
-update was more than a day ago. This can be suppressed by setting the `ODIN_SKIP_SATKIT_INIT=1` environment variable. The time of the
+satkit is initialized lazily by `init_orbital_data()` when the first orbit is computed (it is called by `OrbitInfo::new()`, which
+is used by all orbit propagation including the `OverpassCalculator`), i.e. not when the crate is loaded. Initialization retrieves
+the files if there is no ephemeris yet, and it updates them if the last update was more than a day ago (failed updates of existing
+files are only reported). Since this happens on demand, tests can use a temporary `ODIN_ROOT` (`odin_build::TestRoot`), and
+processes that don't compute orbits (e.g. `get_ephemeris`) don't retrieve or update anything automatically. The time of the
 last update is the modification time of the (empty) `.odin_last_update` file in the satkit data dir (the modification time of the dir
 itself can't be used since satkit creates and removes a write probe file in it when resolving the data dir).

@@ -27,9 +27,7 @@ use odin_gdal::{
 const N: usize = 100; // raster size (N x N cells of 0.01deg)
 const BBOX: &str = "-122.0,37.0,-121.0,38.0";
 
-fn tmp_path (name: &str)->PathBuf {
-    PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( name)
-}
+fn tmp_dir ()->odin_build::TestDir { odin_build::TestDir::new( "wms_layer") }
 
 /// create a N x N EPSG:4326 GeoTIFF covering BBOX
 fn create_ds<T: GdalType + Copy> (path: &Path, vs: Vec<T>, nodata: Option<f64>) {
@@ -65,12 +63,13 @@ fn render (layer: &WmsLayer, gm: &WmsGetMap)->impl Fn(usize,usize)->[u8;4] + use
 
 #[test]
 fn test_float_alpha () {
+    let tmp = tmp_dir();
     // values increase from west to east (0..0.99), NaN in the NW corner and declared nodata in the southern rows
     let mut vs: Vec<f32> = (0..N*N).map( |i| (i % N) as f32 / N as f32).collect();
     for y in 0..10 { for x in 0..10 { vs[y*N + x] = f32::NAN; } }
     for y in 90..N { for x in 0..N { vs[y*N + x] = -9999.0; } }
 
-    let path = tmp_path( "wms_f32.tif");
+    let path = tmp.join( "wms_f32.tif");
     create_ds( &path, vs, Some(-9999.0));
 
     let layer = WmsLayer::new( &layer_config( &path, vec![], vec![ WmsStyleConfig::Alpha{ min: 0.0, max: 1.0 }]), None).unwrap();
@@ -90,12 +89,13 @@ fn test_float_alpha () {
 
 #[test]
 fn test_byte_cmap () {
+    let tmp = tmp_dir();
     // values 0,1,2 repeating from west to east, declared nodata 255 in the southern rows, configured nodata 3 in the NW corner
     let mut vs: Vec<u8> = (0..N*N).map( |i| ((i % N) % 3) as u8).collect();
     for y in 0..10 { for x in 0..10 { vs[y*N + x] = 3; } }
     for y in 90..N { for x in 0..N { vs[y*N + x] = 255; } }
 
-    let path = tmp_path( "wms_u8.tif");
+    let path = tmp.join( "wms_u8.tif");
     create_ds( &path, vs, Some(255.0));
 
     let reader = |_: &Path| -> Result<Vec<CmapEntry>> {
@@ -124,10 +124,11 @@ fn test_byte_cmap () {
 
 #[test]
 fn test_feature_value () {
+    let tmp = tmp_dir();
     let mut vs: Vec<u8> = (0..N*N).map( |i| ((i % N) % 3) as u8).collect();
     for y in 90..N { for x in 0..N { vs[y*N + x] = 255; } }
 
-    let path = tmp_path( "wms_u8_gfi.tif");
+    let path = tmp.join( "wms_u8_gfi.tif");
     create_ds( &path, vs, Some(255.0));
 
     let reader = |_: &Path| -> Result<Vec<CmapEntry>> {
@@ -155,10 +156,10 @@ fn test_feature_value () {
 /// dynamic layers (e.g. downloaded time steps) that are added and removed at runtime
 #[test]
 fn test_dynamic_layers () {
-    let path = tmp_path( "wms_dyn.tif");
+    let tmp = tmp_dir();
+    let path = tmp.join( "wms_dyn.tif");
     create_ds( &path, vec![1.0f32; N*N], None);
-    let cache_dir = tmp_path( "wms_dyn_cache");
-    let _ = std::fs::remove_dir_all( &cache_dir);
+    let cache_dir = tmp.join( "wms_dyn_cache");
 
     let config = WmsConfig { title: "dynamic".into(), max_cache: 1024*1024, max_renders: 1, max_downsample: 16.0, layers: vec![] };
     let wms = WmsService::new( config, cache_dir.clone(), None);
@@ -194,8 +195,9 @@ fn test_dynamic_layers () {
 
 #[test]
 fn test_rgba () {
+    let tmp = tmp_dir();
     // RGBA image: red west half, blue east half, transparent NW quadrant. Overviews are used for coarse requests
-    let path = tmp_path( "wms_rgba.tif");
+    let path = tmp.join( "wms_rgba.tif");
     {
         let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
         let mut ds = driver.create_with_band_type::<u8,_>( &path, N, N, 4).unwrap();
@@ -232,7 +234,7 @@ fn test_rgba () {
     assert_eq!( px(58,45), [0,0,255,255]);   // blue part
 
     // non-byte data is rejected
-    let fpath = tmp_path( "wms_rgba_f32.tif");
+    let fpath = tmp.join( "wms_rgba_f32.tif");
     create_ds( &fpath, vec![ 0.5f32; N*N], None);
     assert!( WmsLayer::new( &layer_config( &fpath, vec![], vec![ WmsStyleConfig::Rgba ]), None).is_err());
 }

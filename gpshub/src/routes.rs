@@ -12,26 +12,18 @@
  * and limitations under the License.
  */
 
-use std::convert::Infallible;
-use warp::{self, Filter};
+use axum::{Router, extract::DefaultBodyLimit, routing::put};
 
-use crate::models::Gps;
 use crate::ArcMxSrvOpts;
 use crate::handlers;
 
+/// max size of GPS JSON records we accept
+const MAX_BODY_BYTES: usize = 512;
 
-fn with_server_opts(server_opts:ArcMxSrvOpts) -> impl Filter<Extract = (ArcMxSrvOpts,), Error = Infallible> + Clone {
-  warp::any().map(move || server_opts.clone())
-}
-
-fn json_body() -> impl Filter<Extract = (Gps,), Error = warp::Rejection> + Clone {
-  warp::body::content_length_limit(512).and(warp::body::json())
-}
-
-pub fn gps_route (server_opts: ArcMxSrvOpts) -> impl Filter<Extract = impl warp::Reply, Error = warp::Rejection> + Clone {
-  warp::path("gps")
-    .and( warp::put())
-    .and( json_body())
-    .and( with_server_opts(server_opts))
-    .and_then( handlers::handle_gps)
+/// PUT /gps {<Gps json>}
+pub fn gps_route (server_opts: ArcMxSrvOpts) -> Router {
+  Router::new()
+    .route( "/gps", put( handlers::handle_gps))
+    .layer( DefaultBodyLimit::max( MAX_BODY_BYTES))
+    .with_state( server_opts)
 }

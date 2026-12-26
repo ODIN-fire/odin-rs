@@ -18,7 +18,6 @@ use std::{collections::{HashMap,VecDeque}, fmt, time::{Duration as StdDuration,S
 use nalgebra::{ViewStorage,base::{Matrix,ArrayStorage,dimension::{Const,Dyn}}};
 use chrono::{DateTime,Utc,TimeZone,Datelike,Timelike};
 use satkit::{self,Instant,Duration,frametransform::qteme2itrf};
-use static_init::constructor;
 use serde::{Deserialize,Serialize};
 use async_trait::async_trait;
 use uom::si::{
@@ -672,22 +671,47 @@ pub fn satkit_data_dir ()->PathBuf {
 /// name of the (empty) file in the satkit data dir whose modification time records the last `update_orbital_data()`
 const SATKIT_UPDATE_STAMP: &str = ".odin_last_update";
 
-#[constructor(0)]
-pub extern "C" fn init_orbital_data () {
-    if let Ok(skip) = std::env::var("ODIN_SKIP_SATKIT_INIT") {
-        if skip == "1" || skip == "true" { return } // bail out
-    }
+/// has satkit been successfully initialized (data dir set and data files available)
+static IS_SATKIT_INITIALIZED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// lazy (on demand) initialization of satkit, which has to be called before satkit uses any of its data files (JPL
+/// ephemeris, earth orientation parameters, space weather etc.). This is called by [`orbitinfo::OrbitInfo::new()`],
+/// which is the single entry point for orbit propagation in odin_orbital (it is also used by the
+/// [`overpass::OverpassCalculator`]), i.e. clients normally don't have to call it explicitly. It is cheap to call
+/// again once initialization succeeded.
+///
+/// Initialization sets the satkit data dir to [`satkit_data_dir()`] (i.e. this depends on ODIN_ROOT) and retrieves
+/// the data files if there is no ephemeris yet, or updates them if the last update was more than a day ago. Failed
+/// updates of existing data files are only reported (we can still use the old ones). If retrieval of missing files
+/// fails an error is returned and initialization is re-tried in the next call.
+///
+/// Note this is not a crate constructor since constructor order is platform dependent (e.g. we could not use a
+/// temporary ODIN_ROOT in tests) and retrieval of satkit data files should only happen if we compute orbits.
+/// It might block (download), i.e. async callers should use `spawn_blocking` (see [`init_orbital_data_async()`])
+pub fn init_orbital_data ()->Result<()> {
+    let mut is_initialized = IS_SATKIT_INITIALIZED.lock().unwrap_or_else( |e| e.into_inner());
+    if *is_initialized { return Ok(()) }
+
     let dir = satkit_data_dir();
-    println!("using emphemeris from {:?}", dir);
-    ensure_writable_dir(&dir).expect("failed to create satkit data dir");
-    satkit::utils::set_datadir(&dir).expect("failed to set satkit data dir");
+    println!("using ephemeris from {:?}", dir);
+    ensure_writable_dir(&dir).map_err( |e| op_failed!("failed to create satkit data dir {dir:?}: {e}"))?;
+    satkit::utils::set_datadir(&dir).map_err( |e| op_failed!("failed to set satkit data dir {dir:?}: {e}"))?;
 
     if has_ephemeris(&dir) {
-        update_orbital_data( false).expect("failed to update satkit ephemeris");
+        if let Err(e) = update_orbital_data( false) { eprintln!("failed to update satkit data in {dir:?}, using existing files: {e}") }
     } else {
         println!("no satkit ephemeris found in {dir:?} - retrieving (use get_ephemeris to do this explicitly)");
-        update_orbital_data( true).expect("failed to retrieve satkit ephemeris");
+        update_orbital_data( true).map_err( |e| op_failed!("failed to retrieve satkit data into {dir:?}: {e}"))?;
     }
+
+    *is_initialized = true;
+    Ok(())
+}
+
+/// async version of [`init_orbital_data()`] that runs the (potentially blocking) initialization in a blocking task
+pub async fn init_orbital_data_async ()->Result<()> {
+    if *IS_SATKIT_INITIALIZED.lock().unwrap_or_else( |e| e.into_inner()) { return Ok(()) }
+    tokio::task::spawn_blocking( init_orbital_data).await.map_err( |e| op_failed!("satkit initialization task failed: {e}"))?
 }
 
 /// do we have a JPL ephemeris file (`linux_p*.4XX` or `lnxp*.4XX`) in the given dir. This is the largest satkit

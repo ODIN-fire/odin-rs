@@ -23,7 +23,7 @@ use odin_build::pkg_cache_dir;
 use odin_common::{angle::Angle90,define_cli,fs::set_file_contents};
 use odin_orbital::{
     errors::OdinOrbitalError, 
-    init_orbital_data, instant_from_datetime_spec, load_config, load_region_config,
+    instant_from_datetime_spec, load_config, load_region_config,
     overpass::OverpassCalculator, 
     tle_store::SpaceTrackTleStore, 
     OrbitalSatelliteInfo
@@ -42,7 +42,6 @@ define_cli! { ARGS [about="calculate overpasses for given satellite, history and
 async fn main() -> Result<()> {
     odin_build::set_bin_context!();
     let cache_dir = pkg_cache_dir!();
-    init_orbital_data();
 
     let region = Arc::new( load_region_config( &ARGS.region)?); // note this has to be convex and clockwise
     let sat_info: Arc<OrbitalSatelliteInfo> = Arc::new(load_config( &ARGS.sat_info)?);

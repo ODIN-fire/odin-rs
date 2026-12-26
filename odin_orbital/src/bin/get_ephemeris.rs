@@ -19,7 +19,8 @@
 //! are only downloaded if they are missing, regularly updated files (EOP, space weather) are refreshed according to
 //! their publication cadence. Use `--force` to re-fetch all files.
 //!
-//! Run with `ODIN_SKIP_SATKIT_INIT=1` to suppress the automatic (conditional) update during odin_orbital initialization
+//! Note that odin_orbital initializes satkit lazily (when the first orbit is computed), i.e. this tool does not trigger an
+//! automatic (conditional) update before it runs
 
 use std::path::PathBuf;
 use anyhow::{anyhow,Result};

@@ -267,6 +267,78 @@ pub fn ensure_dir (dir: PathBuf)->PathBuf {
 
 /* #endregion bin globals */
 
+/* #region test support ******************************************************************/
+
+/// a uniquely named temporary directory for test files, which is removed (with all its contents) when dropped - also
+/// if the test fails. Tests should only write into such directories (and never into the developer's ODIN_ROOT tree
+/// or the source repository):
+/// ```ignore
+/// let tmp = odin_build::TestDir::new( "wms");
+/// let path = tmp.join( "test.tif");
+/// ```
+pub struct TestDir { path: PathBuf }
+
+impl TestDir {
+    /// create `<temp-dir>/odin_test_<name>_<pid>_<n>`. Panics if the directory can't be created
+    pub fn new (name: &str)->Self {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add( 1, std::sync::atomic::Ordering::Relaxed);
+        let path = env::temp_dir().join( format!("odin_test_{name}_{}_{n}", std::process::id()));
+        let _ = fs::remove_dir_all( &path); // leftover from a crashed process with the same pid
+        fs::create_dir_all( &path).unwrap_or_else( |e| panic!("failed to create test dir {path:?}: {e}"));
+        TestDir { path }
+    }
+
+    pub fn path (&self)->&Path { &self.path }
+
+    pub fn join (&self, p: impl AsRef<Path>)->PathBuf { self.path.join( p) }
+}
+
+impl Drop for TestDir {
+    fn drop (&mut self) { let _ = fs::remove_dir_all( &self.path); }
+}
+
+/// a temporary ODIN_ROOT for tests in which storing files below ODIN_ROOT (e.g. in the `pkg_cache_dir!()`) is part of
+/// the tested functionality. Since ODIN_ROOT is process global all tests of a test binary that create a `TestRoot`
+/// share the same root directory, which is removed when the last `TestRoot` is dropped.
+///
+/// A `TestRoot` has to be created at the start of a test, before anything accesses ODIN_ROOT dirs (panics if the
+/// ODIN root dir was already initialized to another dir). Note this does not work for ODIN_ROOT accesses from crate
+/// constructors, which are executed before tests start. Code under test has to create its ODIN_ROOT sub dirs on demand
+/// since the root is re-created (empty) if tests run sequentially.
+/// Tests that only need a directory to store files should use a [`TestDir`] instead
+pub struct TestRoot { path: PathBuf }
+
+static TEST_ROOT_USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+impl TestRoot {
+    pub fn new ()->Self {
+        let path = env::temp_dir().join( format!("odin_test_root_{}", std::process::id()));
+        let mut n_users = TEST_ROOT_USERS.lock().unwrap_or_else( |e| e.into_inner());
+        if let Some(root) = ROOT_DIR.get() {
+            assert!( *root == path, "ODIN root dir already initialized to {root:?} - create TestRoot before accessing it");
+        }
+        if *n_users == 0 {
+            fs::create_dir_all( &path).unwrap_or_else( |e| panic!("failed to create test root {path:?}: {e}"));
+            unsafe { env::set_var( "ODIN_ROOT", &path); } // serialized by TEST_ROOT_USERS
+        }
+        *n_users += 1;
+        TestRoot { path }
+    }
+
+    pub fn path (&self)->&Path { &self.path }
+}
+
+impl Drop for TestRoot {
+    fn drop (&mut self) {
+        let mut n_users = TEST_ROOT_USERS.lock().unwrap_or_else( |e| e.into_inner());
+        *n_users -= 1;
+        if *n_users == 0 { let _ = fs::remove_dir_all( &self.path); }
+    }
+}
+
+/* #endregion test support */
+
 /* #region resource lookup ***************************************************************/
 
 /// locate a config file and return its PathBuf

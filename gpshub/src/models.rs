@@ -23,7 +23,7 @@ pub struct Gps {
   /// device id code
   pub id: u64,
 
-  /// position date as epoch millis
+  /// position date as epoch seconds
   pub date: u64,
 
   /// latitude in degrees
@@ -94,10 +94,8 @@ impl Gps {
 
   /// serialize to canonical GPS position CSV format
   pub fn to_csv(&self) -> String {
-    let epoch_millis = self.date * 1000; // we get the timestamp as epoch seconds but report in msec
-
     let mut s = format!("\"{}\"", self.id.to_string());  // report this as a string
-    s.push_str(","); s.push_str( &epoch_millis.to_string());
+    s.push_str(","); s.push_str( &self.date.to_string()); // epoch seconds
     s.push_str(","); s.push_str( &csv_f64(self.lat,6));
     s.push_str(","); s.push_str( &csv_f64(self.lon,6));
     s.push_str(","); s.push_str( &csv_f64(self.alt,1));
@@ -111,7 +109,7 @@ impl Gps {
     s
   }
 
-  /// add the provided timestamp this gps record was received
+  /// add the provided timestamp (epoch seconds) this gps record was received
   pub fn to_recv_csv(&self,dtg_recv: u64) -> String {
     let mut s = dtg_recv.to_string();
     s.push_str(",");

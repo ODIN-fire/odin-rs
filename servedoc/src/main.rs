@@ -13,9 +13,9 @@
  */
 
 
-use warp::Filter;
-use warp::path::FullPath;
 use std::fs;
+use axum::{Router, extract::Request, http::Uri, middleware::{self, Next}, response::{Html, Response}, routing::get};
+use tower_http::services::ServeDir;
 use odin_common::define_cli;
 
 define_cli!{ OPT [about="simple web server to serve target/doc contents"] =
@@ -32,62 +32,57 @@ define_cli!{ OPT [about="simple web server to serve target/doc contents"] =
 
 #[tokio::main]
 async fn main() {
-    let routes = warp::fs::dir(OPT.root.as_str())
-        .or(warp::path::full().map( move |fp: FullPath| {
-                let fps = fp.as_str();
-                let p = format!("{}{}", OPT.root, fps);
-        
-                if let Ok(metadata) = fs::metadata(p.as_str()) {
-                    if metadata.is_dir() {
-                        let mut response = init_response(&fps);
-                        for entry in fs::read_dir(p.as_str()).unwrap() {
-                            if let Ok(entry) = entry {
-        
-                                let path_buf = entry.path();
-                                let path = path_buf.as_path();
-            
-                                if let Ok(metadata) = entry.metadata() {
-                                    if let Some(fname) = path.file_name() {
-                                        if let Some(fname) = fname.to_str() {
-                                            if metadata.is_file() {
-                                                if let Some(ext) = path.extension() {
-                                                    if ext == "html" {
-                                                        add_link(&mut response, "📄️ ", &fps, &fname);
-                                                    }
-                                                }
-                                            } else if metadata.is_dir() {
-                                                add_link(&mut response, "📁️ ", &fps, &fname);  // \u{1f4c1}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        finish_response(&mut response);
-                        warp::reply::html(response)
-        
-                    } else {
-                        warp::reply::html( format!("can't access {}", p.as_str()))
-                        //warp::reply::with_status( format!("can't access {}", p.as_str()), warp::http::StatusCode::FORBIDDEN)  // otherwise warp::fs::dir() should have served it
-                    }
-                } else {
-                    warp::reply::html( format!("don't know about {}", p.as_str()))
-                    //warp::reply::with_status( format!("don't know about {}", p.as_str()), warp::http::StatusCode::NOT_FOUND)
-                }
-            })
-        );
-
-    let log = warp::log::custom(|info| {
-        println!("{} {} -> {}", info.method(), info.path(), info.status())
-    });
+    // files (and directories with an index.html) are served by ServeDir, other directories get a generated listing
+    let mut app = Router::new().fallback_service( ServeDir::new( OPT.root.as_str()).fallback( get( list_dir)));
+    if OPT.verbose { app = app.layer( middleware::from_fn( log_request)) }
 
     println!("serving {} on http://localhost:{}", OPT.root, OPT.port);
     println!("(terminate with ctrl-C)");
 
-    if OPT.verbose {
-        warp::serve( routes.with(log) ).run(([127, 0, 0, 1], OPT.port)).await
+    match tokio::net::TcpListener::bind( ("127.0.0.1", OPT.port)).await {
+        Ok(listener) => if let Err(e) = axum::serve( listener, app).await { eprintln!("server failed: {e}") }
+        Err(e) => eprintln!("cannot bind to port {}: {e}", OPT.port)
+    }
+}
+
+async fn log_request (req: Request, next: Next)->Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let res = next.run( req).await;
+    println!("{} {} -> {}", method, path, res.status());
+    res
+}
+
+async fn list_dir (uri: Uri)->Html<String> {
+    let fps = uri.path();
+    let p = format!("{}{}", OPT.root, fps);
+
+    if let Ok(metadata) = fs::metadata(p.as_str()) {
+        if metadata.is_dir() {
+            let mut response = init_response(&fps);
+            if let Ok(entries) = fs::read_dir(p.as_str()) {
+                for entry in entries.flatten() {
+                    let path_buf = entry.path();
+                    let path = path_buf.as_path();
+
+                    if let (Ok(metadata), Some(fname)) = (entry.metadata(), path.file_name().and_then(|f| f.to_str())) {
+                        if metadata.is_file() {
+                            if path.extension().is_some_and( |ext| ext == "html") {
+                                add_link(&mut response, "📄️ ", &fps, &fname);
+                            }
+                        } else if metadata.is_dir() {
+                            add_link(&mut response, "📁️ ", &fps, &fname);  // \u{1f4c1}
+                        }
+                    }
+                }
+            }
+            finish_response(&mut response);
+            Html(response)
+
+        } else {
+            Html( format!("can't access {}", p.as_str()))
+        }
     } else {
-        warp::serve( routes ).run(([127, 0, 0, 1], OPT.port)).await
+        Html( format!("don't know about {}", p.as_str()))
     }
 }
 

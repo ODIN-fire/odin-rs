@@ -12,8 +12,7 @@
  * and limitations under the License.
  */
 
-use std::convert::Infallible;
-use warp::{self, http::StatusCode};
+use axum::{Json, extract::State, http::StatusCode};
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,9 +20,9 @@ use crate::ArcMxSrvOpts;
 use crate::models::Gps;
 
 
-pub async fn handle_gps (gps: Gps, server_opts: ArcMxSrvOpts) -> Result<impl warp::Reply, Infallible> {
+pub async fn handle_gps (State(server_opts): State<ArcMxSrvOpts>, Json(gps): Json<Gps>) -> StatusCode {
 
-  let epoch_recv = get_epoch_msec();
+  let epoch_recv = get_epoch_secs();
   let mut srv = server_opts.lock().await;
   let rec = gps.to_recv_csv(epoch_recv);
 
@@ -45,9 +44,9 @@ pub async fn handle_gps (gps: Gps, server_opts: ArcMxSrvOpts) -> Result<impl war
     }
   }
 
-  Ok(StatusCode::OK)  
+  StatusCode::OK
 }
 
-fn get_epoch_msec() -> u64 {
-  SystemTime::now().duration_since(UNIX_EPOCH).expect("Time went backwards").as_millis().try_into().unwrap()
+fn get_epoch_secs() -> u64 {
+  SystemTime::now().duration_since(UNIX_EPOCH).map( |d| d.as_secs()).unwrap_or(0)
 }
