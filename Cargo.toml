@@ -21,7 +21,6 @@ members = [
   "odin_orbital",
   "odin_adsb",
   "odin_n5",
-  "odin_alertca",
   "odin_lookout",
   "odin_onnx",
   "odin_fires",
@@ -117,7 +116,7 @@ bytes = { version = "1.11" }
 futures = { version = "0.3" }
 futures-util = { version = "0.3", features = ["sink"] }
 async-trait = { version = "0.1" }
-tokio = { version = "1.54", features = ["full", "tracing"] } # tracing is required for task::Builder (task names)
+tokio = { version = "1.55", features = ["full", "tracing"] } # tracing is required for task::Builder (task names)
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 #tokio-tungstenite = { version = "0.29.0", features = ["rustls"] } # this requires to explicitly handle certificates
 tokio-util = { version = "0.7", features = ["full"] }
@@ -186,6 +185,14 @@ rand = { version = "0.10" }
 zip = { version = "8.6"}
 image = { version = "0.25" }
 imageproc = { version = "0.27" }
+image-compare = { version = "0.5" }
+linreg = { version = "0.2" }
+tiff = { version = "0.11" }
+async-stream = { version = "0.3" }
+parse_duration = { version = "2.1" }
+tempfile = { version = "3.27" }
+static_init = { version = "1.0" }
+dhat = { version = "0.3" } # heap profiling (optional in dependent crates)
 kiddo = { version = "6.0", features = ["serde", "rkyv_08"] }
 
 rkyv = { version = "0.8", features = ["bytecheck"]}  # use carefully as many crates don't support 0.8 yet (chrono, minify-html)

@@ -244,7 +244,7 @@ function createWindow() {
         ui.Panel("snapshots", false)(
             (snapshotTree = createSnapshotTree()).element,
             ui.RowContainer("end")(
-                ui.CheckBox("draw hs", toggleDrawSnapshotHotspots, "orbital.snapshot.draw_hs"),
+                ui.CheckBox("draw hotspots", toggleDrawSnapshotHotspots, "orbital.snapshot.draw_hs"),
                 ui.HorizontalSpacer(1),
                 ui.Button("capture", openSnapshotWindow)
             )
@@ -1339,6 +1339,7 @@ function createSnapshotTree() {
     let sc = snapshotConf();
     return new wnd.SnapshotTree( "orbital.snapshots", {
         service: SNAPSHOT_MODULE_PATH,
+        mapName: mapSnapshotNodeName,
         annotationUrl: "./orbital-snapshot-annotation",
         removeUrl: "./orbital-snapshot-remove",
         labelsSymbol: sc.labelsSymbol,
@@ -1351,10 +1352,20 @@ function createSnapshotTree() {
     });
 }
 
+const DTG_RE = /(.+__)?(\d\d\d\d-\d\d-\d\d)-(\d\d)(\d\d)z(__.+)?/;
+
+// this assumes a <camera>__<dtg>__<zoom>__<azimuth>.* filename
+// note that users might chose other filenames so this should make an effort to not interfere
+// it especially should leave dir names untouched (other than swapping the group separator)
+function mapSnapshotNodeName(s) {
+    s = s.replace(DTG_RE, "$1$2 $3:$4 Z$5");
+    return s.replaceAll("__", "・");
+}
+
 function initSnapshotView() {
     snapshotTree.setColumns([
-        { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => e.satName },
-        { name: "date", tip: "overpass end date (local)", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.overpassEnd) }
+    //    { name: "sat", tip: "satellite name", width: "4rem", attrs: [], map: e => e.satName },
+    //    { name: "date", tip: "overpass end date (local)", width: "8rem", attrs: ["fixed", "alignRight"], map: e => util.toLocalMDHMString(e.overpassEnd) }
     ]);
     loadSnapshotAttributesTemplate();
 }
@@ -1405,6 +1416,8 @@ function openSnapshotWindow (event) {
             actionLabel: "capture",
             action: captureSnapshot,
             addPath: (path) => wnd.addSnapshotPath( SNAPSHOT_MODULE_PATH, snapshotPaths.root, path),
+            removePath: (path) => snapshotTree.requestRemovePath( path),
+            countFiles: (path) => snapshotTree.countFiles( path),
             validateFilename: (path, filename) => snapshotTree.hasFile( `${path}/${filename}`) ? "file exists" : null,
             area: {
                 pick: (setValue) => odinCesium.enterGeoRect( setValue),
@@ -1424,10 +1437,7 @@ function openSnapshotWindow (event) {
 function snapshotFilenameSuggestion () {
     let oe = selCompleted;
     if (!oe || !isSnapshotSat( oe.satId)) return "";
-    let d = new Date( oe.end);
-    let p2 = (n) => n.toString().padStart( 2, "0");
-    let date = `${d.getUTCFullYear()}-${p2(d.getUTCMonth()+1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}Z`;
-    return `<event>__${date}__${satName( oe.satId)}`;
+    return `${util.toFnameHmzDtg( oe.end)}__${util.toFnameGroup( satName( oe.satId))}`;
 }
 
 function setSnapshotArea (rect) {
@@ -1447,7 +1457,6 @@ function setSnapshotArea (rect) {
         });
         dataSource.entities.add( snapshotAreaAsset);
     }
-    setSnapshotInfo( rect);
     odinCesium.requestRender();
 }
 
@@ -1456,17 +1465,6 @@ function geoRectSize (r) {
     let w = Math.max( util.distanceBetweenGeoPos( r.west, r.north, r.east, r.north), util.distanceBetweenGeoPos( r.west, r.south, r.east, r.south));
     let h = util.distanceBetweenGeoPos( r.west, r.north, r.west, r.south);
     return [w, h];
-}
-
-function setSnapshotInfo (rect) {
-    if (!snapshotWindow) return;
-    let text = "";
-    if (rect) {
-        let [w, h] = geoRectSize( rect);
-        text = `${util.fmax_1.format(w/1000)} × ${util.fmax_1.format(h/1000)} km`;
-        if (snapshotConfig) text += ` (max ${util.fmax_0.format(snapshotConfig.maxSize/1000)})`;
-    }
-    snapshotWindow.setInfo( text);
 }
 
 //--- capture
@@ -1529,15 +1527,16 @@ async function captureSnapshot (path, filename, w) {
     }
 
     let req = { overpass: oe.fname, bbox: [area.west, area.south, area.east, area.north], path, filename };
-    w.setInfo( "capturing..");
+    w.setActionMsg( "capturing..");
     try {
         let entry = await postJson( "./orbital-snapshot", req);
         snapshotTree.updateEntry( entry); // don't wait for the broadcast
-        snapshotTree.selectFile( entry.file);
+        snapshotTree.selectFile(entry.file);
+        w.close();
     } catch (e) {
         dialogs.alert( `snapshot failed: ${e.message}`, "Snapshot");
     } finally {
-        setSnapshotInfo( w.getArea());
+        w.clearActionMsg();
     }
 }
 

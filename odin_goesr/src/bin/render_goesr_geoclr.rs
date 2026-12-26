@@ -138,9 +138,8 @@ fn main()->Result<()> {
 
     let is_lat_lon = args.lat_lon || scenes.len() > 1;
     let out = args.out.clone().unwrap_or_else( || {
-        let mut name = geoclr_file_name( sat, scan.sector, &scan.start);
-        if is_lat_lon { name = name.replace( ".tif", if scenes.len() > 1 { "_mosaic.tif" } else { "_ll.tif" }) }
-        dir.join( name)
+        let variant = if !is_lat_lon { None } else if scenes.len() > 1 { Some("mosaic") } else { Some("ll") };
+        dir.join( geoclr_file_name( sat, scan.sector, &scan.start, variant))
     });
 
     let timing = if is_lat_lon {

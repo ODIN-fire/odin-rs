@@ -47,6 +47,27 @@ export const config = {
         [50, "#ff3030"],
     ],
 
+    // volumetric reflectivity grids (computed by the server for a user defined area, displayed as Cesium VoxelPrimitive)
+    volume: {
+        url: "nexrad/volume", // where we get the grid files from
+        showBox: true,        // initially show the bounding box wireframes of shown volumes
+        boxColor: "#ffffffb0",       // solid line color (white is visible against sky and ground)
+        boxWidth: 1.5,               // line width [px]
+        minDbz: 10,           // initial display threshold [dBZ]
+        opacity: 0.8,         // initial max opacity (higher values give clearer cut faces)
+        stepSize: 1.0,        // ray marching step size (lower is more accurate but slower)
+        // fill colors as [dBZ, css-color] stops (ascending), interpolated linearly
+        colors: [
+            [0, "#9ec8d8"],
+            [10, "#4a90e0"],
+            [20, "#20c020"],
+            [30, "#f0e020"],
+            [40, "#ff8000"],
+            [50, "#ff0000"],
+            [60, "#ff00ff"],
+        ],
+    },
+
     // station kinds (radar types) of available stations
     kinds: {
         nexrad: { symbol: "⚪︎", color: Cesium.Color.fromCssColorString("#00e0ff") }, // WSR-88D (S-band, 460km range)
@@ -56,6 +77,7 @@ export const config = {
     // map symbols of available (not subscribed) stations ("available stations" panel)
     catalog: {
         show: false, // initially show available stations on the map
+        maxSubscribeAll: 10, // max number of listed stations for "subscribe all"
         pointSize: 6,
         outlineColor: Cesium.Color.BLACK,
         labelFont: "12px sans-serif",

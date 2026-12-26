@@ -50,13 +50,13 @@ export const config = {
 
     // true color snapshots of Sentinel-2 overpasses (images and annotations are stored on the server)
     snapshot: {
-      imageWidth: 800,     // initial window size
-      imageHeight: 700,
+      imageWidth: 850,     // initial window size
+      imageHeight: 750,
       maxScale: 4.0,       // max image scale of snapshot windows
       attributesHeight: "8lh",
       attributesTemplate: "./asset/odin_orbital/snapshot_template.yaml", // placeholder text for attributes
       dirAttributesTemplate: "./asset/odin_orbital/dir_template.yaml", // placeholder text for snapshot directory attributes
-      labelsSymbol: "◳",   // list symbols for snapshots with labels / attributes
+      labelsSymbol: "◰",   // list symbols for snapshots with labels / attributes
       attributesSymbol: "✎",
       areaColor: Cesium.Color.fromCssColorString("#00ff00ff"),
       positionColor: Cesium.Color.fromCssColorString("#ff4000ff"),

@@ -160,11 +160,6 @@ impl UtmRect {
     #[inline] pub fn y_min (&self)->f64 { self.bbox.south }
     #[inline] pub fn y_max (&self)->f64 { self.bbox.north }
 
-    pub fn encode (&self)->String {
-        format!("{:.0}_{:.0}_{:.0}_{:.0}_{}{}",
-            self.bbox.west, self.bbox.south, self.bbox.east, self.bbox.north, self.utm_zone.zone, self.utm_zone.utm_band_id())
-    }
-
     pub fn center (&self)->UtmPoint {
         UtmPoint {
             easting: (self.bbox.west + self.bbox.east) / 2.0,

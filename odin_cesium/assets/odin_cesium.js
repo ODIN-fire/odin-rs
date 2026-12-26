@@ -2010,32 +2010,29 @@ function setViewEntryFromSelection(event) {
 var minCameraHeight = 50000;
 
 export function setDownView(instantaneous=false) {
-
-    // use the position we are looking at, not the current camera position
+    // use the position we are looking at, not the current camera position. If we look above the horizon there is no
+    // ellipsoid pick point (which is also when Cesium tilting gets stuck since it rotates around that point) - use the
+    // position below the camera in this case
     const canvas = viewer.scene.canvas;
     const center = new Cesium.Cartesian2(canvas.clientWidth / 2.0, canvas.clientHeight / 2.0);
     const ellipsoid = viewer.scene.globe.ellipsoid;
     let wc = viewer.camera.pickEllipsoid(center,ellipsoid);
-    if (wc) { // we might look at a shallow angle and there is no ellipsoid pick point
-        let pos = Cesium.Cartographic.fromCartesian(wc);
+    let pos = wc ? Cesium.Cartographic.fromCartesian(wc) : Cesium.Cartographic.clone(viewer.camera.positionCartographic);
+    if (pos.height < minCameraHeight) pos = new Cesium.Cartographic(pos.longitude,pos.latitude,minCameraHeight);
 
-        //let pos = viewer.camera.positionCartographic;
-        if (pos.height < minCameraHeight) pos = new Cesium.Cartographic(pos.longitude,pos.latitude,minCameraHeight);
+    viewer.trackedEntity = undefined;
 
-        viewer.trackedEntity = undefined;
-
-        if (!instantaneous) {
-            viewer.camera.flyTo({
-                destination: Cesium.Cartographic.toCartesian(pos),
-                orientation: centerOrientation,
-                duration: animationSecs
-            });
-        } else {
-            viewer.camera.setView({
-                destination: Cesium.Cartographic.toCartesian(pos),
-                orientation: centerOrientation
-            });
-        }
+    if (!instantaneous) {
+        viewer.camera.flyTo({
+            destination: Cesium.Cartographic.toCartesian(pos),
+            orientation: centerOrientation,
+            duration: animationSecs
+        });
+    } else {
+        viewer.camera.setView({
+            destination: Cesium.Cartographic.toCartesian(pos),
+            orientation: centerOrientation
+        });
     }
 }
 

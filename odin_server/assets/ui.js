@@ -3819,6 +3819,14 @@ export function removeTreeItemPath(o, pathName) {
     return null; // wasn't there
 }
 
+export function setNodeNameMap(o, mapFunc) {
+    let e = getTreeList(o);
+    if (e) {
+        e._uiNodeNameMap = mapFunc;
+        // should we redraw here?
+    }
+}
+
 function createNodeElement(e, node) {
     let ne = createElement("DIV", "ui_node");
     ne._uiNode = node;
@@ -3826,7 +3834,11 @@ function createNodeElement(e, node) {
     let nHeader = createElement("DIV", "ui_node_header");
     let nPrefix = createElement("DIV", "ui_node_prefix", node.nodePrefix());
     nPrefix.addEventListener("click", clickNodePrefix);
-    let nName = createElement("DIV", "ui_node_name", node.name);
+
+    let name = node.name;
+    if (e._uiNodeNameMap) name = e._uiNodeNameMap(name);
+    let nName = createElement("DIV", "ui_node_name", name);
+
     nHeader.appendChild(nPrefix);
     nHeader.appendChild(nName);
     ne.appendChild(nHeader);

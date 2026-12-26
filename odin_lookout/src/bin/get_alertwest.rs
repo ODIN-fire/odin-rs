@@ -21,7 +21,7 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Result, anyhow};
 use reqwest::Client;
 use odin_common::{BoundingBox, define_cli, fs::ensure_writable_dir, net::{download_url, NO_HEADERS}};
-use odin_lookout::{alert_west::{get_bytes, parse_catalog, parse_ptz_cameras, AlertWestConfig, AlertWestData}, CameraKind};
+use odin_lookout::{alert_west::{parse_catalog, parse_ptz_cameras, AlertWestConfig, AlertWestData}, get_bytes, CameraKind};
 
 define_cli! { ARGS [about="get_alertwest - inspect AlertWest camera data"] =
     bbox: Option<String> [help="only cameras in 'west,south,east,north' (degrees)", long, allow_hyphen_values=true],

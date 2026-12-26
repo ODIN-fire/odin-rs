@@ -28,6 +28,7 @@ use chrono::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
 use futures::{StreamExt, stream};
+use odin_common::fname::FilenameBuilder;
 use crate::{
     Overpass,
     copernicus::{TileKdTree, get_swath_tiles, get_swath_tiles_with_margin, load_kdtree},
@@ -98,9 +99,10 @@ fn sat_prefix (sat_id: u32)->&'static str {
     match sat_id { 40697 => "S2A", 42063 => "S2B", 60989 => "S2C", _ => "S2" }
 }
 
-/// name of the mosaic (directory) for a Sentinel-2 overpass, e.g. "S2B_2026-11-19_1628"
+/// name of the mosaic (directory) for a Sentinel-2 overpass, e.g. "S2B__2026-11-19-1628z"
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn mosaic_name (overpass: &Overpass)->String {
-    format!("{}_{}", sat_prefix( overpass.sat_id), overpass.start.format("%Y-%m-%d_%H%M"))
+    FilenameBuilder::new().push_str( sat_prefix( overpass.sat_id)).push_hmz_dtg( &overpass.start).finish_stem()
 }
 
 /// sample point spacing (km) to estimate the tiles of an overpass swath (see [`get_swath_tiles`])

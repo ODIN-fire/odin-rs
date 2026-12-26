@@ -28,6 +28,7 @@ use bit_set::BitSet;
 use lazy_static::lazy_static;
 
 use odin_build::{define_load_config,define_load_asset, pkg_cache_dir, pkg_data_dir};
+use odin_common::fname::FilenameBuilder;
 use odin_common::{
     angle::{ser_rounded5_angle, ser_rounded_angle, Angle180, Angle90, Latitude, Longitude},
     cartesian3::{ser_rounded_cartesian3, Cartesian3},
@@ -409,11 +410,13 @@ impl HotspotList {
         self
     }
 
-    /// the (cache) filename of the hotspot list for the given overpass
+    /// the (cache) filename of the hotspot list for the given overpass, e.g. "40697__2026-12-16-1849z__12min__hotspots.json"
+    /// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
     pub fn filename (op: &Overpass)->String {
-        let start = &op.start;
-        format!("{}_{:4}-{:02}-{:02}_{:02}{:02}_{}_hotspots.json",
-                op.sat_id, start.year(), start.month(), start.day(), start.hour(), start.minute(), (op.end-start).num_minutes())
+        FilenameBuilder::new()
+            .push_int( op.sat_id as i64).push_hmz_dtg( &op.start).push_mins_duration( (op.end - op.start).to_std().unwrap_or_default())
+            .push_str( "hotspots")
+            .finish( "json")
     }
 
     pub fn save_to (&self, dir: impl AsRef<Path>)->Result<()> {

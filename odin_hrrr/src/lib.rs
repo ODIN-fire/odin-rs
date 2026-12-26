@@ -31,7 +31,8 @@ use async_trait::async_trait;
 use odin_common::{
     angle::{Latitude, Longitude},
     datetime::{self, elapsed_minutes_since, full_hour, secs},
-    fs::{ensure_writable_dir, odin_data_filename, path_str_to_fname},
+    fs::ensure_writable_dir,
+    fname::FilenameBuilder,
     geo::GeoRect,
     strings::{mk_string,to_sorted_string_vec}
 };
@@ -51,6 +52,7 @@ mod errors;
 pub use errors::*;
 
 pub mod fields;
+pub mod profile;
 use fields::{FieldId,LevelId};
 
 const ONE_HOUR: Duration = Duration::from_secs(3600);
@@ -161,6 +163,68 @@ impl HrrrService {
 
         Self::new( fields, levels, dataset_name, hself)
     }
+
+    /// vertical wind profile dataset (isobaric levels available in the wrfsfc product plus 10m/80m above ground).
+    /// Use `profile::read_wind_profile_file(s)` to convert downloaded files into `odin_wx::profile::WindProfiles`
+    pub fn new_wind_profile (hself: ActorHandle<HrrrActorMsg>)->Self {
+        let dataset_name = Arc::new( "wind_profile".to_string());
+        Self::new( wind_profile_fields(), wind_profile_levels(), dataset_name, hself)
+    }
+}
+
+/// the fields of the `wind_profile` dataset
+pub fn wind_profile_fields ()->Vec<FieldId> {
+    use FieldId::*;
+    vec![DPT,HGT,TMP,UGRD,VGRD]
+}
+
+/// the levels of the `wind_profile` dataset
+pub fn wind_profile_levels ()->Vec<LevelId> {
+    use LevelId::*;
+    vec![lev_surface, lev_10_m_above_ground, lev_80_m_above_ground,
+         lev_1000_mb, lev_925_mb, lev_850_mb, lev_700_mb, lev_500_mb, lev_300_mb, lev_250_mb]
+}
+
+/// HRRR GRIB2 UGRD/VGRD components are grid-relative (aligned with the Lambert conformal x/y axes), i.e. they
+/// have to be rotated before they can be used as earth-relative (east/north) components.
+/// This returns `(sin a, cos a)` of the counter-clockwise angle `a` between the grid x-axis of the `grid_srs`
+/// projection and true east, for each of the given `lonlats` (degrees). `dx` is a small step (in grid units)
+/// along the grid x-axis that is used to numerically determine the local grid orientation.
+/// Use [`rotate_to_earth_relative`] to apply the result.
+pub fn grid_rotation_at (grid_srs: &gdal::spatial_ref::SpatialRef, lonlats: &[(f64,f64)], dx: f64) -> Result<Vec<(f32,f32)>> {
+    use gdal::spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef};
+
+    let mut grid_srs = grid_srs.clone();
+    grid_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
+    let mut geo_srs = SpatialRef::from_epsg(4326).map_err(|e| op_failed(e))?;
+    geo_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
+    let to_grid = CoordTransform::new( &geo_srs, &grid_srs).map_err(|e| op_failed(e))?;
+    let to_geo = CoordTransform::new( &grid_srs, &geo_srs).map_err(|e| op_failed(e))?;
+
+    let mut xs: Vec<f64> = lonlats.iter().map(|p| p.0).collect();
+    let mut ys: Vec<f64> = lonlats.iter().map(|p| p.1).collect();
+    to_grid.transform_coords( &mut xs, &mut ys, &mut []).map_err(|e| op_failed(e))?;
+    for x in xs.iter_mut() { *x += dx }
+    to_geo.transform_coords( &mut xs, &mut ys, &mut []).map_err(|e| op_failed(e))?;
+
+    Ok( lonlats.iter().zip( xs.iter().zip( ys.iter())).map( |(&(lon0,lat0),(&lon1,&lat1))| {
+        grid_rotation_angle( lon0, lat0, lon1, lat1)
+    }).collect() )
+}
+
+/// `(sin a, cos a)` of the counter-clockwise angle between true east and the direction from (lon0,lat0) to (lon1,lat1)
+pub(crate) fn grid_rotation_angle (lon0: f64, lat0: f64, lon1: f64, lat1: f64) -> (f32,f32) {
+    let de = (lon1 - lon0) * lat0.to_radians().cos();
+    let dn = lat1 - lat0;
+    let a = dn.atan2(de) as f32;
+    (a.sin(), a.cos())
+}
+
+/// rotate grid-relative wind components `(ug,vg)` into earth-relative `(u,v)` using the `(sin a, cos a)` values
+/// obtained from [`grid_rotation_at`]
+#[inline]
+pub fn rotate_to_earth_relative (ug: f32, vg: f32, sin_a: f32, cos_a: f32) -> (f32,f32) {
+    (ug * cos_a - vg * sin_a, ug * sin_a + vg * cos_a)
 }
 
 impl WxService for HrrrService {
@@ -239,15 +303,17 @@ async fn wait_for (minutes: i64) {
     }
 }
 
-/// generate hrrr filename for given base hour and forecast step (hour from base hour) - this has to adhere to the ODIN data filename convention
+/// generate hrrr filename for given base hour and forecast step (hour from base hour) according to the
+/// [ODIN filename convention](https://odin-fire.org/book/conventions.html), e.g. `bay_area__2026-12-20-2100z__8h__hrrr.grib2`
+/// (`<region>__<forecast date>__<forecast step>__<model>.grib2`)
 fn get_odin_filename (cfg: &HrrrConfig, ds: &WxDataSetRequest, dt: &DateTime<Utc>, step: usize) -> String {
     let date = *dt + hours(step as u32);
-    let fcs = step.to_string();
-    let attrs: &[&str] = &[
-        fcs.as_str(),
-        ds.model_name.as_str()
-    ];
-    odin_data_filename( &ds.region, Some(date), attrs, Some("grib2"))
+    FilenameBuilder::new()
+        .push_str( &ds.region)
+        .push_hmz_dtg( &date)
+        .push_hours_duration( std::time::Duration::from_secs( step as u64 * 3600))
+        .push_str( &ds.model_name)
+        .finish( "grib2")
 }
 
 /// NOMADS file name (e.g. `hrrr.t15z.wrfsfcf08.grib2`)

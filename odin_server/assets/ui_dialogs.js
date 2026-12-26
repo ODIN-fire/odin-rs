@@ -52,7 +52,7 @@ export async function confirm (msg, title="Confirm", okLabel="OK", cancelLabel="
 export async function prompt (msg, defaultValue="", title="Input") {
     let input = createTextInput(defaultValue);
     let dlg = createDialog( title, [createMessage(msg), input], [createButton("Cancel", "cancel"), createButton("OK", "ok")]);
-    input.addEventListener("keydown", (event) => { if (event.key == "Enter") dlg.close("ok"); });
+    onEnterKey( input, () => dlg.close("ok"));
 
     return (await runDialog( dlg, input)) === "ok" ? input.value : null;
 }
@@ -84,9 +84,9 @@ export async function loginDialog (opts={}) {
     preventCancel( dlg);
 
     // Enter submits with the method of the respective field
-    user.input.addEventListener("keydown", (e) => { if (e.key == "Enter") dlg.close( methods[0]); });
-    if (code) code.input.addEventListener("keydown", (e) => { if (e.key == "Enter") dlg.close("totp"); });
-    if (pw) pw.input.addEventListener("keydown", (e) => { if (e.key == "Enter") dlg.close("password"); });
+    onEnterKey( user.input, () => dlg.close( methods[0]));
+    if (code) onEnterKey( code.input, () => dlg.close("totp"));
+    if (pw) onEnterKey( pw.input, () => dlg.close("password"));
 
     let focus = user.input.value ? (code ? code.input : (pw ? pw.input : buttons[0])) : user.input;
     let method = await runDialog( dlg, focus);
@@ -127,7 +127,7 @@ export async function totpSetupDialog (opts={}) {
     contents.push( code.row);
 
     let dlg = createDialog( opts.title || "Authenticator App", contents, [createButton("Cancel", "cancel"), createButton("Verify", "ok")]);
-    code.input.addEventListener("keydown", (e) => { if (e.key == "Enter") dlg.close("ok"); });
+    onEnterKey( code.input, () => dlg.close("ok"));
     return (await runDialog( dlg, code.input)) === "ok" ? code.input.value.trim() : null;
 }
 
@@ -142,7 +142,7 @@ export async function newPasswordDialog (opts={}) {
         let pw2 = createField( "repeat", "password", "", "new-password");
         contents.push( pw.row, pw2.row);
         let dlg = createDialog( opts.title || "Password", contents, [createButton("Cancel", "cancel"), createButton("OK", "ok")]);
-        pw2.input.addEventListener("keydown", (e) => { if (e.key == "Enter") dlg.close("ok"); });
+        onEnterKey( pw2.input, () => dlg.close("ok"));
 
         if ((await runDialog( dlg, pw.input)) !== "ok") return null;
         if (pw.input.value.length < minLength) error = `password too short (min ${minLength} characters)`;
@@ -270,7 +270,7 @@ export async function savePath (service, root, filename="", opts={}) {
     });
     rootLabel.addEventListener( "click", () => { ui.clearSelectedListItem( tree); update(); });
     file.input.addEventListener( "input", update);
-    file.input.addEventListener( "keydown", (e) => { if (e.key == "Enter" && !saveButton.disabled) dlg.close("ok"); });
+    onEnterKey( file.input, () => { if (!saveButton.disabled) dlg.close("ok"); });
 
     ui.initializeElement( treeContainer); // ui.js lists need a parent to initialize (wrapper)
     update();
@@ -369,7 +369,7 @@ export async function selectShared (opts={}) {
     tree.addEventListener( "click", update);
     tree.addEventListener( "selectionChanged", update);
     tree.addEventListener( "dblclick", () => { update(); trySelect(); });
-    tree.addEventListener( "keydown", (event) => { if (event.key == "Enter") { event.preventDefault(); trySelect(); }});
+    onEnterKey( tree, trySelect);
 
     ui.initializeElement( treeContainer); // ui.js lists need a parent to initialize (wrapper)
     update();
@@ -527,13 +527,12 @@ function createDialog (title, contents, buttons) {
         if (!b._noClose) b.addEventListener("click", () => dlg.close(b.dataset.result));
         buttonBar.appendChild(b);
     });
-    buttonBar.addEventListener("keydown", (event) => { // Left/Right arrows move focus between buttons, Enter activates
+    buttonBar.addEventListener("keydown", (event) => { // Left/Right arrows move focus between buttons
         if (event.key == "ArrowLeft") moveButtonFocus( buttons, -1);
         else if (event.key == "ArrowRight") moveButtonFocus( buttons, 1);
-        else if (event.key == "Enter" && buttons.includes( document.activeElement)) {
-            event.preventDefault(); // no additional native activation
-            document.activeElement.click();
-        }
+    });
+    onEnterKey( buttonBar, () => { // Enter activates the focused button
+        if (buttons.includes( document.activeElement)) document.activeElement.click();
     });
     dlg.appendChild(buttonBar);
 
@@ -623,6 +622,20 @@ function createTextInput (value) {
     e.classList.add("ui_field", "input", "ui_dialog_input");
     e.value = value;
     return e;
+}
+
+// run `action` on the keyup of an Enter key that was pressed (keydown) within `elem`. Acting on keydown would close
+// the dialog before the keypress, which would then go to the element that gets the focus back after the dialog is
+// closed - usually the button that opened the dialog, i.e. Enter would immediately re-open it. Checking for a
+// preceding keydown keeps the keyup of an Enter that opened the dialog from closing it right away
+function onEnterKey (elem, action) {
+    let isEnterDown = false;
+    elem.addEventListener("keydown", (e) => {
+        if (e.key == "Enter") { e.preventDefault(); isEnterDown = true; }
+    });
+    elem.addEventListener("keyup", (e) => {
+        if (e.key == "Enter" && isEnterDown) { isEnterDown = false; e.preventDefault(); action(e); }
+    });
 }
 
 // `noClose` buttons don't close the dialog when clicked (the caller has to add a click handler)

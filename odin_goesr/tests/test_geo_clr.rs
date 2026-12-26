@@ -153,10 +153,10 @@ fn test_pixel () {
 fn test_entry_names () {
     let date = Utc.with_ymd_and_hms( 2026, 11, 20, 20, 31, 18).unwrap();
     let e = GeoClrEntry::new( "mosaic", date, std::path::Path::new("/tmp"));
-    assert_eq!( e.layer_name(), "geoclr_mosaic_20261120T203118Z");
-    assert_eq!( parse_geoclr_entry_file_name( "geoclr_mosaic_20261120T203118Z.tif"), Some( ("mosaic".to_string(), date)));
-    assert_eq!( parse_geoclr_entry_file_name( "geoclr_G19_20261120T203118Z.tif"), Some( ("G19".to_string(), date)));
-    assert!( parse_geoclr_entry_file_name( "geoclr_mosaic_20261120T203118Z.tmp.tif").is_none());
+    assert_eq!( e.layer_name(), "geoclr__mosaic__2026-11-20-203118z");
+    assert_eq!( parse_geoclr_entry_file_name( "geoclr__mosaic__2026-11-20-203118z.tif"), Some( ("mosaic".to_string(), date)));
+    assert_eq!( parse_geoclr_entry_file_name( "geoclr__G19__2026-11-20-203118z.tif"), Some( ("G19".to_string(), date)));
+    assert!( parse_geoclr_entry_file_name( "geoclr__mosaic__2026-11-20-203118z.tmp.tif").is_none());
     assert!( parse_geoclr_entry_file_name( "foo.tif").is_none());
 }
 
@@ -178,7 +178,7 @@ fn test_geoclr_store () {
     assert!( store.entries.windows(2).all( |w| w[0].date <= w[1].date));
 
     let v = update.json_value();
-    assert_eq!( v["removed"][0], "geoclr_G19_20261120T203118Z");
+    assert_eq!( v["removed"][0], "geoclr__G19__2026-11-20-203118z");
     assert_eq!( v["added"]["product"], "G19");
     assert_eq!( store.json_value()["entries"][0]["date"], t(41).timestamp_millis()); // newest first
 }
@@ -188,13 +188,13 @@ fn test_cached_geoclr_store () {
     let dir = std::env::temp_dir().join( format!("test_cached_geoclr_{}", std::process::id()));
     let _ = std::fs::remove_dir_all( &dir);
     std::fs::create_dir_all( &dir).unwrap();
-    for m in [31, 36, 41, 46] { std::fs::write( dir.join( format!("geoclr_mosaic_20261120T20{m}18Z.tif")), "").unwrap(); }
-    std::fs::write( dir.join( "geoclr_mosaic_20261120T205118Z.tmp.tif"), "").unwrap();
+    for m in [31, 36, 41, 46] { std::fs::write( dir.join( format!("geoclr__mosaic__2026-11-20-20{m}18z.tif")), "").unwrap(); }
+    std::fs::write( dir.join( "geoclr__mosaic__2026-11-20-205118z.tmp.tif"), "").unwrap();
     std::fs::write( dir.join( "foo.txt"), "").unwrap();
 
     let store = load_cached_geoclr_store( &dir, 3);
     assert_eq!( store.entries.iter().map( |e| e.layer_name()).collect::<Vec<_>>(),
-                vec!["geoclr_mosaic_20261120T203618Z", "geoclr_mosaic_20261120T204118Z", "geoclr_mosaic_20261120T204618Z"]);
+                vec!["geoclr__mosaic__2026-11-20-203618z", "geoclr__mosaic__2026-11-20-204118z", "geoclr__mosaic__2026-11-20-204618z"]);
     assert_eq!( std::fs::read_dir( &dir).unwrap().count(), 3); // dropped, tmp and unknown files are removed
     std::fs::remove_dir_all( &dir).unwrap();
 }

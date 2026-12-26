@@ -193,7 +193,7 @@ with the path of the `*.vrt` file that references the tile data.
 
 The `raycast` and `blockcache` modules compute the first intersection of rays (e.g. camera view directions) with the
 terrain. The main use is to compute the geo location of image points (e.g. from image segmentation) of cameras with
-known position and view direction - see `Camera::locate_image_points(..)` in [odin_alertca](../odin_alertca/odin_alertca.md).
+known position and view direction - see `Camera::locate_image_points(..)` in [odin_lookout](../odin_lookout/odin_lookout.md).
 
 Rays are specified as `RayQuery` objects and computed by the process that has the local DEM, i.e. this is part of the
 `DemSource` interface:

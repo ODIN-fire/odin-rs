@@ -26,6 +26,7 @@ use uom::si::{f32::V, f64::{Length, Power, ThermodynamicTemperature}, length::me
 use csv;
 use async_trait::async_trait;
 use bit_set::BitSet;
+use odin_common::fname::FilenameBuilder;
 use odin_common::{
     angle::{Angle180, Latitude, Longitude}, cartesian3::{dist_squared, find_closest_index, Cartesian3}, 
     cartographic::{earth_radius_at_geodetic_latitude, Cartographic}, cos, 
@@ -110,7 +111,7 @@ trait FirmsHotspotImporter: HotspotImporter {
 
     fn file_path (&self, source: &str, date: DateTime<Utc>)->PathBuf {
         let now = datetime::utc_now();
-        let fname = format!("{}_{:4}-{:02}-{:02}_{:02}{:02}.csv", source, date.year(), date.month(), date.day(), date.hour(), date.minute());
+        let fname = FilenameBuilder::new().push_str( source).push_hmz_dtg( &date).finish( "csv");
         self.get_cache_dir().join(Path::new(&fname))
     }
 }

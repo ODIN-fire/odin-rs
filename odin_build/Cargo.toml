@@ -1,6 +1,6 @@
 [package]
 name = "odin_build"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [[bin]]
@@ -20,7 +20,7 @@ rand = { workspace = true }
 
 toml = "0.9.5"
 cargo_toml = "0.22.3"
-flate2 = "1.1.1"
+flate2 = { workspace = true }
 brotli = "8.0.2"
 minifier = "0.3.6"
 

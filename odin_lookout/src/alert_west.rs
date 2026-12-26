@@ -37,12 +37,11 @@ use uom::si::{f64::Length, length::meter};
 
 use odin_actor::prelude::*;
 use odin_common::{
-    angle::{Angle360, Angle90}, datetime::{EpochMillis, deserialize_duration}, fs::ensure_writable_dir,
-    geo::GeoPoint3, net::{download_url, NO_HEADERS}
+    angle::{Angle360, Angle90}, datetime::{EpochMillis, deserialize_duration}, geo::GeoPoint3
 };
 use crate::{
-    actor::{LookoutActorMsg, SourceUpdate}, errors::{op_failed, Result},
-    camera_key, image_dir, image_filename, overlay::overlay_camera_name,
+    actor::{LookoutActorMsg, SourceUpdate}, errors::Result,
+    camera_key, get_bytes, retrieve_images, overlay::overlay_camera_name,
     ActiveCameras, Camera, CameraConnector, CameraInfo, CameraKind
 };
 
@@ -437,32 +436,6 @@ impl AlertWestData {
     }
 }
 
-pub async fn get_bytes (client: &Client, url: &str)->Result<Vec<u8>> {
-    let response = client.get( url).send().await?;
-    if !response.status().is_success() { return Err( op_failed!("request {url} failed: {}", response.status())) }
-    Ok( response.bytes().await?.to_vec())
-}
-
-/// download the image of a camera into the cache dir and set its `image` field. Returns false if the download failed
-pub async fn retrieve_image (client: &Client, camera: &mut Camera)->bool {
-    let Some(url) = &camera.image_url else { return false };
-    let dir = image_dir( &camera.source);
-    if let Err(e) = ensure_writable_dir( &dir) { eprintln!("cannot write image dir {dir:?}: {e}"); return false }
-
-    let fname = image_filename( camera);
-    let path = dir.join( &fname);
-    if !path.is_file() {
-        match download_url( client, url, NO_HEADERS, &path).await {
-            Ok(len) if len > 0 => {}
-            Ok(_) => { let _ = std::fs::remove_file( &path); return false }
-            Err(e) => { eprintln!("error retrieving image {url}: {e}"); let _ = std::fs::remove_file( &path); return false }
-        }
-    }
-    (camera.labels, camera.attributes) = odin_common::label::annotation_status( &path); // in case the image was annotated before
-    camera.image = Some( format!("{}/{}", odin_common::fs::sanitize_filename( &camera.source), fname));
-    true
-}
-
 /// the http based AlertWest connector
 pub struct AlertWestConnector {
     config: AlertWestConfig,
@@ -537,7 +510,7 @@ async fn run_connector (mut data: AlertWestData, hself: ActorHandle<LookoutActor
 
         let mut updates: Vec<Camera> = Vec::with_capacity( changed.len());
         for chunk in changed.chunks_mut( config.max_jobs.max(1)) {
-            let results = futures_join( &client, chunk).await;
+            let results = retrieve_images( &client, chunk).await;
             for (camera, ok) in chunk.iter().zip( results) {
                 if ok {
                     last_images.insert( camera.id.clone(), camera.last_update);
@@ -560,24 +533,6 @@ async fn run_connector (mut data: AlertWestData, hself: ActorHandle<LookoutActor
             res = active.changed() => { if res.is_err() { return } }
         }
     }
-}
-
-/// concurrently retrieve the images of a chunk of cameras
-async fn futures_join (client: &Client, chunk: &mut [Camera])->Vec<bool> {
-    let mut set = tokio::task::JoinSet::new();
-    for (i, camera) in chunk.iter().enumerate() {
-        let client = client.clone();
-        let mut camera = camera.clone();
-        set.spawn( async move { let ok = retrieve_image( &client, &mut camera).await; (i, ok, camera) });
-    }
-    let mut results = vec![false; chunk.len()];
-    while let Some(res) = set.join_next().await {
-        if let Ok((i, ok, camera)) = res {
-            results[i] = ok;
-            chunk[i] = camera;
-        }
-    }
-    results
 }
 
 /* #endregion connector */

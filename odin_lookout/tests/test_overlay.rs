@@ -17,7 +17,7 @@
 //! tests for reading camera values from ALERTWest (AlertCalifornia) image overlays
 
 use chrono::{TimeZone, Utc};
-use odin_lookout::overlay::{canonical_image_name, overlay_camera_name, parse_image_overlay, parse_overlay_date};
+use odin_lookout::overlay::{canonical_image_name, overlay_camera_name, parse_canonical_image_name, parse_image_overlay, parse_overlay_date};
 
 #[test]
 fn test_parse_overlay () {
@@ -83,5 +83,7 @@ fn test_canonical_name () {
     assert_eq!( overlay_camera_name( "Briones Tabletop"), "brionestabletop");
 
     let date = Utc.with_ymd_and_hms( 2026, 11, 3, 21, 38, 53).unwrap(); // 13:38:53 PST
-    assert_eq!( canonical_image_name( "blackmtscc", &date, 12.6, 359.6), "blackmtscc__2026-11-03_133853__13__0");
+    assert_eq!( canonical_image_name( "blackmtscc", &date, 12.6, 359.6), "blackmtscc__2026-11-03-133853__13x__0deg");
+    assert_eq!( parse_canonical_image_name( "blackmtscc__2026-11-03-133853__13x__0deg"), Some( ("blackmtscc".to_string(), date, 13.0, 0.0)));
+    assert!( parse_canonical_image_name( "blackmtscc__2026-11-03_133853__13__0").is_none()); // old format
 }

@@ -40,7 +40,7 @@ use odin_common::{
     datetime::{as_days, as_minutes,ymd, days},
     collections::get_cond_range,
     strings::{format_float},
-    fs::{ensure_writable_dir, filepath_contents_as_string, odin_data_filename},
+    fs::{ensure_writable_dir, filepath_contents_as_string},
     geo::{GeoPoint, GeoRect},
     net::{get_deserialized_json_response,get_deserialized_cached_json_response},
     num_type::{NumericType,average}, sliced,
@@ -69,6 +69,7 @@ pub use actor::OpenMeteoActorMsg;
 
 pub mod convert;
 pub mod grid;
+pub mod profile;
 
 use crate::errors::OdinOpenMeteoError;
 pub type Result<T> = std::result::Result<T,errors::OdinOpenMeteoError>;

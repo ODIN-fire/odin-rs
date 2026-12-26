@@ -57,3 +57,30 @@ by means of [`odin_gdal::grid::create_grid_ds(..)`](../odin_gdal/odin_gdal.md).
 
 While `odin_openmeteo` does not automatically perform such conversions it has a `odin_openmeteo::convert` module that provides
 convenience functions which can be used by clients to post-process the JSON data obtained from Open-Meteo.
+
+## Wind Profiles
+
+The `odin_openmeteo::profile` module retrieves vertical wind profiles from pressure level data, which are returned as
+model independent [`odin_wx::profile::WindProfiles`](../odin_wx/odin_wx.md). This is the primary source for upper air
+winds in ODIN (e.g. to estimate smoke plume drift from [`odin_nexrad`](../odin_nexrad/odin_nexrad.md) volume data).
+Queries are defined by a `WindProfileQuery` (model, bounding box, start/end hour, pressure and above ground levels).
+The default levels are 1000-500hPa in 25hPa steps, 450-200hPa in 50hPa steps and 10m/80m above ground. For each
+pressure level the query retrieves wind speed and direction, geopotential height, temperature and relative humidity.
+
+```rust
+let query = WindProfileQuery::new( ModelId::ncep_hrrr_conus, bbox, start, end);
+let profiles = get_wind_profiles( &config, &query).await?;
+let (u,v) = profiles.wind_at( &pos, 3000.0, &date).unwrap(); // m/s at 3000m MSL
+```
+
+Responses use the native grid points of the model and can get large (about 3.5kB per point and hour for the default
+levels, i.e. a 1°x1° HRRR bbox over 6h results in about 25MB of JSON), hence queries should be restricted to the area,
+time interval and levels of interest. Responses are cached in `<ODIN-root>/cache/odin_openmeteo/` (only if they could
+be parsed). Pressure levels that are below ground for a sample point are filtered by
+`WindProfiles::valid_wind_profile(..)`.
+
+The `get_wind_profiles` tool can be used to retrieve profiles for a given bounding box and print area mean profiles:
+
+```shell
+cargo run --bin get_wind_profiles -- --hours 2 -- -121.0 39.5 -120.8 39.7
+```

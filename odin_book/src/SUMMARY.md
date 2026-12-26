@@ -12,6 +12,7 @@
     - [Conventions](conventions.md)
     - [Crate Anatomy](crate_anatomy.md)
     - [Documentation](documentation.md)
+    - [Video Clips](video_clips.md)
 
 - [4. System Crates](sys_crates.md)
     - [odin_build](odin_build/odin_build.md)
@@ -51,7 +52,6 @@
 
 - [5. Application Domain Crates](app_crates.md)
     - [odin_adsb](odin_adsb/odin_adsb.md)
-    - [odin_alertca](odin_alertca/odin_alertca.md)
     - [odin_lookout](odin_lookout/odin_lookout.md)
     - [odin_fires](odin_fires/odin_fires.md)
     - [odin_bushfire](odin_bushfire/odin_bushfire.md)

@@ -1,0 +1,551 @@
+{
+ "type": "FeatureCollection",
+ "features": [
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -121.843697,
+     37.11042,
+     1150
+    ]
+   },
+   "properties": {
+    "id": "lomaprieta-cam01",
+    "name": "Loma Prieta",
+    "stream_ids": [
+     "Axis-LomaPrieta"
+    ],
+    "fov_lft": [
+     -122.11211763803279,
+     36.91602676839494
+    ],
+    "fov_rt": [
+     -122.20169652522448,
+     37.15626940755812
+    ],
+    "fov_center": [
+     -122.19124428167959,
+     37.028005663288106
+    ],
+    "fov": 51.37,
+    "ProdNbr": "Q6075-E",
+    "az_current": 253.44,
+    "tilt_current": -3.86,
+    "zoom_current": 185,
+    "ptz_updated_ts": 1792789446,
+    "state": "CA",
+    "county": "santaclara",
+    "isp": "cruzio",
+    "sponsor": "pge",
+    "region": "SCU",
+    "last_frame_ts": 1792789488
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -122.093903,
+     37.222698,
+     980
+    ]
+   },
+   "properties": {
+    "id": "mtbielawski-cam01",
+    "name": "Mt. Bielawski",
+    "stream_ids": [
+     "Axis-MtBielawski"
+    ],
+    "fov_lft": [
+     -122.04261264009241,
+     36.93644336601137
+    ],
+    "fov_rt": [
+     -122.39019035212749,
+     37.05552604051982
+    ],
+    "fov_center": [
+     -122.23741935134193,
+     36.957086044088165
+    ],
+    "fov": 62.8,
+    "ProdNbr": "Q6055-E",
+    "az_current": 203.28,
+    "tilt_current": -6.49,
+    "zoom_current": 1,
+    "ptz_updated_ts": 1792789447,
+    "state": "CA",
+    "county": "santacruz",
+    "isp": "ridgewireless",
+    "sponsor": "pge",
+    "region": "CZU",
+    "last_frame_ts": 1792789493
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -121.834267,
+     37.11935,
+     1080
+    ]
+   },
+   "properties": {
+    "id": "mtchual-cam01",
+    "name": "Mt. Chual",
+    "stream_ids": [
+     "Axis-MtChaul"
+    ],
+    "fov_lft": [
+     -122.19263743692504,
+     37.07516347298973
+    ],
+    "fov_rt": [
+     -122.04736406316289,
+     37.35330981064111
+    ],
+    "fov_center": [
+     -122.16902592818104,
+     37.23051695352908
+    ],
+    "fov": 62.8,
+    "ProdNbr": "Q6055-E",
+    "az_current": 292.61,
+    "tilt_current": -8.79,
+    "zoom_current": 1,
+    "ptz_updated_ts": 1792789447,
+    "state": "CA",
+    "county": "santaclara",
+    "isp": "geolinks",
+    "sponsor": "pge",
+    "region": "SCU",
+    "last_frame_ts": 1792789517
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -121.642899,
+     37.341301,
+     1285
+    ]
+   },
+   "properties": {
+    "id": "mthamiltonscc-cam01",
+    "name": "Mt. Hamilton SCC 1",
+    "stream_ids": [
+     "Axis-MtHamiltonSCC1"
+    ],
+    "fov_lft": [
+     -121.90359405637864,
+     37.139677045849005
+    ],
+    "fov_rt": [
+     -121.98269040811294,
+     37.44440591747134
+    ],
+    "fov_center": [
+     -121.99909227282343,
+     37.28286201729946
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": 258.34,
+    "tilt_current": -4.85,
+    "zoom_current": 1,
+    "ptz_updated_ts": 1792789447,
+    "state": "CA",
+    "county": "santaclara",
+    "isp": "lickobservatory",
+    "sponsor": "pge",
+    "region": "SCU",
+    "last_frame_ts": 1792789515
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -118.089951,
+     36.565666,
+     1383
+    ]
+   },
+   "properties": {
+    "id": "alabamahills-cam01",
+    "name": "Alabama Hills 1",
+    "stream_ids": [
+     "Axis-AlabamaHills1"
+    ],
+    "fov_lft": [
+     -118.28365091713623,
+     36.80939997398719
+    ],
+    "fov_rt": [
+     -117.89625108286377,
+     36.80939997398719
+    ],
+    "fov_center": [
+     -118.089951,
+     36.85481956807006
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": null,
+    "tilt_current": null,
+    "zoom_current": null,
+    "ptz_updated_ts": null,
+    "state": "CA",
+    "county": "inyo",
+    "isp": "lonepinecommunications",
+    "sponsor": "calfire",
+    "region": "BDU",
+    "last_frame_ts": 1792789502
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -121.847187,
+     37.194245,
+     180
+    ]
+   },
+   "properties": {
+    "id": "almaden-cam02",
+    "name": "Almaden 2",
+    "stream_ids": [
+     "Axis-Almaden2"
+    ],
+    "fov_lft": [
+     -122.04248788337429,
+     37.43797897398719
+    ],
+    "fov_rt": [
+     -121.65188611662572,
+     37.43797897398719
+    ],
+    "fov_center": [
+     -121.847187,
+     37.483398568070065
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": null,
+    "tilt_current": null,
+    "zoom_current": null,
+    "ptz_updated_ts": null,
+    "state": "CA",
+    "county": "santaclara",
+    "isp": "digitalpath",
+    "sponsor": "pge",
+    "region": "SCU",
+    "last_frame_ts": 1792789511
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -122.624847,
+     41.610207,
+     1784
+    ]
+   },
+   "properties": {
+    "id": "antelopeyreka-cam02",
+    "name": "Antelope Mtn. (Yreka) 2",
+    "stream_ids": [
+     "Axis-AntelopeYreka2"
+    ],
+    "fov_lft": [
+     -122.83292384717654,
+     41.85394097398719
+    ],
+    "fov_rt": [
+     -122.41677015282346,
+     41.85394097398719
+    ],
+    "fov_center": [
+     -122.624847,
+     41.899360568070065
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": null,
+    "tilt_current": null,
+    "zoom_current": null,
+    "ptz_updated_ts": null,
+    "state": "CA",
+    "county": "siskiyou",
+    "isp": "digitalpath",
+    "sponsor": "calfire",
+    "region": "SKU",
+    "last_frame_ts": 1792789523
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -122.294601,
+     37.386902,
+     706
+    ]
+   },
+   "properties": {
+    "id": "allenpeak-cam01",
+    "name": "Allen Peak",
+    "stream_ids": [
+     "Axis-AllenPeak"
+    ],
+    "fov_lft": [
+     -122.1155916948343,
+     37.13514872181984
+    ],
+    "fov_rt": [
+     -122.48184309687409,
+     37.13895820314986
+    ],
+    "fov_center": [
+     -122.29936456030457,
+     37.0977732044176
+    ],
+    "fov": 60.43,
+    "ProdNbr": "Q6075-E",
+    "az_current": 180.75,
+    "tilt_current": -1.72,
+    "zoom_current": 55,
+    "ptz_updated_ts": 1792789445,
+    "state": "CA",
+    "county": "sanmateo",
+    "isp": "ridgewireless",
+    "sponsor": "calfire",
+    "region": "CZU",
+    "last_frame_ts": 1792789500
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -122.266777,
+     38.452831,
+     805
+    ]
+   },
+   "properties": {
+    "id": "atlas-cam01",
+    "name": "Atlas Peak 1",
+    "stream_ids": [
+     "Axis-Atlas"
+    ],
+    "fov_lft": [
+     -122.62497663432305,
+     38.38267403654856
+    ],
+    "fov_rt": [
+     -122.54467059378551,
+     38.64322406995932
+    ],
+    "fov_center": [
+     -122.6257020909633,
+     38.5206760163567
+    ],
+    "fov": 55.22,
+    "ProdNbr": "Q6055-E",
+    "az_current": 283.57,
+    "tilt_current": -1.31,
+    "zoom_current": 111,
+    "ptz_updated_ts": 1792789446,
+    "state": "CA",
+    "county": "napa",
+    "isp": "napa",
+    "sponsor": "pge",
+    "region": "LNU",
+    "last_frame_ts": 1792789506
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -121.236002,
+     39.938406,
+     2188
+    ]
+   },
+   "properties": {
+    "id": "baldeaglemtn-cam01",
+    "name": "Bald Eagle Mtn. 1",
+    "stream_ids": [
+     "Axis-BaldEagleMtn1"
+    ],
+    "fov_lft": [
+     -121.01357285372768,
+     39.70490127369658
+    ],
+    "fov_rt": [
+     -121.09145926121789,
+     39.671334121075596
+    ],
+    "fov_center": [
+     -121.05121496377332,
+     39.68634291001493
+    ],
+    "fov": 13.61,
+    "ProdNbr": "Q6075-E",
+    "az_current": 150.66,
+    "tilt_current": -3.15,
+    "zoom_current": 2447,
+    "ptz_updated_ts": 1792789445,
+    "state": "CA",
+    "county": "plumas",
+    "isp": "digitalpath",
+    "sponsor": "pge",
+    "region": "LMU",
+    "last_frame_ts": 1792789489
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -118.318413,
+     33.339062,
+     195
+    ]
+   },
+   "properties": {
+    "id": "avalon-cam02",
+    "name": "Avalon 2",
+    "stream_ids": [
+     "Axis-Avalon2"
+    ],
+    "fov_lft": [
+     -118.49303620278988,
+     33.58871590411376
+    ],
+    "fov_rt": [
+     -118.14378979721013,
+     33.58871590411376
+    ],
+    "fov_center": [
+     -118.318413,
+     33.62821556807006
+    ],
+    "fov": 60.6,
+    "ProdNbr": "Q6355-LE",
+    "az_current": null,
+    "tilt_current": null,
+    "zoom_current": null,
+    "ptz_updated_ts": null,
+    "state": "CA",
+    "county": "losangeles",
+    "isp": "geolinks",
+    "sponsor": "sce",
+    "region": "LAC",
+    "last_frame_ts": 0
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -118.627884,
+     34.074585,
+     748
+    ]
+   },
+   "properties": {
+    "id": "hel69b-cam01",
+    "name": "LACFD Helibase 69 Bravo E",
+    "stream_ids": [
+     "Axis-Hel69B"
+    ],
+    "fov_lft": [
+     -118.37689736919589,
+     34.275556827241616
+    ],
+    "fov_rt": [
+     -118.30213439440323,
+     33.97063190228975
+    ],
+    "fov_center": [
+     -118.28577875742234,
+     34.13213403872181
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": 78.52,
+    "tilt_current": -3.04,
+    "zoom_current": 1,
+    "ptz_updated_ts": 1792789446,
+    "state": "CA",
+    "county": "losangeles",
+    "isp": "hpwren",
+    "sponsor": "sce",
+    "region": "LAC",
+    "last_frame_ts": 1792789525
+   }
+  },
+  {
+   "type": "Feature",
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     -118.570206,
+     35.041489,
+     2361
+    ]
+   },
+   "properties": {
+    "id": "cummingsmtn-cam01",
+    "name": "Cummings Mtn. 1",
+    "stream_ids": [
+     "Axis-CummingsMtn1"
+    ],
+    "fov_lft": [
+     -118.76022422650163,
+     35.28522297398719
+    ],
+    "fov_rt": [
+     -118.38018777349836,
+     35.28522297398719
+    ],
+    "fov_center": [
+     -118.570206,
+     35.33064256807006
+    ],
+    "fov": 65.1,
+    "ProdNbr": "Q6075-E",
+    "az_current": null,
+    "tilt_current": null,
+    "zoom_current": null,
+    "ptz_updated_ts": null,
+    "state": "CA",
+    "county": "kern",
+    "isp": "creativewireless",
+    "sponsor": "calfire",
+    "region": "KRN",
+    "last_frame_ts": 1792618623
+   }
+  }
+ ]
+}

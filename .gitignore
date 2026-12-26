@@ -6,6 +6,8 @@ book/
 local/
 .idea/
 .vscode/
+.claude/
+CLAUDE.local.md
 rustc-ice*.txt
 odin_book/external/
 _odin_*

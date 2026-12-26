@@ -11,7 +11,6 @@ ScrubConfig (
         Matcher( glob: "odin_*/**/*", exclude: ["odin_elmfire/*", "odin_nfdrs/*"], max_age: None),
 
         //--- crate specific max ages (keep in sync with crate data lifetimes)
-        Matcher( glob: "odin_alertca/*", max_age: Some( Duration(secs: 3600, nanos: 0))),       // 1h (> max_history * update_interval)
         Matcher( glob: "odin_fems/*", max_age: Some( Duration(secs: 21600, nanos: 0))),         // 6h
         Matcher( glob: "odin_hrrr/*", max_age: Some( Duration(secs: 21600, nanos: 0))),         // 6h (input for odin_wind)
         Matcher( glob: "odin_wind/*", max_age: Some( Duration(secs: 21600, nanos: 0))),         // 6h (active region DEMs are touched on use)

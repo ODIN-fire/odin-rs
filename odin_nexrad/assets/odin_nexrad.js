@@ -59,6 +59,7 @@ var catalog = new Map();
 var serverInfo = {};   // init message: { regions:[{name,stations}], defaultRegion, maxSubscriptions, maxLargeSubscriptions, mosaic }
 var currentRegion = undefined;  // name of the named region our subscriptions correspond to (if any)
 var pendingRegion = undefined;  // name of the requested region (until we get the server response)
+var catalogRegion = undefined;  // name of the region that filters the available stations list (undefined: all)
 var isRejected = false;         // last request was rejected (don't store the resulting subscriptions)
 
 // subscribed stations: id -> { id, name, kind, lat, lon, extent, products: { <product name>: [ entry,.. ] (newest first) }, entity, infoEntity }
@@ -103,8 +104,27 @@ var catalogFilter = (s) => true;
 var isPicking = false;
 var nexradWindow = undefined;
 
+// volumetric reflectivity grids. These are shared between users - the server sends the list of available ones
+// ({name, file, date, created, west, south, east, north, nx, ny, nz, z0, dz, sources, nValid, nObserved, maxDbz, ..})
+var volumeConfig = Object.assign( { url: "nexrad/volume", showBox: true, boxColor: "#ffffffb0", boxWidth: 1.5, minDbz: 10, opacity: 0.8, stepSize: 1.0, colors: [[0,"#9ec8d8"],[30,"#f0e020"],[60,"#ff00ff"]] }, config.volume);
+var volumes = [];                 // available volumes (newest first)
+var shownVolumes = new Map();     // file -> { primitive, shader } of shown volumes
+var loadingVolumes = new Set();   // files that are being retrieved
+var volumeArea = undefined;       // main.GeoRect (degrees) selected for the next computation
+var isVolumePending = false;      // computation requested, waiting for server response
+var pendingVolume = undefined;    // placeholder list item of the pending computation { name, isPending: true }
+var volumeMinDbz = volumeConfig.minDbz;
+var volumeOpacity = volumeConfig.opacity;
+const VOLUME_CUT_SIDES = ["west", "south", "east", "north", "top", "bottom"];
+var volumeCutSide = "west";       // the side from which shown volumes are cut (display only)
+var volumeCutPercent = 0;         // how much of the volume is cut away from that side [0-100]
+var isShowVolumeBox = volumeConfig.showBox; // show wireframes of the (cut) bounding boxes of shown volumes
+var volumeView = undefined;
+var volumeComputeBtn = undefined;
+
 var stationDataSource = odinCesium.createDataSource( "nexrad", config.layer.show);
-var catalogDataSource = odinCesium.createDataSource( "nexrad-catalog", false);
+var catalogDataSource = odinCesium.createDataSource( "nexrad-catalog", config.catalog.show);
+var volumeBoxDataSource = odinCesium.createDataSource( "nexrad-volume-box", isShowVolumeBox);
 
 /* #endregion data */
 
@@ -116,6 +136,8 @@ initStationView();
 config.products.forEach(p => initEntryView(p.name));
 initValueView();
 initCatalogView();
+initVolumeView();
+ui.setChoiceItems( WID + ".volume.cutSide", VOLUME_CUT_SIDES, VOLUME_CUT_SIDES.indexOf( volumeCutSide));
 
 odinCesium.initLayerPanel( WID, config, showNexrad);
 odinCesium.setEntitySelectionHandler( stationSelection);
@@ -141,7 +163,7 @@ function createWindow() {
         ui.Panel("subscribed stations", true)(
             (stationView = ui.List(WID + ".stations", 6, selectStation, null, null, zoomToStation)),
             ui.RowContainer()(
-                (cursorText = ui.VarText( null, WID + ".cursor", "12rem")),
+                (cursorText = ui.VarText( null, WID + ".cursor", "7.5rem")),
                 (showLatestCb = ui.CheckBox("latest showing", toggleShowLatest, WID + ".showLatest", config.showLatest)),
                 ui.HorizontalSpacer(1),
                 (overviewCb = ui.CheckBox("overview", toggleOverview, WID + ".overview", isOverview)),
@@ -167,9 +189,29 @@ function createWindow() {
                 )
             )
         ),
+        ui.Panel("volume", false, WID + ".volumePanel")(
+            ui.GeoRectEntryGroup( WID + ".volume.area", {
+                pick: (setValue) => odinCesium.enterGeoRect( setValue),
+                keySuggestion: "rect/",
+                onChange: (rect) => { volumeArea = rect; },
+                zoom: zoomToVolumeArea
+            }),
+            ui.RowContainer()(
+                (volumeComputeBtn = ui.Button("compute", computeVolume)),
+                ui.HorizontalSpacer(1),
+                ui.Button("save", saveSelectedVolume),
+                ui.Button("remove", removeSelectedVolume),
+                ui.HorizontalSpacer(1),
+                ui.Button("hide all", hideAllVolumes),
+                ui.HorizontalSpacer(1),
+                ui.CheckBox("show box", toggleShowVolumeBox, WID + ".volume.showBox", isShowVolumeBox)
+            ),
+            (volumeView = ui.List( WID + ".volumes", 5, null, null, null, zoomToSelectedVolume))
+        ),
         ui.Panel("available stations", false, WID + ".catalogPanel",
                  (showCatalogCb = ui.CheckBox("show", toggleShowCatalog, WID + ".showCatalog", config.catalog.show)))(
             ui.RowContainer()(
+                ui.HorizontalSpacer(0.5),
                 ui.Choice("region", WID + ".region", regionChanged, "8rem"),
                 ui.HorizontalSpacer(1),
                 (catalogInfoText = ui.VarText( null, WID + ".catalogInfo", "16rem"))
@@ -181,12 +223,21 @@ function createWindow() {
                 ui.CheckBox("tdwr", catalogFilterChanged, WID + ".filter.tdwr", true),
                 ui.CheckBox("subscribed", catalogFilterChanged, WID + ".filter.subscribed", false)
             ),
-            (catalogView = ui.List( WID + ".catalog", 8, selectCatalogStation, null, null, zoomToCatalogStation))
+            ui.RowContainer("end")(
+                ui.Button("subscribe all", subscribeAllShown),
+                (catalogView = ui.List( WID + ".catalog", 8, selectCatalogStation, null, null, zoomToCatalogStation))
+            )
         ),
         ui.Panel("display", false)(
             ui.CheckBox("nearest station on top", toggleNearestOnTop, WID + ".nearestOnTop", isNearestOnTop),
             ui.Slider("max age [min]", WID + ".maxAge", maxAgeChanged, { min: 5, max: 60, step: 5, fmt: util.f_0, value: maxAge }),
-            ui.Slider("opacity", WID + ".opacity", opacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: opacity })
+            ui.Slider("surface opacity", WID + ".opacity", opacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: opacity }),
+            ui.Slider("volume opacity", WID + ".volume.opacity", volumeOpacityChanged, { min: 0, max: 1.0, step: 0.05, fmt: util.f_2, value: volumeOpacity }),
+            ui.Slider("volume min dBZ", WID + ".volume.minDbz", volumeMinDbzChanged, { min: -10, max: 60, step: 1, fmt: util.f_0, value: volumeMinDbz }),
+            ui.RowContainer()(
+                ui.Choice("volume cut", WID + ".volume.cutSide", volumeCutSideChanged, "6rem"),
+                ui.Slider("[%]", WID + ".volume.cutPercent", volumeCutPercentChanged, { min: 0, max: 100, step: 5, fmt: util.f_0, value: volumeCutPercent })
+            )
         ),
     );
 }
@@ -229,6 +280,19 @@ function initCatalogView() {
         { name: "id", width: "3.5rem", attrs: [], map: s => s.id },
         { name: "name", width: "12rem", attrs: [], map: s => util.maxString( s.name, 30) },
         { name: "", tip: "pre-subscribed (always imported, has history)", width: "1rem", attrs: [], map: s => s.configured ? "●" : "" }
+    ]);
+}
+
+function initVolumeView() {
+    ui.setListItemDisplayColumns( volumeView, ["fit", "header"], [
+        { name: "show", tip: "show volume", width: "2.5rem", attrs: [], map: v => v.isPending ? "⏳" : ui.createCheckBox( isVolumeShown( v), toggleShowVolume) },
+        { name: "name", width: "10rem", attrs: [], map: v => util.maxString( v.name, 24) },
+        ui.listItemSpacerColumn(0.5),
+        { name: "date", tip: "scan time of newest station volume", width: "9rem", attrs: ["fixed", "alignRight"], map: v => v.isPending ? "computing.." : util.toLocalMDHMSString( v.date) },
+        { name: "stn", tip: "number of participating stations", width: "2rem", attrs: ["fixed", "alignRight"], map: v => v.isPending ? "" : v.sources.length },
+        { name: "max", tip: "max reflectivity [dBZ]", width: "2.5rem", attrs: ["fixed", "alignRight"], map: v => v.isPending ? "" : (v.maxDbz === null || v.maxDbz === undefined) ? "-" : util.f_0.format( v.maxDbz) },
+        ui.listItemSpacerColumn(0.5),
+        { name: "store", tip: "permanent (∞: saved in data/) or transient (⏲: temp cache/)", width: "2.5rem", attrs: ["alignRight"], map: v => v.isPending ? "" : v.permanent ? "∞" : "⏲" }
     ]);
 }
 
@@ -510,20 +574,46 @@ function unsubscribeAll() {
     unsubscribe( [...stations.keys()]);
 }
 
-// selecting a named region replaces all subscriptions
+// selecting a named region only filters the available stations list (use "subscribe all" to subscribe them)
 function regionChanged (event) {
     let name = ui.getSelectedChoiceValue( ui.getChoice( event.target));
-    let ids = regionStations( name);
-    if (ids) {
-        pendingRegion = name;
-        subscribe( ids, true);
+    let region = regionStations( name) ? name : undefined;
+    if (region !== catalogRegion) {
+        catalogRegion = region;
+        catalogFilterChanged();
     }
 }
 
 function updateRegionChoice() {
     let names = (serverInfo.regions || []).map( r => r.name);
+    if (catalogRegion && !names.includes( catalogRegion)) catalogRegion = undefined;
     let items = [ "-", ...names ];
-    ui.setChoiceItems( WID + ".region", items, currentRegion ? items.indexOf( currentRegion) : 0);
+    ui.setChoiceItems( WID + ".region", items, catalogRegion ? items.indexOf( catalogRegion) : 0);
+}
+
+// the stations that are currently shown in the available stations list
+function shownCatalogStations() {
+    return [...catalog.values()].filter( catalogFilter);
+}
+
+// subscribe all stations of the available stations list. To avoid overloading server and client this is only done if
+// the list does not have more than config.catalog.maxSubscribeAll entries and the result does not exceed the server limit
+function subscribeAllShown() {
+    let shown = shownCatalogStations();
+    let maxShown = config.catalog.maxSubscribeAll || 10;
+    if (shown.length > maxShown) {
+        dialogs.alert( `too many stations in the list (${shown.length}) - please narrow the filter or region to at most ${maxShown} stations`);
+        return;
+    }
+    let ids = shown.map( s => s.id).filter( id => !stations.has( id));
+    if (ids.length == 0) return;
+
+    let max = serverInfo.maxLargeSubscriptions || serverInfo.maxSubscriptions;
+    if (max && stations.size + ids.length > max) {
+        dialogs.alert( `this would exceed the max number of NEXRAD station subscriptions (${max}, ${stations.size} subscribed)`);
+        return;
+    }
+    subscribe( ids);
 }
 
 function toggleSubscription (event) {
@@ -550,9 +640,10 @@ function isShowCatalog() {
     return ui.isCheckBoxSelected( showCatalogCb);
 }
 
+// the available stations are shown independently of the NEXRAD layer visibility (they are a selection aid)
 function toggleShowCatalog (event) {
     if (event) event.stopPropagation(); // the checkbox is in the panel header - don't also expand/collapse the panel
-    catalogDataSource.show = isLayerVisible && isShowCatalog();
+    catalogDataSource.show = isShowCatalog();
     updateCatalogEntities();
 }
 
@@ -565,7 +656,10 @@ function catalogFilterChanged (event) {
     let tdwr = ui.isCheckBoxSelected( ui.getCheckBox( WID + ".filter.tdwr"));
     let subscribedOnly = ui.isCheckBoxSelected( ui.getCheckBox( WID + ".filter.subscribed"));
 
+    let regionIds = catalogRegion ? new Set( regionStations( catalogRegion)) : undefined;
+
     catalogFilter = (s) => {
+        if (regionIds && !regionIds.has( s.id)) return false;
         if (s.kind === "tdwr" ? !tdwr : !nexrad) return false;
         if (subscribedOnly && !stations.has( s.id)) return false;
         return !re || re.test( s.id) || re.test( s.name);
@@ -574,13 +668,12 @@ function catalogFilterChanged (event) {
 }
 
 function refreshCatalogDisplay() {
-    let list = [...catalog.values()].filter( catalogFilter);
+    let list = shownCatalogStations();
     let sel = ui.getSelectedListItem( catalogView);
     ui.setListItems( catalogView, list);
     if (sel && catalog.has( sel.id)) ui.setSelectedListItem( catalogView, catalog.get( sel.id));
 
-    let regionInfo = currentRegion ? `region ${currentRegion}` : "custom";
-    ui.setVarText( catalogInfoText, `${stations.size} subscribed (${regionInfo}), ${catalog.size} available`);
+    ui.setVarText( catalogInfoText, `${list.length} of ${catalog.size} shown, ${stations.size} subscribed`);
     updateCatalogEntities();
 }
 
@@ -788,12 +881,11 @@ function updateCursor() {
     let text;
     if (isOverview) {
         let t = referenceTime();
-        text = (t !== undefined) ? util.toLocalMDHMSString( t) + (overviewTime === undefined ? " (latest ovw)" : " (overview)")
-                                 : (allMosaics( activeProduct).length > 0 ? "-" : "no overview");
+        text = (t !== undefined) ? util.toLocalMDHMSString(t) : "";
     } else if (cursorTime !== undefined) {
-        text = util.toLocalMDHMSString( cursorTime) + (isShowLatest() ? " (latest)" : "");
+        text = util.toLocalMDHMSString( cursorTime);
     } else {
-        text = (shown.size > 0) ? "manual" : "-";
+        text = (shown.size > 0) ? "manual" : "";
     }
     ui.setVarText( cursorText, text);
     updateViews();
@@ -912,7 +1004,6 @@ function opacityChanged (event) {
 function showNexrad (cond) { // layer panel
     isLayerVisible = cond;
     stationDataSource.show = cond;
-    catalogDataSource.show = cond && isShowCatalog();
     for (let [id,v] of shown.entries()) v.layer.show = isStationLayerVisible( id);
     for (let ds of overviewDs.values()) ds.show = cond;
     odinCesium.requestRender();
@@ -1168,6 +1259,348 @@ function clearValues() {
 
 /* #endregion value lookup */
 
+/* #region volume ***************************************************************************************************/
+
+// volumetric reflectivity grids are computed by the server (odin_nexrad::volume) for a user defined area from the
+// newest volumes of all stations in range (at the time cursor if we don't follow the latest time steps). The grid
+// is retrieved as gzip compressed u8 codes (0: not observed, 1: no echo, >1: Level II reflectivity code) in
+// lon (fastest), lat, height order and displayed as Cesium VoxelPrimitive with an ellipsoid shape
+
+const VOL_NO_DATA_DBZ = -1000.0;  // display values for the no-data / below-threshold codes (always below minDbz)
+const VOL_BELOW_THRESHOLD_DBZ = -999.0;
+
+async function computeVolume() {
+    if (!serverInfo.volume) { dialogs.alert("NEXRAD volumes are not available on this server"); return; }
+    let area = volumeArea;
+    if (!area) { dialogs.alert("please enter or pick a volume area first"); return; }
+    if (isVolumePending) return;
+
+    let name = await dialogs.prompt( "name of the volume snapshot:", "", "NEXRAD Volume");
+    if (name === null) return; // cancelled
+    name = name.trim();
+    if (!name) { dialogs.alert("volume snapshots require a name"); return; }
+
+    let date = (isShowLatest() || cursorTime === undefined) ? undefined : cursorTime;
+    let msg = { name, bbox: [area.west, area.south, area.east, area.north] };
+    if (date !== undefined) msg.date = date;
+
+    setVolumePending( true, name);
+    ws.sendWsMessage( MOD_PATH, "computeVolume", msg);
+}
+
+// pending computations are shown as a placeholder item at the top of the volume list
+function setVolumePending (isPending, name=undefined) {
+    let wasPending = isVolumePending;
+    isVolumePending = isPending;
+    pendingVolume = isPending ? { name, isPending: true } : undefined;
+    if (volumeComputeBtn) ui.setButtonDisabled( volumeComputeBtn, isPending);
+    if (isPending || wasPending) updateVolumeList();
+}
+
+function updateVolumeList() {
+    ui.setListItems( volumeView, pendingVolume ? [pendingVolume, ...volumes] : volumes);
+}
+
+function isVolumeShown (v) {
+    return shownVolumes.has( v.file) || loadingVolumes.has( v.file); // loading counts as shown (it was requested)
+}
+
+// update the list item of a volume file. List items are replaced by each "volumes" message, i.e. we have to look up
+// the current one
+function updateVolumeItem (file) {
+    let v = volumes.find( v => v.file === file);
+    if (v) ui.updateListItem( volumeView, v);
+}
+
+// { volumes: [..] } - the (shared) list of available volumes, newest first. Volumes that are not available anymore
+// (purged on the server) are removed
+function handleVolumes (msg) {
+    volumes = msg.volumes;
+    let files = new Set( volumes.map( v => v.file));
+    for (let file of [...shownVolumes.keys()]) {
+        if (!files.has( file)) removeVolumePrimitive( file);
+    }
+    updateVolumeList();
+}
+
+// the volume we requested - show it
+function handleVolume (msg) {
+    let v = volumes.find( v => v.file === msg.file);
+    if (!v) { // in case the list update did not arrive yet
+        v = msg;
+        volumes = [msg, ...volumes];
+    }
+    setVolumePending( false); // this also updates the list
+    showVolume( v);
+}
+
+async function showVolume (v) {
+    if (shownVolumes.has( v.file) || loadingVolumes.has( v.file)) return;
+    loadingVolumes.add( v.file);
+    try {
+        let response = await fetch( `${volumeConfig.url}/${v.file}`);
+        if (!response.ok) throw new Error( `failed to load volume ${v.file}: ${response.status}`);
+        let codes = new Uint8Array( await response.arrayBuffer());
+        let n = v.nx * v.ny * v.nz;
+        if (codes.length != n) throw new Error( `invalid volume size ${codes.length} (expected ${n})`);
+
+        if (loadingVolumes.has( v.file)) { // not hidden in the meantime
+            addVolumePrimitive( v, codesToDbz( codes));
+        }
+    } catch (e) {
+        console.error( e);
+        dialogs.alert( `failed to load NEXRAD volume ${v.name}`);
+    }
+    loadingVolumes.delete( v.file);
+    updateVolumeItem( v.file);
+}
+
+function hideVolume (v) {
+    loadingVolumes.delete( v.file);
+    removeVolumePrimitive( v.file);
+    updateVolumeItem( v.file);
+}
+
+// make the selected (transient) volume permanent - the server moves it from cache/ to data/ and sends the updated list
+function saveSelectedVolume() {
+    let v = ui.getSelectedListItem( volumeView);
+    if (!v || v.isPending) { dialogs.alert("please select a volume first"); return; }
+    if (v.permanent) { dialogs.alert(`volume ${v.name} is already saved`); return; }
+    ws.sendWsMessage( MOD_PATH, "saveVolume", { file: v.file });
+}
+
+// remove the selected volume (transient or permanent) - this affects all users
+async function removeSelectedVolume() {
+    let v = ui.getSelectedListItem( volumeView);
+    if (!v || v.isPending) { dialogs.alert("please select a volume first"); return; }
+    let kind = v.permanent ? "permanent" : "transient";
+    if (await dialogs.confirm( `remove ${kind} volume ${v.name} for all users?`, "Remove NEXRAD Volume", "Remove")) {
+        hideVolume( v);
+        ws.sendWsMessage( MOD_PATH, "removeVolume", { file: v.file });
+    }
+}
+
+function hideAllVolumes() {
+    loadingVolumes.clear();
+    for (let file of [...shownVolumes.keys()]) removeVolumePrimitive( file);
+    updateVolumeList();
+}
+
+function codesToDbz (codes) {
+    let data = new Float32Array( codes.length);
+    for (let i = 0; i < codes.length; i++) {
+        let c = codes[i];
+        data[i] = (c == 0) ? VOL_NO_DATA_DBZ : (c == 1) ? VOL_BELOW_THRESHOLD_DBZ : (c - 66) / 2;
+    }
+    return data;
+}
+
+function addVolumePrimitive (v, data) {
+    let provider = createVolumeProvider( v, data);
+    let shader = createVolumeShader();
+    let primitive = new Cesium.VoxelPrimitive( { provider: provider, customShader: shader });
+    primitive.stepSize = volumeConfig.stepSize;
+
+    let sv = { primitive, shader, v, box: createVolumeBox() };
+    setVolumeCut( sv);
+    odinCesium.viewer.scene.primitives.add( primitive);
+    shownVolumes.set( v.file, sv);
+    odinCesium.requestRender();
+}
+
+// a single tile VoxelProvider for the ellipsoid shape (bounds are lon/lat in radians and height in meters)
+function createVolumeProvider (msg, data) {
+    return {
+        shape: Cesium.VoxelShapeType.ELLIPSOID,
+        minBounds: new Cesium.Cartesian3( Cesium.Math.toRadians( msg.west), Cesium.Math.toRadians( msg.south), msg.z0),
+        maxBounds: new Cesium.Cartesian3( Cesium.Math.toRadians( msg.east), Cesium.Math.toRadians( msg.north), msg.z0 + msg.nz * msg.dz),
+        dimensions: new Cesium.Cartesian3( msg.nx, msg.ny, msg.nz),
+        names: ["dbz"],
+        types: [Cesium.MetadataType.SCALAR],
+        componentTypes: [Cesium.MetadataComponentType.FLOAT32],
+        minimumValues: [[VOL_NO_DATA_DBZ]],
+        maximumValues: [[95.0]],
+        shapeTransform: Cesium.Matrix4.fromScale( Cesium.Ellipsoid.WGS84.radii), // real ellipsoid (not a sphere)
+        globalTransform: Cesium.Matrix4.IDENTITY,
+        availableLevels: 1,
+        maximumTileCount: 1,
+
+        requestData: function (options) {
+            if (options && options.tileLevel >= 1) return Promise.reject("no volume tiles beyond level 0");
+            return Promise.resolve( Cesium.VoxelContent.fromMetadataArray( [data]));
+        }
+    };
+}
+
+// the GLSL color ramp function for the configured dBZ color stops
+function glslColorRamp() {
+    let stops = volumeConfig.colors.map( ([dbz,clr]) => [dbz, Cesium.Color.fromCssColorString( clr)]);
+    let f = (x) => x.toFixed(4);
+    let vec = (c) => `vec3(${f(c.red)},${f(c.green)},${f(c.blue)})`;
+
+    let s = "vec3 dbzColor (float dbz) {\n";
+    s += `  if (dbz <= ${f(stops[0][0])}) return ${vec(stops[0][1])};\n`;
+    for (let i = 1; i < stops.length; i++) {
+        let [d0,c0] = stops[i-1];
+        let [d1,c1] = stops[i];
+        s += `  if (dbz <= ${f(d1)}) return mix(${vec(c0)}, ${vec(c1)}, (dbz - ${f(d0)}) / ${f(d1 - d0)});\n`;
+    }
+    s += `  return ${vec(stops[stops.length-1][1])};\n}\n`;
+    return s;
+}
+
+function createVolumeShader() {
+    return new Cesium.CustomShader({
+        uniforms: {
+            u_minDbz: { type: Cesium.UniformType.FLOAT, value: volumeMinDbz },
+            u_opacity: { type: Cesium.UniformType.FLOAT, value: volumeOpacity },
+        },
+        fragmentShaderText: glslColorRamp() + `
+            void fragmentMain (FragmentInput fsInput, inout czm_modelMaterial material) {
+                float dbz = fsInput.metadata.dbz;
+                if (dbz < u_minDbz) { // includes not observed and no-echo cells
+                    material.alpha = 0.0;
+                } else {
+                    material.diffuse = dbzColor( dbz);
+                    material.alpha = u_opacity * clamp( 0.15 + (dbz - u_minDbz) / 40.0, 0.0, 1.0);
+                }
+            }`
+    });
+}
+
+function removeVolumePrimitive (file) {
+    let sv = shownVolumes.get( file);
+    if (sv) {
+        odinCesium.viewer.scene.primitives.remove( sv.primitive); // this also destroys it
+        sv.box.forEach( e => volumeBoxDataSource.entities.remove( e));
+        shownVolumes.delete( file);
+        odinCesium.requestRender();
+    }
+}
+
+function toggleShowVolume (event) {
+    let cb = ui.getCheckBox( event.target);
+    if (cb) {
+        let v = ui.getListItemOfElement( cb);
+        if (v) {
+            if (ui.isCheckBoxSelected( cb)) showVolume( v); else hideVolume( v);
+        }
+    }
+}
+
+function volumeMinDbzChanged (event) {
+    volumeMinDbz = ui.getSliderValue( event.target);
+    setVolumeUniform( "u_minDbz", volumeMinDbz);
+}
+
+function volumeOpacityChanged (event) {
+    volumeOpacity = ui.getSliderValue( event.target);
+    setVolumeUniform( "u_opacity", volumeOpacity);
+}
+
+function setVolumeUniform (name, value) {
+    if (shownVolumes.size > 0) {
+        shownVolumes.forEach( sv => sv.shader.setUniform( name, value));
+        odinCesium.requestRender();
+    }
+}
+
+// cut away volumeCutPercent of the volume from volumeCutSide. This only sets the clipping bounds of the primitive
+// (in shape coordinates: lon/lat in radians, height in meters), i.e. the grid data is not re-loaded. The box wireframe
+// follows the clipping bounds
+function setVolumeCut (sv) {
+    let v = sv.v;
+    let toRad = Cesium.Math.toRadians;
+    let min = new Cesium.Cartesian3( toRad( v.west), toRad( v.south), v.z0);
+    let max = new Cesium.Cartesian3( toRad( v.east), toRad( v.north), v.z0 + v.nz * v.dz);
+    let p = volumeCutPercent / 100;
+
+    switch (volumeCutSide) {
+        case "west":   min.x += p * (max.x - min.x); break;
+        case "east":   max.x -= p * (max.x - min.x); break;
+        case "south":  min.y += p * (max.y - min.y); break;
+        case "north":  max.y -= p * (max.y - min.y); break;
+        case "bottom": min.z += p * (max.z - min.z); break;
+        case "top":    max.z -= p * (max.z - min.z); break;
+    }
+    sv.primitive.minClippingBounds = min;
+    sv.primitive.maxClippingBounds = max;
+    setVolumeBoxPositions( sv.box, min, max);
+}
+
+// the 12 edge polylines of a volume box wireframe: 4 bottom, 4 top (rhumb lines, i.e. following the constant lat/lon
+// grid lines of the volume) and 4 vertical edges. Note that Cesium renders voxels after all other primitives (VOXELS
+// pass, without depth test), i.e. the voxels are always blended over the box - we can't change that order
+function createVolumeBox() {
+    let material = Cesium.Color.fromCssColorString( volumeConfig.boxColor);
+    let edges = [];
+    for (let i = 0; i < 12; i++) {
+        edges.push( volumeBoxDataSource.entities.add({
+            polyline: {
+                positions: [],
+                width: volumeConfig.boxWidth,
+                material: material,
+                arcType: (i < 8) ? Cesium.ArcType.RHUMB : Cesium.ArcType.NONE
+            }
+        }));
+    }
+    return edges;
+}
+
+// min/max are (lon,lat [rad], height [m]) bounds
+function setVolumeBoxPositions (box, min, max) {
+    let corner = (x, y, z) => Cesium.Cartesian3.fromRadians( x, y, z);
+    let ring = (z) => [ corner( min.x, min.y, z), corner( max.x, min.y, z), corner( max.x, max.y, z), corner( min.x, max.y, z) ];
+    let bottom = ring( min.z);
+    let top = ring( max.z);
+    for (let i = 0; i < 4; i++) {
+        let j = (i + 1) % 4;
+        box[i].polyline.positions = [bottom[i], bottom[j]];
+        box[i + 4].polyline.positions = [top[i], top[j]];
+        box[i + 8].polyline.positions = [bottom[i], top[i]];
+    }
+}
+
+function updateVolumeCuts() {
+    if (shownVolumes.size > 0) {
+        shownVolumes.forEach( sv => setVolumeCut( sv));
+        odinCesium.requestRender();
+    }
+}
+
+function toggleShowVolumeBox (event) {
+    isShowVolumeBox = ui.isCheckBoxSelected( event.target);
+    volumeBoxDataSource.show = isShowVolumeBox;
+    odinCesium.requestRender();
+}
+
+function volumeCutSideChanged (event) {
+    let side = ui.getSelectedChoiceValue( ui.getChoice( event.target));
+    if (side && side !== volumeCutSide) {
+        volumeCutSide = side;
+        updateVolumeCuts();
+    }
+}
+
+function volumeCutPercentChanged (event) {
+    volumeCutPercent = ui.getSliderValue( event.target);
+    updateVolumeCuts();
+}
+
+function zoomToSelectedVolume() {
+    let v = ui.getSelectedListItem( volumeView);
+    if (v && !v.isPending) zoomToVolumeArea( v);
+}
+
+function zoomToVolumeArea (area) {
+    if (area) {
+        let rect = Cesium.Rectangle.fromDegrees( area.west, area.south, area.east, area.north);
+        odinCesium.zoomTo( odinCesium.viewer.camera.getRectangleCameraCoordinates( rect));
+    }
+}
+
+/* #endregion volume */
+
 /* #region websocket messages ***************************************************************************************/
 
 function handleWsMessages (msgType, msg) {
@@ -1177,6 +1610,8 @@ function handleWsMessages (msgType, msg) {
         case "update": handleUpdate( msg); break;
         case "regions": handleRegions( msg); break;
         case "mosaic": handleMosaic( msg); break;
+        case "volume": handleVolume( msg); break;
+        case "volumes": handleVolumes( msg); break;
         case "error": handleError( msg); break;
     }
 }
@@ -1194,12 +1629,14 @@ function handleInit (msg) {
     overviewShown.clear();
     hideAllOverviews();
     if (!msg.mosaic && isOverview) setOverview( false);
+    setVolumePending( false);
+    if (!msg.volume) handleVolumes( { volumes: [] }); // otherwise the server sends the list after the init message
 
     currentRegion = undefined;
     updateRegionChoice();
     ui.setListItems( stationView, []);
     updateEntryViews();
-    refreshCatalogDisplay();
+    catalogFilterChanged(); // regions might have changed
     updateCursor();
 
     sendInitialSubscriptions();
@@ -1219,7 +1656,6 @@ function handleSubscriptions (msg) {
 
     currentRegion = matchingRegion();
     pendingRegion = undefined;
-    updateRegionChoice();
     if (!isRejected) storeSubscriptions();
     isRejected = false;
 
@@ -1316,6 +1752,7 @@ function addMosaic (r, msg) {
 // { msg } - rejected requests (e.g. subscription limits). The server also sends our unchanged subscriptions
 function handleError (msg) {
     console.warn("NEXRAD server error: ", msg.msg);
+    if (isVolumePending) setVolumePending( false);
     isRejected = true;
     pendingRegion = undefined;
     dialogs.alert( msg.msg);

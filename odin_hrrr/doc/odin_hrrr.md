@@ -105,14 +105,42 @@ HrrrDataSetConfig(
 
 The `HrrrActor` supports multiple simultaneous regions of interest. Downloaded 
 [`grib2`](https://old.wmo.int/extranet/pages/prog/www/WMOCodes/Guides/GRIB/GRIB2_062006.pdf) files are stored as they are received
-from the NOAA server in `<ODIN-root>/cache/hrrr/hrrr-wrfsfcf-<region>-<subregion-name>-<date>-<base-hour>+<forecast-step>.grib2
-(e.g. `.../hrrr-wrfsfcf-conus-bigsur-20241019-13+16.grib2`).
+from the NOAA server in `<ODIN-root>/cache/odin_hrrr/<region>__<forecast-date>__<forecast-step>__hrrr.grib2`
+(e.g. `.../bigsur__2026-12-20-2100z__8h__hrrr.grib2`), following the [ODIN filename convention](../conventions.md).
 
 General parameters such as NOAA server URLs and maximum age of cached files can be configured with the `HrrrConfig`
 struct mentioned above. All configuration is supported by the [`odin_build`](../odin_build/odin_build.md) crate, i.e.
 respective serialized (`*.ron`) files can be inlined or looked up from `<ODIN-root>` directories or the source
 repository.
 
+
+### 2.1 Wind Profiles
+
+`HrrrService::new_wind_profile(..)` creates a service for the `wind_profile` dataset, which retrieves the vertical wind
+profile fields that are available through the NOMADS `filter_hrrr_2d.pl` (`wrfsfc`) product:
+
+| field          | levels                                   |
+|----------------|------------------------------------------|
+| `UGRD`, `VGRD` | 10m, 80m AGL, 1000, 925, 850, 700, 500, 300, 250mb |
+| `TMP`, `DPT`   | 1000, 925, 850, 700, 500mb               |
+| `HGT`          | surface, 1000, 850, 700, 500mb           |
+
+Downloaded files can be converted into the model independent
+[`odin_wx::profile::WindProfiles`](../odin_wx/odin_wx.md) with `odin_hrrr::profile::read_wind_profile_file(..)` (single
+forecast step) or `read_wind_profile_files(..)` (merging forecast steps). The conversion
+
+- rotates the grid relative HRRR wind components into earth relative (east, north) components. The rotation angle is
+  computed from the Lambert conformal grid geometry for each cell. The same computation is available for arbitrary
+  (lon,lat) positions with `odin_hrrr::grid_rotation_at(..)` and `rotate_to_earth_relative(..)`, which is used by
+  `odin_wind` to rotate HRRR winds after warping them into the EPSG:4326 WindNinja output grid. Note that HRRR
+  GRIB2 UGRD/VGRD values are always grid-relative - any client that uses them directly has to rotate them
+- estimates missing geopotential heights (925, 300 and 250mb) with the hypsometric equation, extrapolating
+  temperatures along the standard atmosphere lapse rate above 500mb (temperatures themselves are not estimated)
+- computes relative humidity from temperature and dew point
+
+NOMADS does not provide a subregion filter for the full pressure level (`wrfprs`) product. If a higher vertical
+resolution is required use [`odin_openmeteo::profile`](../odin_openmeteo/odin_openmeteo.md) with the `ncep_hrrr_conus`
+model, which provides HRRR data in 25hPa steps.
 
 ## 3. Crate Functions
 

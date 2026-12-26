@@ -87,7 +87,7 @@ export class ImageWindow {
             this.scaleSlider,
             this.cbFullSize,
             ui.Button("1x", ()=>this.nativeScale()),
-            ui.Button("reset", ()=>this.resetSize()),
+            ui.Button("↩︎", ()=>this.resetSize()), // ⇤ ⤺ ↩︎ ⎌
             ui.Button("⬇", ()=>this.downloadImage())
         );
         this.controls.style.flexWrap = "wrap"; // narrow windows (or subclass controls) wrap into additional lines
@@ -95,7 +95,7 @@ export class ImageWindow {
         childElements.push(this.controls);
 
         let e = ui.Window(title, id, "./asset/odin_server/img.svg")(...childElements);
-        ui.setWindowSpotlight(e, true); // this is used by another window
+        //ui.setWindowSpotlight(e, true); // this is used by another window
         this.element = e;
 
         e.style.resize = "both";
@@ -390,7 +390,7 @@ export const TrackableImg = (Base) => class extends Base {
         this.addOverlay( this.hLine);
 
         this.cbTrack = ui.CheckBox( this.opts.trackLabel || "track viewpoint", (e)=>this.setTracking( ui.isCheckBoxSelected(e.target)));
-        this.addControls( ui.HorizontalSpacer(1), this.cbTrack);
+        this.addControls( ui.HorizontalSpacer(0.5), this.cbTrack);
 
         this.onTrackKey = (e)=>this.trackKeyHandler(e);
         this.canvas.addEventListener("mousemove", (e)=>this.trackMouse(e));
@@ -552,7 +552,7 @@ export const LabeledImg = (Base) => class extends Base {
         this.addOverlay( ov);
 
         this.addControls(
-            ui.HorizontalSpacer(1),
+            ui.HorizontalSpacer(0.5),
             ui.RowContainer()( // so that label buttons wrap as a group
                 ui.Button("add", ()=>this.addRect()),
                 (this.delButton = ui.Button("del", ()=>this.deleteSelected())),
@@ -779,13 +779,14 @@ export const LabeledImg = (Base) => class extends Base {
 // mixin that adds a "save" button which calls `opts.saveAction( this.saveData())`, i.e. the save action gets an object
 // with the image URI and the data of all other mixins (e.g. `rects` of LabeledImg, `attributes` of AttributedImg).
 // The save action can be async. Unless it returns (or resolves to) `false` the saved data becomes the new reference
-// for `isModified()`
+// for `isModified()`. Since "save" does not close the window it is followed by a "close" button (closing a window
+// with unsaved changes has to be confirmed, like with the titlebar close button)
 export const SaveableImg = (Base) => class extends Base {
     constructor (...args) {
         super( ...args);
 
         this.saveAction = this.opts.saveAction;
-        this.addControls( ui.HorizontalSpacer(1), ui.Button("save", ()=>this.save()));
+        this.addControls( ui.HorizontalSpacer(0.5), ui.Button("save", ()=>this.save()), ui.Button("close", ()=>this.close()));
     }
 
     async save () {
@@ -882,13 +883,16 @@ export class AnnotationImageWindow extends AttributedImg( SaveableImg( LabeledIm
 
 // a non-modal window to enter the target of a snapshot that is stored on the server as
 // `<root>/<dataset-path>/<filename>.*` and to trigger the snapshot action, which can be repeated (e.g. for different
-// filenames or capture areas). The window shows a tree of the existing dataset paths (which can be extended with "add"),
-// a filename input and the resulting target path. Both inputs are `ui.PathInput`s, i.e. they only accept canonical
-// paths (see `ui.checkCanonicalPath`). Removing paths is up to the clients that show path contents.
+// filenames or capture areas). The window shows a tree of the existing dataset paths (which can be extended with "add"
+// and reduced with "del") and a filename input. Both inputs are `ui.PathInput`s, i.e. they only accept canonical
+// paths (see `ui.checkCanonicalPath`). The reason why the action button is disabled is shown as its tooltip.
 // Windows are owned by client modules, which keep a reference to update them (usually one window per module):
 //   - `setPaths(paths, maxDepth)` : new dataset paths of the server (e.g. from "paths" websocket messages)
 //   - `setFilename(filename)`     : new filename suggestion (replaces user input)
-//   - `setInfo(text)`             : status text (e.g. size of the capture area)
+//   - `setActionMsg(msg, icon)`   : status message left of the "cancel" and action buttons, e.g. set by a long running
+//                                   action while it waits for the server response. `icon` is "spinner" (default, an
+//                                   animated busy symbol), a text symbol (e.g. "✓" or "⚠") or null for no icon
+//   - `clearActionMsg()`          : remove the status message (actions have to clear their messages)
 // `opts`:
 //   root                    - logical root name of the server side snapshot dir (default "snapshot")
 //   paths, maxDepth         - initial dataset paths ('/' separated, relative to root) and max path levels (default 2)
@@ -897,10 +901,15 @@ export class AnnotationImageWindow extends AttributedImg( SaveableImg( LabeledIm
 //   action(path,filename,w) - (async) snapshot action, the button is disabled while it is running
 //   addPath(path)           - (async) request to add a new dataset path (e.g. `addSnapshotPath(..)`). If it resolves to
 //                             `{paths}` they are set right away, otherwise the window waits for `setPaths(..)`
+//   removePath(path)        - (async) request to remove a dataset path with all its contents (e.g.
+//                             `SnapshotTree.requestRemovePath(..)`). The "del" button is only shown if this is set
+//   countFiles(path)        - number of snapshots below `path` (all levels, e.g. `SnapshotTree.countFiles(..)`). Removing
+//                             non-empty paths (or paths with unknown contents if this is not set) has to be confirmed
 //   validateFilename(path,filename) - optional client check (e.g. for existing files). Returns an error string if invalid
-//   closeAction()           - called when the window is closed
+//   closeAction()           - called when the window is closed ("cancel" or close button)
 //   x, y                    - initial position
-// New paths are added below the selected path (click on the root label to clear the selection)
+// New paths are added below the selected path (click on the root label to clear the selection), "del" removes the
+// selected path
 export class SnapshotWindow {
     constructor (title, id, opts={}) {
         this.opts = opts;
@@ -925,25 +934,31 @@ export class SnapshotWindow {
         });
         this.newPath.addEventListener( "keydown", (e) => { if (e.key == "Enter") this.addPath(); });
         this.addButton = ui.Button( "add", () => this.addPath());
+        this.delButton = opts.removePath ? ui.Button( "del", () => this.removePath()) : null;
 
         this.filename = ui.PathInput( "filename", id + ".filename", "24rem", {
             maxDepth: 1, placeHolder: "filename without extension", inputAction: () => this.update()
         });
         this.filename.addEventListener( "keydown", (e) => { if (e.key == "Enter" && !this.actionButton.disabled) this.runAction(); });
 
-        this.target = ui.createElement("DIV", "ui_snapshot_target");
-        this.info = ui.VarText( "", id + ".info", "16rem");
+        this.actionIcon = ui.createElement("SPAN", "ui_action_icon");
+        this.actionText = ui.createElement("SPAN", "ui_action_text");
+        this.actionMsg = ui.createElement("DIV", "ui_action_msg");
+        this.actionMsg.append( this.actionIcon, this.actionText);
+        this.cancelButton = ui.Button( "cancel", () => this.close());
         this.actionButton = ui.Button( opts.actionLabel || "save", () => this.runAction());
 
+        let pathButtons = this.delButton ? [this.addButton, this.delButton] : [this.addButton];
+        let pathTree = ui.createElement("DIV", "ui_snapshot_paths"); // to align the root label with the tree
+        pathTree.append( this.rootLabel, this.tree);
+
         this.element = ui.Window( title, id, "./asset/odin_server/img.svg")(
-            this.rootLabel,
-            this.tree,
-            ui.RowContainer("end")( this.newPath, this.addButton),
+            pathTree,
+            ui.RowContainer("end")( this.newPath, ...pathButtons),
             this.filename,
-            this.target,
-            ui.RowContainer()( this.info, ui.HorizontalSpacer(1), this.actionButton)
+            ui.RowContainer("end")( this.actionMsg, this.cancelButton, this.actionButton)
         );
-        ui.setWindowSpotlight( this.element, true); // transient task window (like ImageWindows)
+        ui.setWindowSpotlight( this.element, true); // transient task window - this is not supposed to stay open in the background
         this.element.closeAction = () => { // called by ui.closeWindow (close button) or ui.removeWindow (close())
             if (this.element.isConnected) this.element.remove(); // ui.Window windows are permanent (only hidden by closeWindow)
             this.windowClosed();
@@ -996,8 +1011,21 @@ export class SnapshotWindow {
         this.update();
     }
 
-    setInfo (text) {
-        ui.setVarText( this.info, text || "");
+    // show a status message (e.g. "capturing..") next to the "cancel" and action buttons. `icon` is "spinner" (animated
+    // busy symbol), a text symbol or null
+    setActionMsg (msg, icon="spinner") {
+        this.actionText.textContent = msg || "";
+        this.actionIcon.classList.toggle( "spinner", icon === "spinner");
+        this.actionIcon.textContent = (icon && icon !== "spinner") ? icon : "";
+        this.actionIcon.style.display = icon ? "" : "none";
+        this.actionMsg.classList.add( "show");
+    }
+
+    clearActionMsg () {
+        this.actionMsg.classList.remove( "show");
+        this.actionText.textContent = "";
+        this.actionIcon.textContent = "";
+        this.actionIcon.classList.remove( "spinner");
     }
 
     // the selected dataset path or null
@@ -1033,11 +1061,10 @@ export class SnapshotWindow {
 
     update () {
         let path = this.getPath();
-        let filename = this.getFilename();
         let err = this.inputError();
-        this.target.textContent = err ? err : `${this.root}/${path}/${filename}`;
-        this.target.classList.toggle( "invalid", !!err);
         ui.setButtonDisabled( this.actionButton, !!err || this.isRunning);
+        if (err) this.actionButton.title = err; else this.actionButton.removeAttribute("title");
+        if (this.delButton) ui.setButtonDisabled( this.delButton, !path || this.isRunning);
 
         let newPath = this.newPathValue();
         ui.setButtonDisabled( this.addButton, !newPath || !!newPath.error);
@@ -1072,6 +1099,29 @@ export class SnapshotWindow {
             dialogs.alert( `failed to add path ${np.path}: ${e.message || e}`, "Snapshot Path");
         }
         this.update();
+    }
+
+    // remove the selected dataset path. Non-empty paths (or paths with unknown contents) have to be confirmed
+    async removePath () {
+        let path = this.getPath();
+        if (!path || !this.opts.removePath) return;
+        let prefix = path + "/";
+        let nPaths = this.paths.filter( p => p.startsWith( prefix)).length;
+        let nFiles = this.opts.countFiles ? this.opts.countFiles( path) : undefined;
+        if (nFiles === undefined || nFiles > 0 || nPaths > 0) {
+            let contents = (nFiles === undefined) ? `all its contents and ${nPaths} sub-path(s)` : `${nFiles} snapshot(s) and ${nPaths} sub-path(s)`;
+            if (!await dialogs.confirm( `permanently remove dataset path "${path}" with ${contents}?`,
+                                        "Remove Dataset Path", "Remove", "Cancel")) return;
+        }
+        ui.setButtonDisabled( this.delButton, true);
+        try {
+            let res = await this.opts.removePath( path);
+            if (res && res.paths) this.setPaths( res.paths, res.maxDepth);
+            else this.setPaths( this.paths.filter( p => p !== path && !p.startsWith( prefix))); // don't wait for setPaths()
+        } catch (e) {
+            dialogs.alert( `failed to remove path ${path}: ${e.message || e}`, "Snapshot Path");
+        }
+        if (this.isOpen()) this.update();
     }
 
     async runAction () {
@@ -1181,7 +1231,7 @@ export class AttributesWindow {
             ui.RowContainer("end")( this.saveButton)
         );
         e.style.width = opts.width || "36rem";
-        ui.setWindowSpotlight( e, true); // transient task window (like ImageWindows)
+        //ui.setWindowSpotlight( e, true); // transient task window (like ImageWindows)
         this.element = e;
         this.setCaption( opts.caption);
 
@@ -1295,18 +1345,21 @@ export class SnapshotTree {
                                              (e) => this.contextMenu(e), (e) => this.openSelected(e))(
             ui.MenuItem( "remove", () => this.removeSelected(), id + ".remove")
         );
+
+        if (opts.mapName) ui.setNodeNameMap(this.element, opts.mapName); // optional node name mapping (e.g. calling util.odinFnameDotted())
     }
 
     // set the display columns of snapshot rows (has to be called after the element is initialized). Directory rows
     // only show the "ann" (directory attributes) and "#" (annotated/total snapshots below) columns
-    setColumns (columns=[]) {
-        let ls = this.opts.labelsSymbol || "◳";
-        let as = this.opts.attributesSymbol || "✎";
-        ui.setListItemDisplayColumns( ui.getList( this.id), ["fit", "header"], [
-            { name: "ann", tip: `annotations: label rectangles (${ls}) and/or attributes (${as})`, width: "2.5rem", attrs: [],
-              map: e => e.isDir ? (e.attributes ? as : "") : ((e.labels ? ls : "") + (e.attributes ? as : "")) },
-            { name: "#", tip: "annotated / total snapshots of directory (all levels)", width: "4.5rem", attrs: ["fixed", "alignRight"],
-              map: e => e.isDir ? (e.total ? `${e.annotated}/${e.total}` : "") : "" },
+    setColumns(columns = []) {
+        let lblSym = this.opts.labelsSymbol || "◰";
+        let attrSym = this.opts.attributesSymbol || "✎";
+
+        ui.setListItemDisplayColumns(ui.getList(this.id), ["fit", "header"], [
+            {
+                name: "ann", tip: `children, labels: ${lblSym}, yaml: ${attrSym}`, width: "5rem", attrs: ["alignRight", "fixed"],
+                map: e => getAnnotations(e, attrSym, lblSym)
+            },
             ...(columns.length ? [ ui.listItemSpacerColumn(1) ] : []),
             ...columns.map( c => ({ ...c, map: e => e.isDir ? "" : c.map(e) }))
         ]);
@@ -1346,6 +1399,15 @@ export class SnapshotTree {
     //--- public interface
 
     hasFile (file) { return this.entries.some( e => e.file === file); }
+
+    // number of snapshots below dataset `path` (all levels)
+    countFiles (path) {
+        let prefix = path + "/";
+        return this.entries.filter( e => e.file.startsWith( prefix)).length;
+    }
+
+    // request removal of dataset `path` with all its contents (throws on failure, e.g. for `SnapshotWindow.removePath`)
+    requestRemovePath (path) { return this.requestRemove( { path }); }
 
     selectFile (file) { ui.selectNodePath( this.element, file); }
 
@@ -1411,12 +1473,17 @@ export class SnapshotTree {
         }
 
         try {
-            let response = await fetch( this.opts.removeUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( req) });
-            if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
-            if (req.file) this.removeFile( req.file); else this.removePath( req.path); // don't wait for the broadcast
+            await this.requestRemove( req);
         } catch (err) {
             dialogs.alert( `failed to remove ${req.file || req.path}: ${err.message}`, "Remove Snapshot");
         }
+    }
+
+    // POST a remove request (`{file}` or `{path}`) to the server and update the tree without waiting for the broadcast
+    async requestRemove (req) {
+        let response = await fetch( this.opts.removeUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( req) });
+        if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+        if (req.file) this.removeFile( req.file); else this.removePath( req.path);
     }
 
     // double click on a tree node: open (or raise) the window of the selected snapshot or directory
@@ -1577,6 +1644,25 @@ export class SnapshotTree {
             }
         }
     }
+}
+
+function getAnnotations(e, attrSym, lblSym) {
+    let s = "";
+    if (e.isDir) {
+        if  (e.total) s = `${e.annotated}/${e.total}`;
+        if (e.attributes) {
+            if (s.length > 0) s += " ";
+            s += attrSym;
+        }
+    } else {
+        if (e.attributes) s = attrSym;
+        if (e.labels) {
+            if (s.length > 0) s += " ";
+            s += lblSym;
+        }
+    }
+
+    return s;
 }
 
 // the text content of `url` or undefined if it can't be retrieved

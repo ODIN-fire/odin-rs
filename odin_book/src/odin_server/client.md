@@ -509,9 +509,9 @@ entered with `ui.PathInput` fields (input normalization and validation, see `ui.
 checked on the server with `odin_common::fs::is_canonical_rel_path(..)`. Servers register the path routes with
 `odin_server::add_snapshot_path_routes(..)` (list and add dataset paths, broadcast of a `paths` message) and send
 `paths_ws_msg(..)` on new connections. Clients enter snapshot targets through the non-modal `ui_windows.SnapshotWindow`
-(dataset path tree, "add" for new paths, filename input and a module provided action) or `RectSnapshotWindow` (with an
+(dataset path tree, "add"/"del" for new/removed paths, filename input, "cancel" and a module provided action) or `RectSnapshotWindow` (with an
 additional `GeoRectEntryGroup` for the snapshot area). Clients keep a reference to their window to update paths
-(`setPaths(paths, maxDepth)`), the filename suggestion (`setFilename(..)`) and status (`setInfo(..)`).
+(`setPaths(paths, maxDepth)`) and the filename suggestion (`setFilename(..)`).
 
 Stored snapshots are shown with a `ui_windows.SnapshotTree`, to which modules forward the `snapshots`, `snapshot`,
 `paths`, `snapshotRemoved` and `snapshotPathRemoved` messages of their service. The tree shows dataset paths (greyed,

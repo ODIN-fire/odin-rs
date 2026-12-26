@@ -15,10 +15,10 @@
  */
 
 //! pre-compute viewshed polygons of selected fixed (PTZ, static) cameras. Results are stored as the same
-//! `$ODIN_ROOT/data/odin_lookout/vsh/<source>/<id>__<lon>_<lat>_<height>.geojson.gz` files the server creates for on-demand
+//! `$ODIN_ROOT/data/odin_lookout/vsh/<source>/<id>__<lon>_<lat>__<height>m.geojson.gz` files the server creates for on-demand
 //! viewshed requests (and uses if they exist), with the viewshed parameters and DEM of the `LookoutConfig`. Cameras are
 //! either the configured cameras of the `LookoutConfig`, explicit camera keys or all cameras within a bounding box.
-//! Camera positions are taken from the current source data (e.g. ALERTWest catalog and PTZ states)
+//! Camera positions are taken from the current source data (e.g. ALERTWest catalog and PTZ states, ALERTCalifornia cameras)
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 use anyhow::{Result, anyhow};
@@ -26,7 +26,7 @@ use reqwest::Client;
 use odin_common::{BoundingBox, define_cli, fs::EnvPathBuf, report_config_error};
 use odin_dem::DemSource;
 use odin_lookout::{
-    alert_west::{AlertWestData, get_bytes, parse_catalog, parse_ptz_cameras}, load_config,
+    alert_west::{AlertWestData, parse_catalog, parse_ptz_cameras}, alert_ca::{AlertCaData, parse_cameras}, get_bytes, load_config,
     viewshed::{compute_fixed_viewshed, fixed_vsh_path}, Camera, CameraKind, LookoutConfig, SourceConfig
 };
 
@@ -113,6 +113,13 @@ async fn get_source_cameras (config: &LookoutConfig)->Result<HashMap<Arc<str>,Ca
                 let mut data = AlertWestData::new( c.clone(), config.fov_dist);
                 data.set_catalog( parse_catalog( &get_bytes( &client, &c.catalog_url).await?)?);
                 data.set_ptz( parse_ptz_cameras( &get_bytes( &client, &c.cameras_url).await?)?);
+                for info in data.infos() {
+                    if let Some(camera) = data.camera( &info.id) { cameras.insert( camera.key.clone(), camera); }
+                }
+            }
+            SourceConfig::AlertCa(c) => {
+                let mut data = AlertCaData::new( c.clone(), config.fov_dist);
+                data.set_cameras( parse_cameras( &get_bytes( &client, &c.cameras_url).await?)?);
                 for info in data.infos() {
                     if let Some(camera) = data.camera( &info.id) { cameras.insert( camera.key.clone(), camera); }
                 }

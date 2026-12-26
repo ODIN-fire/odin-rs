@@ -29,7 +29,7 @@ use uom::si::{
     heat_flux_density::{watt_per_square_meter}
 };
 
-use odin_common::{utm::UtmRect, geo::GeoRect, fs::odin_data_filename, num_type::NumericType, datetime::hours};
+use odin_common::{utm::UtmRect, geo::GeoRect, fname::FilenameBuilder, num_type::NumericType, datetime::hours};
 use odin_gdal::{
     get_driver_for_extension, get_driver_by_name, get_gtiff_create_opts, get_gtiff_driver, CslStringList, set_band_meta, GdalType, is_gtiff_driver,
     errors::OdinGdalError,
@@ -214,8 +214,10 @@ pub fn create_hourly_geo_ds<T,P,U,F> (
             push_timestep( &d.hourly, ts, &mut tgt_vs); // the passed-in closure that pushes the fields we are interested in
         }
 
-        let step = (*date - basedate).num_hours().to_string();
-        let fname = odin_data_filename( region, Some(basedate), &[ &step, model_name, dataset_name], Some(file_ext));
+        let step = std::time::Duration::from_secs( (*date - basedate).num_hours().max(0) as u64 * 3600);
+        let fname = FilenameBuilder::new()
+            .push_str( region).push_hmz_dtg( &basedate).push_hours_duration( step).push_str( model_name).push_str( dataset_name)
+            .finish( file_ext);
         let path = tgt_dir.as_ref().to_path_buf().join( fname);
         let create_opts = if is_gtiff_driver(&raster_driver) {
             RasterCreationOptions::from_iter( ["COMPRESS=DEFLATE", "PREDICTOR=2"])
@@ -306,7 +308,7 @@ pub fn wn_utm_grid_to_hrrr<P,T> (region: &str, model_name: &str, utm_grid: &UtmG
     let mut paths: Vec<PathBuf> = Vec::with_capacity(n_steps);
     for i in 0..n_steps {
         let date = start.clone() + hours(i as u64);
-        let fname = odin_data_filename( region, Some(date), &[ model_name ], Some("tif"));
+        let fname = FilenameBuilder::new().push_str( region).push_hmz_dtg( &date).push_str( model_name).finish( "tif");
         let path = tgt_dir.as_ref().to_path_buf().join( fname);
 
         let mut ds = create_utm_ds( &path, &copts, utm_rect, x_res, y_res, tstep + i, nodata, &utm_grid.data, n_bands, push_hrrr_timestep)?;

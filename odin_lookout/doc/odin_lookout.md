@@ -1,7 +1,7 @@
 # odin_lookout
 
 `odin_lookout` imports, monitors and displays still images from wildfire related camera networks, most notably from the 
-vast collection of [AlertWest.org](https://www.alertwest.org/) cameras. 
+vast collection of [AlertWest.org](https://www.alertwest.org/) and [ALERTCalifornia](https://alertcalifornia.org/) cameras.
 
 Ultimately the crate is more than just a multi-source importer and visualizer - its server part will include running 
 AI models on the imported images to detect incidents (e.g. early smoke patterns), which can then automatically trigger
@@ -14,8 +14,8 @@ networks we envision it as part of a larger, automated processing pipeline:
 ```
    heterogeneous camera networks
    ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
-   │ ALERTWest    │ │ DOT, FAA     │ │ UAS, mobile  │ ...
-   │ PTZ cameras  │ │ static cams  │ │ cameras      │
+   │ ALERTWest,   │ │ DOT, FAA     │ │ UAS, mobile  │ ...
+   │ ALERTCa PTZ  │ │ static cams  │ │ cameras      │
    └──────┬───────┘ └──────┬───────┘ └──────┬───────┘
           │ images, camera state (location, orientation, FOV)
  ┏━━━━━━━━┿━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓   other ODIN crates
@@ -43,11 +43,12 @@ networks we envision it as part of a larger, automated processing pipeline:
  └───────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Technically, the `odin_lookout` crate is a generalization of (and stand-in replacement for) its 
-[`odin_alertca`](../odin_alertca/odin_alertca.md) predecessor, differing from it in four main design decisions:
+Technically, the `odin_lookout` crate is a generalization of (and replacement for) its former `odin_alertca`
+predecessor (which only supported a fixed list of ALERTCalifornia cameras and is now the [ALERTCalifornia](#alertcalifornia)
+connector), differing from it in four main design decisions:
 
-1. **multi-provider, multi-type cameras** - cameras come from data source specific *connectors* (initially
-   [ALERTWest](https://www.alertwest.org/)) and can be PTZ, static or mobile (airborne, ground) cameras. 
+1. **multi-provider, multi-type cameras** - cameras come from data source specific *connectors* (currently
+   [ALERTWest](https://www.alertwest.org/) and [ALERTCalifornia](https://alertcalifornia.org/)) and can be PTZ, static or mobile (airborne, ground) cameras. 
    Yes - we also target still-image processing from drones in `odin_lookout` by means of dedicated (UAS-specific) connectors
 2. **on-demand, explicit user subscriptions with automatic cleanup** - instead of a fixed list of cameras that is
    broadcast to all users, each user (connection) subscribes to the cameras it wants to see, in addition to an optional
@@ -115,17 +116,50 @@ max error 2.4%).
 The zoom values of both endpoints are raw device values (e.g. 1..9999 for Axis cameras), not zoom factors. The
 `zoom` of `odin_lookout` cameras is therefore the magnification `1 + k·(zoom-1)` from the calibrated model (e.g.
 raw 1154 → 6.1x), which is comparable between camera types and providers. Cameras of uncalibrated types have no
-`zoom`. Computing FOVs from raw zoom values also means we don't need OCR of image overlays (as in `odin_alertca`) since the endpoint reports
+`zoom`. Computing FOVs from raw zoom values also means we don't need OCR of image overlays since the endpoint reports
 pan/tilt/zoom at the image time.
 
 Retrieved images are stored in `$ODIN_ROOT/cache/odin_lookout/alert_west/` under the same canonical names that
 `normalize_files` uses (see [Image Overlays and Normalized Image Files](#image-overlays-and-normalized-image-files)),
-e.g. `mtchaul__2026-12-09_135048__1__293.jpg`. The camera name is the lower case camera host name without `axis-`
+e.g. `mtchaul__2026-12-09-135048__1x__293deg.jpg`. The camera name is the lower case camera host name without `axis-`
 prefix (static cameras: catalog name without spaces), the date is the reported image time and the zoom is the
 calibrated magnification (which might differ by one from the overlay zoom factor due to rounding).
 
-Note that ALERTWest camera ids differ from AlertCalifornia ids (e.g. `mtchual-cam01` is `2154`). The example
-`configs/lookout.ron` contains the same SF Bay Area cameras as `odin_alertca/configs/sf_bay_area.ron`.
+Note that ALERTWest camera ids differ from ALERTCalifornia ids (e.g. `mtchual-cam01` is `2154`). The example
+`configs/lookout.ron` contains the same SF Bay Area cameras as `configs/lookout_alertca.ron`.
+
+### ALERTCalifornia
+
+ALERTWest also includes the [ALERTCalifornia](https://alertcalifornia.org/) cameras, but ALERTCalifornia runs its own
+servers, i.e. the `alert_ca` connector (`AlertCa( AlertCaConfig(..))` source) is mostly used as a backup. It only
+needs one public file:
+
+| URL                                                                       | size   | content |
+|---------------------------------------------------------------------------|--------|---------|
+| `cameras.alertcalifornia.org/public-camera-data/all_cameras-v3.json`      | ~700kB | ~1300 PTZ cameras (GeoJSON) with location, name, sponsor, camera model, current field of view, pan/tilt/zoom (if reported) and the time of the latest frame |
+
+Images are retrieved as `<image_url>/<id>/latest-frame.jpg`. Since the file contains both catalog and camera
+states the connector polls it every `update_interval` (1min, but not more often than every 15sec if subscriptions
+change) and reports the catalog to the actor every `catalog_interval` (10min). Camera keys are `alert_ca/<id>` (e.g.
+`alert_ca/mtchual-cam01`), the provider is the camera sponsor (e.g. `pge`, `calfire`). All cameras are `Ptz` cameras.
+
+The file reports the current (zoom dependent) field of view, i.e. we don't need a zoom calibration - the reported
+`zoom` is the magnification `tan(fov_max/2) / tan(fov/2)` relative to the max field of view of the camera model (the
+max of all cameras of the same model in the file). The raw `zoom_current` device values are not used. Cameras are
+offline if their latest frame is older than `offline_age` (1h) relative to the newest frame in the file (which does
+not depend on the local clock). Cameras with `last_frame_ts: 0` have no image.
+
+About 20% of the cameras don't report pan/tilt. For those the file contains a north-facing placeholder field of view,
+i.e. their direction is not known. With `ocr: true` (requires the `ocr` feature and the OCR models in
+`$ODIN_ROOT/data/odin_image/ocr`) the connector reads pan/tilt/zoom from the image overlay of such cameras (see
+[Image Overlays and Normalized Image Files](#image-overlays-and-normalized-image-files)) and renames the image
+accordingly. OCR is CPU intensive and therefore disabled by default.
+
+Image names use the camera stream name (e.g. `Axis-MtChaul` -> `mtchaul`), which is the same camera host name that
+ALERTWest uses, i.e. images and snapshots of the same camera are consistent between the two sources. If both sources
+are configured the same physical camera is shown twice (as `alert_west/<id>` and `alert_ca/<id>`) - we don't merge them
+since the purpose of the second source is to be independent of the first one. The example `configs/lookout_alertca.ron`
+contains the same SF Bay Area cameras as `configs/lookout.ron`, `compute_vsh` supports both sources.
 
 ## Subscriptions
 
@@ -269,7 +303,7 @@ viewshed only considers terrain - vegetation and buildings are not part of the D
 
 ## Viewpoint Tracking
 
-Image windows support viewpoint tracking as in `odin_alertca`: the tracked image position is turned into a bearing
+Image windows support viewpoint tracking: the tracked image position is turned into a bearing
 line from the camera and - for cameras that report their tilt - a terrain intersection range for
 `pitch ± pitchUncertainty`, computed on the server (`lookout-rays`, requires `dem`) or in the browser (Cesium terrain).
 Fixed cameras use their configured `height_above_ground` above the DEM terrain as ray origin, mobile cameras their
@@ -297,7 +331,7 @@ Saving an annotation
    filenames are canonical relative paths (`[A-Za-z0-9_-]` names, see `odin_common::fs::is_canonical_rel_path`). "copy"
    copies the image together with its label and attribute files to the selected dataset path (`POST lookout-snapshot`
    with `{image, path, filename}`), i.e. datasets always contain consistent image/label/attribute triples. Existing
-   snapshots are never replaced (the window shows "file exists", the server rejects them with 409, see
+   snapshots are never replaced (the "copy" button is disabled with a "file exists" tooltip, the server rejects them with 409, see
    `odin_server::check_new_snapshot`) since other users might have annotated them - stored snapshots are only changed
    through their own annotation windows (see below). The window can stay open while annotating other images - it always refers to the
    last saved image (shown in its status line). Not copying keeps the annotation only in the cache
@@ -355,11 +389,12 @@ uses it to store images under canonical, unambiguous names that serve as the sta
 and AI datasets (e.g. `$ODIN_ROOT/data/odin_lookout/snapshot/early_incident/`):
 
 ```
-<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext>     e.g. oregonmt__2026-10-21_114657__3__37.jpg
+<camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimuth>deg.<ext>     e.g. oregonmt__2026-10-21-114657__3x__37deg.jpg
 ```
 
-The camera name is stored without the common `axis-` prefix, the date is in Pacific Time and zoom and azimuth (degrees)
-are rounded to integers.
+The camera name is stored without the common `axis-` prefix, the date is in Pacific Time (local time, hence without
+'z' suffix) and zoom and azimuth (degrees) are rounded to integers (see the
+[ODIN filename convention](../conventions.md#data-file-name-pattern)).
 
 ```shell
 normalize_files                                   # *.jpg|png|webp in current dir -> jpg in current dir

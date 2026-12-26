@@ -16,7 +16,7 @@
 
 //! command line tool to store recorded ALERTWest (AlertCalifornia) PTZ camera images (screenshots, downloads) under canonical, unambiguous
 //! names that are derived from the image overlay text:
-//! `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>.<ext>` (Pacific Time, zoom and azimuth rounded to integers, see
+//! `<camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimut>deg.<ext>` (Pacific Time, zoom and azimuth rounded to integers, see
 //! `odin_lookout::overlay::canonical_image_name`, which is also used for images imported by the lookout server).
 //! This is meant to be the standard source for image labeling tools.
 //!
@@ -62,7 +62,7 @@ impl OutputFormat {
     }
 }
 
-define_cli! { ARGS [about="normalize_files - store ALERTWest (AlertCalifornia) images under canonical names <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimuth>.<ext> extracted from their overlay text"] =
+define_cli! { ARGS [about="normalize_files - store ALERTWest (AlertCalifornia) images under canonical names <camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimuth>deg.<ext> extracted from their overlay text"] =
     format: OutputFormat [help="output image format", short, long, value_enum, default_value="jpg"],
     quality: Option<u8> [help="quality [1-100] of jpg (default 90) and webp (default 85) images. webp quality 100 is lossless",
                          short, long, value_parser=clap::value_parser!(u8).range(1..=100)],

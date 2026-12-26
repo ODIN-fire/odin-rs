@@ -24,6 +24,7 @@ use uom::si::{length::meter,f64::Length};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize,Serialize};
 use bit_set::BitSet;
+use odin_common::fname::FilenameBuilder;
 use odin_common::{
     asin, atan2, cos, signum, sin, sqrt, tan, is_same_ref, MinMaxAvg, HALF_PI,
     angle::{normalize_360, Angle360, Angle90},
@@ -133,8 +134,10 @@ impl Overpass {
         self.mean_gp_dist = Length::new::<meter>( ((dist_first + dist_last) / 2.0).round());
 
         let start = &self.start;
-        self.fname = format!("{}_{:4}-{:02}-{:02}_{:02}{:02}_{}.json",
-                           self.sat_id, start.year(), start.month(), start.day(), start.hour(), start.minute(), (self.end-start).num_minutes());
+        // e.g. "40697__2026-12-16-1849z__12min.json" (see ODIN filename convention)
+        self.fname = FilenameBuilder::new()
+            .push_int( self.sat_id as i64).push_hmz_dtg( start).push_mins_duration( (self.end - *start).to_std().unwrap_or_default())
+            .finish( "json");
     }
 
     pub fn len (&self)->usize {

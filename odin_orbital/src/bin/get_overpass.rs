@@ -63,8 +63,8 @@ async fn main() -> Result<()> {
     for o in &overpasses { 
         println!("{o}");
 
-        let df = format!("{}", o.start.format("%Y-%m-%d_%H_%M"));
-        let p = cache_dir.join( format!("{}_{}_{}.ron", sat_info.name, sat_info.instrument, df));
+        let p = cache_dir.join( odin_common::fname::FilenameBuilder::new()
+            .push_str( &sat_info.name).push_str( &sat_info.instrument).push_hmz_dtg( &o.start).finish( "ron"));
         // println!("                     saved to {}", p.display());
 
         let mut file = File::create(&p)?;

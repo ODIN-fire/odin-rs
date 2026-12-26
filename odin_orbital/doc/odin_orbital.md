@@ -227,7 +227,7 @@ Retrievals run in a separate task that owns the importer and a copy of the compl
 internal `RetrievalDone` message), i.e. the actor still serves snapshot requests of new clients while a retrieval is
 running - which can take a long time for importers that process raw data such as Sentinel-2 tiles.
 
-On startup the actor restores hotspot lists from previous runs (the `<sat-id>_<date>_<duration>_hotspots.json` files in
+On startup the actor restores hotspot lists from previous runs (the `<sat-id>__<date>__<duration>__hotspots.json` files in
 the cache dir) if the importer accepts them (`HotspotImporter::restore`). The stored lists include the import status
 (`complete`, `progress`) so that importers don't re-process overpasses with complete lists. Lists that were stored
 without status are restored as incomplete. Importers that import all completed overpasses on startup before they
@@ -794,7 +794,7 @@ The previous L2A source (`Sentinel2MosaicSource`: `TCI.tif` COGs from `s3://sent
 
 ### Mosaic Structure
 
-Each overpass is stored in its own directory (e.g. `<cache-dir>/sentinel2/S2B_2026-11-19_1808/`) that contains:
+Each overpass is stored in its own directory (e.g. `<cache-dir>/sentinel2/S2B__2026-11-19-1808z/`) that contains:
 
 - the imported tiles as lossy WEBP compressed RGBA COGs (`<stac-item-id>.tif`). The alpha band is computed from the nodata
   value of the source. We cannot use a mask band (which would be the standard for lossy compression) since the GDAL GTI driver
@@ -842,7 +842,7 @@ a new version is published.
 ### Tool
 
 ```shell
-$> get_overpass --date 2026-11-20T00:00:00Z -p 1 -f 0 sentinel-2b_msi.ron   # computes <cache-dir>/S2B_MSI_<date>.ron overpasses
+$> get_overpass --date 2026-11-20T00:00:00Z -p 1 -f 0 sentinel-2b_msi.ron   # computes <cache-dir>/<sat>__<instrument>__<date>.ron overpasses
 $> get_s2_mosaic [--bbox w,s,e,n] [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--l2a [--kdtree]] <overpass.ron>
 ```
 
@@ -917,8 +917,9 @@ The "snapshots" panel of the `odin_orbital.js` UI window only shows the stored s
 a "draw hs" checkbox and a "capture" button that opens (or raises) the transient, non-modal
 `RectSnapshotWindow` (see `odin_server/assets/ui_windows.js`) to enter
 
-- the capture area (`GeoRectEntryGroup`, shown on the globe while the window is open, with its size in the status line)
-- the dataset path (tree of existing paths, new paths are added with "add" below the selected path)
+- the capture area (`GeoRectEntryGroup`, shown on the globe while the window is open)
+- the dataset path (tree of existing paths, new paths are added with "add" below the selected path, "del" removes the
+  selected path - non-empty paths have to be confirmed)
 - the filename (reset to a new suggestion when another overpass is selected - the `<event>` placeholder has to be
   replaced. Existing filenames are rejected)
 

@@ -704,7 +704,8 @@ image loaded) and `windowClosed()` (release document listeners), which always ha
   Colors and number fonts are theme variables (`--label-rect-*`, `--label-number-*`) that can be changed in the UI
   settings window
 - `SaveableImg` - adds a "save" button that calls the (async) `opts.saveAction(saveData)`. Unless it returns (or
-  resolves to) `false` the saved data becomes the new reference for `isModified()`
+  resolves to) `false` the saved data becomes the new reference for `isModified()`. Since "save" does not close the
+  window it is followed by a "close" button, which asks for confirmation if there are unsaved changes
 - `AttributedImg` - adds an expandable "attributes" panel with a `CodeInput` underneath the controls (opts `attributes`,
   `attributesTemplate` (default `"yaml-highlight"`), `attributesLang` (default `"YAML"`), `attributesHeight` (default
   `"8lh"`) and `attributesPlaceholder`, a grayed template that is turned into input with `Alt`+`Enter`). Accessed with
@@ -732,21 +733,29 @@ are `attributes` (initial text), `placeholder` (grayed template, `Alt`+`Enter` t
 `new SnapshotWindow(title, id, opts)` is a [spotlight window](#window) to enter the target of a snapshot that is stored on the server as
 `<root>/<dataset-path>/<filename>.*` and to run the snapshot action, which can be repeated (e.g. with different
 filenames). It shows a tree of existing dataset paths, a "new path" input with an "add" button (new paths are added
-below the selected path - click on the root label or press `Escape` in the tree to clear the selection), a filename
-input and the resulting target path. Both inputs only accept canonical paths (`ui.PathInput`). `Enter` in the path
-input adds the path, `Enter` in the filename input runs the action (if enabled). `opts` are:
+below the selected path - click on the root label or press `Escape` in the tree to clear the selection), a "del"
+button to remove the selected path (non-empty paths have to be confirmed), a filename input and "cancel" and action
+buttons. If the action is disabled its tooltip shows why (e.g. missing path or existing file). Both inputs only accept
+canonical paths (`ui.PathInput`). `Enter` in the path input adds the path, `Enter` in the filename input runs the
+action (if enabled). `opts` are:
 
 - `root` - logical name of the server side snapshot dir (default `"snapshot"`)
 - `paths`, `maxDepth` - initial dataset paths and max path depth (default 2)
 - `filename`, `actionLabel` (default `"save"`)
 - `action(path, filename, w)` - the (async) snapshot action, the button is disabled while it runs
 - `addPath(path)` - (async) request to add a dataset path, usually `addSnapshotPath(service, root, path)`
+- `removePath(path)` - (async) request to remove a dataset path with all its contents, usually
+  `SnapshotTree.requestRemovePath(path)`. The "del" button is only shown if this is set
+- `countFiles(path)` - number of snapshots below `path`, usually `SnapshotTree.countFiles(path)`. Without it every
+  removal has to be confirmed
 - `validateFilename(path, filename)` - optional check that returns an error string (e.g. `"file exists"`), which
   disables the action
 - `closeAction()`, `x`, `y`
 
 Owning modules update the window with `setPaths(paths, maxDepth)` (e.g. from `paths` websocket messages),
-`setFilename(filename)` and `setInfo(text)`. `RectSnapshotWindow` adds a `ui.GeoRectEntryGroup` for the snapshot area
+and `setFilename(filename)`. Long running actions (e.g. server requests) can show a status message left of the
+"cancel" and action buttons with `setActionMsg(msg, icon)` (`icon` is `"spinner"` (default, an animated busy symbol),
+a text symbol like `"✓"` or `null`) and have to remove it with `clearActionMsg()`. `RectSnapshotWindow` adds a `ui.GeoRectEntryGroup` for the snapshot area
 (`opts.area`), which is required to run the action (`getArea()`, `setArea(rect)`).
 
 #### `SnapshotTree`

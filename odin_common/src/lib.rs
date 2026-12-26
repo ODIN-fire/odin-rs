@@ -45,6 +45,7 @@ pub mod ron;
 pub mod num_type;
 pub mod var_val;
 pub mod label;
+pub mod fname;
 
 #[cfg(feature="s3")]
 pub mod s3;

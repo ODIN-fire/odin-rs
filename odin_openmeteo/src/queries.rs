@@ -26,7 +26,7 @@ use serde::Deserialize;
 
 use odin_common::{
     collections::Grid,
-    datetime::{days,ymd,ymd_hms_enc},
+    datetime::days, fname::FilenameBuilder,
     utm::UtmPoint,
     geo::GeoPoint,
     uom::{LengthF32,ToF64Quantity},
@@ -47,7 +47,7 @@ use crate::{
 pub async fn get_annual_precipitation (config: &OpenMeteoConfig, pos: &GeoPoint, end: &DateTime<Utc>)->Result<LengthF32> {
     let start = *end - days(365);
 
-    let fname = format!("daily-precip__{}__{}_{}.json", pos.encode(3), ymd( &start), ymd(end));
+    let fname = FilenameBuilder::new().push_str( "daily-precip").push_geo_point( pos, 3).push_date( &start).push_date( end).finish( "json");
     let path = CACHE_DIR.join( fname);
 
     // short term archive queries should use ecmwf_ifs
@@ -98,9 +98,11 @@ pub async fn get_annual_precip (
 ) -> Result<Grid<Length>>
 {
     // note the cache filename has to include the grid dimensions since it is only valid for this grid
-    let center_enc = geo_center.encode(4);
     let (ny,nx) = grid.dim();
-    let path = dir.join( format!("annual_precip__{}__{}x{}__{:.0}m__{}.json", center_enc, nx, ny, grid.cell_size.get::<meter>(), ymd(date)));
+    let path = dir.join( FilenameBuilder::new()
+        .push_str( "annual_precip").push_geo_point( geo_center, 4).push_dims( nx as u32, ny as u32)
+        .push_float_unit( grid.cell_size.get::<meter>() as f64, 0, "m").push_date( date)
+        .finish( "json"));
 
     let sum_f32 = get_cached_annual_grid_precipitations( wx_config, grid, date, &path).await?;
     let sum_f64 = sum_f32.map( |l| l.to_f64() ); // NOTE - this has to be the same unit as we use in the compute_nfdrs_recs argument
@@ -124,8 +126,10 @@ pub async fn get_fw21_grid (
 
     // make sure we get all the OpenMeteo data in one query
     // note the cache filename has to include the grid dimensions since it is only valid for this grid
-    let center_enc = geo_center.encode(4);
-    let path = dir.join( format!("fw21__{}__{}x{}__{:.0}m__{}.json", center_enc, 2*nx2+1, 2*ny2+1, res.get::<meter>(), ymd_hms_enc( end)));
+    let path = dir.join( FilenameBuilder::new()
+        .push_str( "fw21").push_geo_point( geo_center, 4).push_dims( (2*nx2+1) as u32, (2*ny2+1) as u32)
+        .push_length( res, 0).push_hmsz_dtg( end)
+        .finish( "json"));
     grid.get_cached_hourly_data( wx_config, wx_model, start, end, GridAlgorithm::idw( 1.5, 2.0), &path).await?;
 
     Ok(grid)

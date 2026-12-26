@@ -31,7 +31,7 @@ use strum::AsRefStr;
 use uom::si::{length::meter,length::kilometer,area::hectare,f64::{Length,Area}};
 
 use odin_common::{
-    collections::RingDeque, fs::{ensure_writable_dir, odin_data_filename},
+    collections::RingDeque, fs::ensure_writable_dir, fname::FilenameBuilder,
     geo::GeoPoint3, json_writer::{JsonWritable,JsonWriter, NumFormat},
     net::{NO_HEADERS, download_url}
 };
@@ -179,7 +179,7 @@ impl DerefMut for BushfireStore {
 
 
 pub fn snapshot_path (date: DateTime<Utc>, dir: &PathBuf)->PathBuf {
-    let fname = odin_data_filename( "bushfires", Some(date), &[], Some("geojson"));
+    let fname = FilenameBuilder::new().push_str( "bushfires").push_hmsz_dtg( &date).finish( "geojson");
     dir.join( fname)
 }
 
@@ -254,8 +254,7 @@ pub fn get_bushfires<P> (features: &Vec<Feature>, dir: Option<P>, max_age: Optio
             && let Ok( position ) = get_centroid( geo)
             {
                 if date > stale_date {
-                    let filename = format!("bushfire_{}", id);
-                    let filename = odin_data_filename( &filename, Some(date), &[], Some("geojson"));
+                    let filename = FilenameBuilder::new().push_tagged( "bushfire", &id.to_string()).push_hmsz_dtg( &date).finish( "geojson");
 
                     if let Some(dir) = &dir {
                         let path = dir.as_ref().to_path_buf().join( &filename);

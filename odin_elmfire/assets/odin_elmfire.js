@@ -264,9 +264,9 @@ class FireEntry {
         if (ds || polyDs) odinCesium.requestRender();
     }
 
-    // note - this should be kept in sync with odin_elmfire::ElmFire::get_id
+    // note - this has to be kept in sync with odin_elmfire::ElmFire::get_id
     static getId(name, date, position) {
-        return `${name}__${util.toYYYYMMDDhhmmZString(date,true,true)}__${main.GeoPoint.encode(position)}`;
+        return `${util.toFnameGroup(name)}__${util.toFnameHmszDtg(date)}__${main.GeoPoint.encode(position)}`;
     }
 }
 

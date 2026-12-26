@@ -159,9 +159,11 @@ fn test_stations () {
 #[test]
 fn test_entries () {
     let e = NexradEntry::new( Path::new("/c"), "KMUX", NexradProduct::BaseReflectivity, t(0,11,57));
-    assert_eq!( e.layer_name(), "KMUX_bref_20261117T001157Z");
-    assert_eq!( e.path, PathBuf::from("/c/KMUX/bref/KMUX_bref_20261117T001157Z.tif"));
-    assert_eq!( parse_date_tag("20261117T001157Z"), Some( t(0,11,57)));
+    assert_eq!( e.layer_name(), "KMUX__bref__2026-11-17-001157z");
+    assert_eq!( e.path, PathBuf::from("/c/KMUX/bref/KMUX__bref__2026-11-17-001157z.tif"));
+    assert_eq!( parse_entry_file_name( "KMUX__bref__2026-11-17-001157z.tif", "KMUX", NexradProduct::BaseReflectivity), Some( t(0,11,57)));
+    assert_eq!( parse_entry_file_name( "KMUX__bref__2026-11-17-001157z.tif", "KDAX", NexradProduct::BaseReflectivity), None);
+    assert_eq!( parse_entry_file_name( "KMUX_bref_20261117T001157Z.tif", "KMUX", NexradProduct::BaseReflectivity), None); // old format
     assert_eq!( volume_path( Path::new("/c"), &volume(0,11,57,0)), PathBuf::from("/c/KMUX/volumes/KMUX20261117_001157_V06"));
 }
 
@@ -230,12 +232,12 @@ fn test_store () {
     let json = store.json_value();
     assert_eq!( json["products"][1]["name"], "cref");
     assert_eq!( json["stations"][0]["id"], "KMUX");
-    assert_eq!( json["stations"][0]["products"][0]["entries"][0]["layer"], "KMUX_bref_20261117T002500Z"); // newest first
+    assert_eq!( json["stations"][0]["products"][0]["entries"][0]["layer"], "KMUX__bref__2026-11-17-002500z"); // newest first
     assert_eq!( json["stations"][0]["extent"].as_array().unwrap().len(), 4);
 
     let u = NexradUpdate { station: "KMUX".into(), added: both(30), removed: both(15) }.json_value();
     assert_eq!( u["added"][1]["product"], "cref");
-    assert_eq!( u["removed"][0], "KMUX_bref_20261117T001500Z");
+    assert_eq!( u["removed"][0], "KMUX__bref__2026-11-17-001500z");
 }
 
 #[test]
@@ -248,14 +250,14 @@ fn test_cache_rebuild () {
         std::fs::write( &path, b"x").unwrap();
     }
     let pdir = dir.join("KMUX").join("bref");
-    std::fs::write( pdir.join("KMUX_bref_20261117T002000Z.tmp"), b"x").unwrap(); // incomplete
+    std::fs::write( pdir.join("KMUX__bref__2026-11-17-002000z.tmp"), b"x").unwrap(); // incomplete
     std::fs::write( pdir.join("junk.tif"), b"x").unwrap();
 
     let store = load_cached_store( vec![ station("KMUX")], &NexradProduct::ALL, 2, &dir);
     assert_eq!( store.scan_times("KMUX"), vec![ t(0,10,0), t(0,15,0)]);
     let mut files: Vec<String> = std::fs::read_dir( &pdir).unwrap().map( |de| de.unwrap().file_name().into_string().unwrap()).collect();
     files.sort();
-    assert_eq!( files, vec!["KMUX_bref_20261117T001000Z.tif", "KMUX_bref_20261117T001500Z.tif"]);
+    assert_eq!( files, vec!["KMUX__bref__2026-11-17-001000z.tif", "KMUX__bref__2026-11-17-001500z.tif"]);
 }
 
 #[test]

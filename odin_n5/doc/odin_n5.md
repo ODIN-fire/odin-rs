@@ -12,7 +12,7 @@ routes is ideal to implement the POST notification channel.
 
 This crate assumes that each application monitors a limited number of devices (<100). We do not yet provide an [alarm server](../intro.md)
 but plan to integrate the `N5Actor` into a heterogenous alert system that fuses different sensor types (e.g. 
-[`odin_alertca` webcams](../odin_alertca/odin_alertca.md), optical[`odin_sentinel` sensors](../odin_sentinel/odin_sentinel.md)
+[`odin_lookout` cameras](../odin_lookout/odin_lookout.md), optical[`odin_sentinel` sensors](../odin_sentinel/odin_sentinel.md)
 and various satellite sensors).
 
 

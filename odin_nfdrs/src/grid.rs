@@ -32,6 +32,7 @@ use odin_common::{
     BoundingBox,
     datetime::{days, full_hour, hours, ser_epoch_millis, de_from_epoch_millis},
     fs::ensure_writable_dir,
+    fname::FilenameBuilder,
     geo::GeoRect,
     utm::{GeoRectMapping, UtmRect},
 };
@@ -372,9 +373,10 @@ fn get_wgs84_size (geo_rect: &GeoRect, x_res: f64, y_res: f64)->(i32,i32) {
 
 /* #region PNG products ********************************************************************************************************/
 
-/// the filename of the PNG image for the given field and hour (band index starting at 0)
+/// the filename of the PNG image for the given field and hour (band index starting at 0), e.g. "erc__12.png"
+/// Note - this has to be kept in sync with odin_nfdrs.js
 pub fn png_file_name (field: NfdrsField, hour: usize)->String {
-    format!("{}_{}.png", field, hour)
+    FilenameBuilder::new().push_str( &field.to_string()).push_int( hour as i64).finish( "png")
 }
 
 /// create one (color mapped) PNG image per raster band of the given field dataset. Images are stored in `dir` and
@@ -522,23 +524,22 @@ impl NfdrsRequest {
         GeoRect::from_bbox_degrees( &self.bbox)
     }
 
-    /// the id is a valid directory name that is unique for (bbox, date, n_hours, res_m)
-    /// the name prefix makes run directories easier to recognize
+    /// the id is a valid directory name that is unique for (bbox, date, n_hours, res_m), e.g.
+    /// `Big_Sur_north_side__2026-10-15-2000z__-122.302_37.227_-122.093_37.368__3000m__6h`
+    /// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html)).
+    /// The (sanitized, max 32 chars) name prefix makes run directories easier to recognize
     pub fn get_id (name: &str, bbox: &BoundingBox<f64>, date: &DateTime<Utc>, n_hours: u32, res_m: f64)->String {
-        let enc = |v: f64| format!("{:.3}", v).replace('.', "_");
-        format!("{}__{}__{}_{}_{}_{}__{:.0}m__{}h", Self::name_prefix(name), date.format("%Y-%m-%d-%H%MZ"),
-                enc(bbox.west), enc(bbox.south), enc(bbox.east), enc(bbox.north), res_m, n_hours)
-    }
-
-    /// a file system safe version of the request name. Since we use "__" as id field separator we map all
-    /// chars other than [A-Za-z0-9.-] (including '_') to '-'
-    fn name_prefix (name: &str)->String {
         const MAX_LEN: usize = 32;
-        let s: String = name.trim().chars().take(MAX_LEN)
-            .map( |c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
-            .collect();
-        let s = s.trim_matches(|c| c == '-' || c == '.');
-        if s.is_empty() { "area".to_string() } else { s.to_string() }
+        let name: String = name.trim().chars().take( MAX_LEN).collect();
+        let name = if name.chars().any( |c| c.is_ascii_alphanumeric()) { name.as_str() } else { "area" };
+
+        FilenameBuilder::new()
+            .push_str( name)
+            .push_hmz_dtg( date)
+            .push_bbox( bbox, 3)
+            .push_float_unit( res_m, 0, "m")
+            .push_hours_duration( std::time::Duration::from_secs( n_hours as u64 * 3600))
+            .finish_stem()
     }
 
     pub fn dir<P: AsRef<Path>> (&self, root_dir: P)->PathBuf {
@@ -546,7 +547,7 @@ impl NfdrsRequest {
     }
 }
 
-/// the results of a successful NfdrsRequest computation. PNG products are named `<field>_<hour>.png` (see png_file_name())
+/// the results of a successful NfdrsRequest computation. PNG products are named `<field>__<hour>.png` (see png_file_name())
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct NfdrsOutput {
@@ -666,19 +667,6 @@ pub async fn compute_nfdrs_output<P: AsRef<Path>> (
 mod tests {
     use super::*;
     use chrono::TimeZone;
-
-    #[test]
-    fn test_request_id () {
-        let bbox = BoundingBox::new( -122.302, 37.227, -122.093, 37.368);
-        let date = Utc.with_ymd_and_hms( 2026, 10, 15, 20, 0, 0).unwrap();
-
-        let id = NfdrsRequest::get_id( "bbox/Big Sur: north_side", &bbox, &date, 6, 3000.0);
-        println!("{id}");
-        assert_eq!( id, "bbox-Big-Sur--north-side__2026-10-15-2000Z__-122_302_37_227_-122_093_37_368__3000m__6h");
-
-        assert_eq!( NfdrsRequest::name_prefix("  //  "), "area");
-        assert_eq!( NfdrsRequest::name_prefix("Chimney Fire 2026.10"), "Chimney-Fire-2026.10");
-    }
 
     #[test]
     fn test_color_interpolation () {

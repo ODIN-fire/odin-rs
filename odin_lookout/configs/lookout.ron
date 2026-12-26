@@ -1,4 +1,4 @@
-// example LookoutConfig with pre-subscribed ALERTWest cameras in the SF Bay Area (same cameras as odin_alertca/configs/sf_bay_area.ron)
+// example LookoutConfig with pre-subscribed ALERTWest cameras in the SF Bay Area (same cameras as lookout_alertca.ron)
 LookoutConfig(
     sources: [
         AlertWest( AlertWestConfig(

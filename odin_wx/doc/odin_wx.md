@@ -20,3 +20,32 @@ The challenge is to allow access to weather data from clients (such as `odin_win
 The `WxService` trait and its implementations have to be object safe so that clients can store references without having to specify the concrete implementation type.
 
 The outbound message interface from client actors are `AddDataSet` and `RemoveDataSet`, the inbound (async response) message is `WxFileAvailable`. To prevent unneccessary duplication and memory allocation the invariant request objects are wrapped as `Arc<WxDataSetRequest>`, which also allows efficient matching (`WxDataSetRequest` implements `std::hash::Hash` which allows to use them as `HashMap` or `HashSet` keys).
+
+## Wind Profiles
+
+The `odin_wx::profile` module provides a weather service independent representation of vertical wind profiles,
+which is used for upper air winds that are not significantly influenced by surface friction or fire induced
+circulation. The main uses are estimating smoke plume drift from [`odin_nexrad`](../odin_nexrad/odin_nexrad.md)
+reflectivity volumes and (in a later stage) ember transport for spotting estimates.
+
+`WindProfiles` stores samples for a set of (generally irregular) horizontal sample points (`ProfilePoint` with
+lon/lat/ground elevation), a sorted list of time steps and a fixed list of vertical levels (`ProfileLevel::Isobaric(hPa)`
+or `ProfileLevel::AboveGround(m)`). Each `WindSample` contains
+
+- `z` - geopotential height above MSL [m] (pressure levels are not at constant altitude)
+- `u`, `v` - earth relative eastward/northward wind components [m/s]
+- `t` - temperature [°C]
+- `rh` - relative humidity ratio [0..1]
+
+Missing values (e.g. levels below ground or fields not provided by a source) are NaN, which is serialized as JSON `null`.
+`WindProfiles::wind_at(pos, z, time)` interpolates linearly in time and height and uses inverse distance weighting
+over the nearest sample points. `mean_profile(..)` computes area averages per level.
+
+Wind profiles are currently provided by
+
+- [`odin_openmeteo::profile`](../odin_openmeteo/odin_openmeteo.md) (primary source, full pressure level resolution
+  for all supported models)
+- [`odin_hrrr::profile`](../odin_hrrr/odin_hrrr.md) (HRRR only, 7 pressure levels)
+
+The module also includes meteorological helper functions (`uv_from_speed_dir`, `speed_dir_from_uv`,
+`rh_from_dew_point`, `hypsometric_thickness` and `isa_temperature_at`).

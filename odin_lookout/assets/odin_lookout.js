@@ -344,7 +344,7 @@ function createWindow() {
             )
         ),
         ui.Panel("data", panelExpanded("data", true))(
-            (dataView = ui.List( "lookout.data", 8, null, null, null, dataViewDoubleClicked)),
+            (dataView = ui.List( "lookout.data", 6, null, null, null, dataViewDoubleClicked)),
             ui.RowContainer("start")(
                 (showLatestCb = ui.CheckBox("show latest", toggleShowLatest, "lookout.showLatest", false)),
                 ui.HorizontalSpacer(1),
@@ -1019,25 +1019,29 @@ function showSnapshotWindow (image) {
             actionLabel: "copy",
             action: copySnapshot,
             addPath: (path) => wnd.addSnapshotPath( MOD_PATH, snapshotPaths.root, path),
+            removePath: (path) => snapshotTree.requestRemovePath( path),
+            countFiles: (path) => snapshotTree.countFiles( path),
             validateFilename: (path, filename) => snapshotTree.hasFile( `${path}/${filename}`) ? "file exists" : null,
             closeAction: () => { snapshotWindow = undefined; }
         });
     }
-    snapshotWindow.setInfo( `image: ${imageFileName( image)}`);
 }
 
 // action of the snapshot window: copy the image with its annotation files. Existing snapshots are never replaced (other
 // users might have annotated them), the server rejects them with 409
 async function copySnapshot (path, filename, w) {
     if (!snapshotImage) return;
+    w.setActionMsg( "copying..");
     try {
         let entry = await postJson( "./lookout-snapshot", { image: snapshotImage, path, filename });
         console.log("copied annotated image to dataset: ", entry.file);
         snapshotTree.updateEntry( entry); // don't wait for the broadcast
-        snapshotTree.selectFile( entry.file);
-        w.setInfo( `copied ${imageFileName( snapshotImage)}`);
+        snapshotTree.selectFile(entry.file);
+        w.close();
     } catch (e) {
         dialogs.alert( `failed to copy to dataset: ${e.message}`, "Copy to Dataset");
+    } finally {
+        w.clearActionMsg();
     }
 }
 
@@ -1081,6 +1085,8 @@ function handleAnnotationMsg (msg) {
 function createSnapshotTree() {
     return new wnd.SnapshotTree( "lookout.snapshots", {
         service: MOD_PATH,
+        mapName: mapSnapshotNodeName,
+        width: "32rem",
         rows: config.snapshotRows || 8,
         annotationUrl: "./lookout-snapshot-annotation",
         removeUrl: "./lookout-snapshot-remove",
@@ -1101,6 +1107,18 @@ function createSnapshotTree() {
             config.imageWidth, config.imageHeight, wopts.x, wopts.y
         )
     });
+}
+
+const DTG_RE = /(.+__)(\d\d\d\d-\d\d-\d\d)-(\d\d)(\d\d)(\d\d)(__.+)/;
+const DEG_RE = /(.+__)(\d{1,3})deg(__.+)?/;
+
+// this assumes a <camera>__<dtg>__<zoom>__<azimuth>.* filename
+// note that users might chose other filenames so this should make an effort to not interfere
+// it especially should leave dir names untouched (other than swapping the group separator)
+function mapSnapshotNodeName(s) {
+    s = s.replace(DTG_RE, "$1$2 $3:$4:$5$6");
+    s = s.replace(DEG_RE, "$1$2°$3");
+    return s.replaceAll("__", "・");
 }
 
 /* #endregion stored snapshots */

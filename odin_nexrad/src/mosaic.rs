@@ -49,10 +49,10 @@ use gdal::{
 use gdal_sys::OGRwkbGeometryType;
 use gdal::vector::geometry_type_flatten;
 
-use odin_common::datetime::deserialize_duration;
+use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}};
 
 use crate::{
-    NexradEntry, NexradProduct, Station, REF_RANGE_FOLDED, code_to_dbz, date_tag, dbz_to_code, parse_date_tag,
+    NexradEntry, NexradProduct, Station, REF_RANGE_FOLDED, code_to_dbz, dbz_to_code,
     errors::{Result, op_failed},
     product::{METERS_PER_DEG_LAT, ProductGrid, cell_size_deg, reflectivity_palette, station_extent},
 };
@@ -609,9 +609,20 @@ fn stations_json (stations: &[(String,DateTime<Utc>)])->serde_json::Value {
     stations.iter().map( |(id,t)| serde_json::json!({ "id": id, "date": t.timestamp_millis() })).collect()
 }
 
-/// mosaic file name, e.g. `cref_mosaic_r6c1b2..._20261118T231155Z.geojson`
+/// mosaic file name, e.g. `cref__mosaic__r6c1b2..__2026-11-18-231155z.geojson`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn mosaic_file_name (region: &str, product: NexradProduct, date: &DateTime<Utc>)->String {
-    format!("{}_mosaic_{}_{}.geojson", product.name(), region, date_tag( date))
+    FilenameBuilder::new().push_str( product.name()).push_str( "mosaic").push_str( region).push_hmsz_dtg( date).finish( "geojson")
+}
+
+/// the date of a [`mosaic_file_name`] if it is for the given region and product
+pub fn parse_mosaic_file_name (fname: &str, region: &str, product: NexradProduct)->Option<DateTime<Utc>> {
+    let p = FilenameParser::try_new_with_ext( fname, "geojson").ok()?;
+    if p.len() == 4 && p.str(0).ok()? == product.name() && p.str(1).ok()? == "mosaic" && p.str(2).ok()? == region {
+        p.hmsz_dtg(3).ok()
+    } else {
+        None
+    }
 }
 
 /// GeoJSON FeatureCollection with one MultiPolygon feature per band (properties: lo, hi \[dBZ\] and default fill color).
@@ -737,9 +748,8 @@ pub fn load_cached_mosaics (dir: &Path, regions: &[String], products: &[NexradPr
 
     for region in regions {
         for product in products {
-            let prefix = format!("{}_mosaic_{}_", product.name(), region);
             let mut pms: Vec<NexradMosaic> = paths.iter().filter_map( |path| {
-                let date = path.file_name()?.to_str()?.strip_prefix( &prefix)?.strip_suffix(".geojson").and_then( parse_date_tag)?;
+                let date = parse_mosaic_file_name( path.file_name()?.to_str()?, region, *product)?;
                 match read_mosaic( path, region, *product, date) {
                     Some(m) => Some(m),
                     None => { let _ = std::fs::remove_file( path); None }

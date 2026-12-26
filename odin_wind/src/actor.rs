@@ -24,10 +24,10 @@ use odin_common::{
     BoundingBox, collections::RingDeque,
     datetime::{hours,short_utc_datetime_string,utc_now},
     fs::{
-        EnvPathBuf, basename, path_as_str, path_str_to_fname, path_to_lossy_string, path_to_unchecked_string,
+        EnvPathBuf, basename, path_as_str, path_to_lossy_string, path_to_unchecked_string,
         replace_env_var_path, set_accessed
     },
-    geo::GeoRect, pow2, sqrt,
+    fname::FilenameBuilder, geo::GeoRect, pow2, sqrt,
     utm::{self, UtmPoint, UtmRect, UtmZone}
 };
 use odin_wx::{WxService, WxServiceList, AddDataSet, RemoveDataSet, WxDataSetRequest, WxFileAvailable};
@@ -375,6 +375,11 @@ impl <S,U> WindActor<S,U> where S: DataAction<SubscribeResponse>, U: DataRefActi
             let mut tgt_ds = warp_to_raster_info( &wx_ds, tgt_path, 4326, &tgt_ri, ResampleAlg::CubicSpline,
                                      Some(src_bands), Some(3), Some(odin_gdal::GdalDataType::Float32))?;
 
+            // HRRR GRIB wind components are relative to the Lambert conformal grid axes - rotate to east/north
+            if Self::has_grid_relative_winds( wx_ds) {
+                Self::rotate_wx_winds( wx_ds, &mut tgt_ds, &[(1,2), (3,4)])?;
+            }
+
             // compute the wind speed bands
             Self::set_wx_wind_spd_band::<f32>( &mut tgt_ds, 1, 2, 5)?; // 10m
             Self::set_wx_wind_spd_band::<f32>( &mut tgt_ds, 3, 4, 6)?; // 80m
@@ -388,6 +393,47 @@ impl <S,U> WindActor<S,U> where S: DataAction<SubscribeResponse>, U: DataRefActi
         } else {
             Err( OdinWindError::OpFailedError("invalid wx dataset".into()))
         }
+    }
+
+    /// GRIB2 datasets on projected grids (HRRR: Lambert conformal) have grid-relative UGRD/VGRD components.
+    /// Datasets we create ourselves from other sources (e.g. Open-Meteo GeoTIFFs in EPSG:4326 or UTM) are earth-relative
+    fn has_grid_relative_winds (wx_ds: &Dataset) -> bool {
+        wx_ds.driver().short_name() == "GRIB" && wx_ds.spatial_ref().map( |srs| srs.is_projected()).unwrap_or(false)
+    }
+
+    /// rotate the grid-relative (u,v) band pairs of the (already warped) EPSG:4326 `tgt_ds` into earth-relative
+    /// components, using the grid orientation of the `wx_ds` source projection at each target pixel center
+    fn rotate_wx_winds (wx_ds: &Dataset, tgt_ds: &mut Dataset, uv_bands: &[(usize,usize)]) -> Result<()> {
+        let src_srs = wx_ds.spatial_ref()?;
+        let dx = wx_ds.geo_transform()?[1] * 0.1; // small step along the source grid x-axis
+        let gt = tgt_ds.geo_transform()?;
+        let (nx, ny) = tgt_ds.raster_size();
+
+        let mut lonlats = Vec::with_capacity( nx * ny);
+        for row in 0..ny {
+            for col in 0..nx {
+                let (c, r) = (col as f64 + 0.5, row as f64 + 0.5);
+                lonlats.push( (gt[0] + c*gt[1] + r*gt[2], gt[3] + c*gt[4] + r*gt[5]) );
+            }
+        }
+        let angles = odin_hrrr::grid_rotation_at( &src_srs, &lonlats, dx)
+            .map_err( |e| op_failed!("failed to compute HRRR grid rotation: {e}"))?;
+
+        for &(ub, vb) in uv_bands {
+            let mut u_buf = tgt_ds.rasterband(ub)?.read_band_as::<f32>()?;
+            let mut v_buf = tgt_ds.rasterband(vb)?.read_band_as::<f32>()?;
+            {
+                let us = u_buf.data_mut();
+                let vs = v_buf.data_mut();
+                for i in 0..us.len() {
+                    let (sin_a, cos_a) = angles[i];
+                    (us[i], vs[i]) = odin_hrrr::rotate_to_earth_relative( us[i], vs[i], sin_a, cos_a);
+                }
+            }
+            tgt_ds.rasterband(ub)?.write( (0,0), (nx,ny), &mut u_buf)?;
+            tgt_ds.rasterband(vb)?.write( (0,0), (nx,ny), &mut v_buf)?;
+        }
+        Ok(())
     }
 
     /// we need  wind speed bands for computing contours
@@ -448,12 +494,9 @@ async fn wn_loop (hself: ActorHandle<WindActorMsg>, windninja_cmd: EnvPathBuf, c
 
 const SEA_LEVEL_M: f64 = 0.0; // elevation [m] we use for DEM nodata values
 
-/// this has to adhere to our data filename conventions
+/// the DEM filename for a region (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 fn wn_dem_filename (region: &str, utm_rect: &UtmRect)->PathBuf {
-    let mut rn = path_str_to_fname( region);
-    //Path::new( &format!("{}__{:.0}_{:.0}_{:.0}_{:.0}.tif", rn, bbox.west,bbox.south,bbox.east,bbox.north)).to_path_buf()
-    rn.push_str(".tif");
-    Path::new( &rn).to_path_buf()
+    PathBuf::from( FilenameBuilder::new().push_str( region).finish( "tif"))
 }
 
 //--- the public output files generated from the Wind huvw UTM grid file

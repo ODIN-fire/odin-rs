@@ -36,7 +36,7 @@
 //! that have an owner can only be modified or removed by the same user.
 //!
 //! Role messages (`requestRole`, `publishMsg`, ..) are the same as before. Published messages are appended to daily
-//! text log files (`messages-<date>.txt`).
+//! text log files (`messages__<date>.txt`).
 
 use std::{collections::HashMap, fs::{self, OpenOptions}, io::Write, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use serde::{Serialize, Deserialize};
@@ -340,7 +340,7 @@ impl MessageLog {
 
     /// the log file for the current (UTC) date
     pub fn current_file (&self)->PathBuf {
-        self.dir.join( format!("messages-{}.txt", Utc::now().format("%Y-%m-%d")))
+        self.dir.join( odin_common::fname::FilenameBuilder::new().push_str( "messages").push_date( &Utc::now()).finish( "txt"))
     }
 
     /// append a message. Content lines are indented

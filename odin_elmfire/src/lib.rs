@@ -54,6 +54,7 @@ use odin_common::{
     BoundingBox, IndexBounds2D, angle::Angle360, apply_index_margin, as_min_max,
     datetime::{self, as_minutes, full_hour, hours, minutes, secs_f64, short_utc_datetime_string, to_epoch_millis, ser_epoch_millis, de_from_epoch_millis},
     fs::{ EnvPathBuf, ensure_writable_dir, filepath_contents_as_string, filestem, find_first_match_in_dir, matching_files_in_dir, path_as_str, set_filepath_contents},
+    fname::FilenameBuilder,
     geo::{GeoPoint,GeoRect, GeoLine, GeoLineString, GeoEllipse},
     json_writer::{JsonEscapedStr, JsonWritable, JsonWriter, NumFormat}, run_captured_cmd,
     utm::{UtmPoint, UtmRect, geo_to_utm, try_geo_to_utm_zone},
@@ -647,9 +648,11 @@ impl ElmFire {
         Self::new( id, name, geo_point, bbox_size, date, n_hours, compute_wind, ignitions, fixed_wx, spotting, barriers, None, false)
     }
 
-    // note - this should be kept in sync with odin_elmfire.js createRequest()
+    /// the (directory name compatible) run id, e.g. `Mt._Diablo__2026-12-20-200500z__-121.9140_37.8816`
+    /// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html)).
+    /// Note - this has to be kept in sync with odin_elmfire.js `FireEntry.getId()`
     pub fn get_id (name: &str, pos: &GeoPoint, date: &DateTime<Utc>)->String {
-        format!("{}__{}__{}", name, date.format("%Y-%m-%d-%H%M%SZ"), pos.encode(4))
+        FilenameBuilder::new().push_str( name).push_hmsz_dtg( date).push_geo_point( pos, 4).finish_stem()
     }
 
     //.. and possibly more specialized constructors

@@ -271,65 +271,6 @@ pub fn is_canonical_rel_path (path: &str, max_depth: usize)->bool {
     n > 0
 }
 
-/// encode decimal points as single 'p' chars: "12.34" -> "12p34"
-pub fn fp_to_fname (x: f64)->String {
-    x.to_string().replace('.', "p")
-}
-
-pub enum TimeResolution {
-    Hours, Minutes, Seconds, Millis
-}
-
-pub fn datetime_to_fname (date: DateTime<Utc>, time_res: TimeResolution)->String {
-    match time_res {
-        TimeResolution::Hours => date.format("%Y-%m-%dT%HZ"),
-        TimeResolution::Minutes => date.format("%Y-%m-%dT%H%MZ"),
-        TimeResolution::Seconds => date.format("%Y-%m-%dT%H%M%SZ"),
-        TimeResolution::Millis => date.format("%Y-%m-%dT%H%M%S%3fZ")
-    }.to_string()
-}
-
-pub fn epoch_millis_to_fname (timestamp: EpochMillis, time_res: TimeResolution)->String {
-    DateTime::from_timestamp_millis(timestamp.millis()).map( |date| {
-        match time_res {
-            TimeResolution::Hours => date.format("%Y-%m-%dT%HZ"),
-            TimeResolution::Minutes => date.format("%Y-%m-%dT%H%MZ"),
-            TimeResolution::Seconds => date.format("%Y-%m-%dT%H%M%SZ"),
-            TimeResolution::Millis => date.format("%Y-%m-%dT%H%M%S%3fZ")
-        }.to_string()
-    }).unwrap() // safe to unwrap as we start from valid EpochMillis
-}
-
-pub const DF_SEPARATOR: &'static str = "__";
-
-/// this supports the [ODIN filename convention](https://odin-fire.org/book/conventions.html)
-pub fn odin_data_filename (name: &str, date: Option<DateTime<Utc>>, attrs: &[&str], ext: Option<&str>)->String {
-    let mut s = path_str_to_fname(name);
-
-    if let Some(date) = date {
-        s.push_str( DF_SEPARATOR);
-        s.push_str( &datetime_to_fname(date, TimeResolution::Seconds));
-    }
-
-    for c in attrs {
-        s.push_str( DF_SEPARATOR);
-
-        let mut sc = if c.contains(' ') { c.replace(' ', "_") } else { c.to_string() };
-        if sc.contains('.') { sc = sc.replace('.', "p") };
-        if sc.contains(',') { sc = sc.replace(',', "_") };
-        // maybe more generic replacements to follow..
-
-        s.push_str( sc.as_str());
-    }
-
-    if let Some(ext) = ext {
-        s.push('.');
-        s.push_str( ext);
-    }
-
-    s
-}
-
 
 // FIXME - dir with '.'
 pub fn get_filename_extension<'a> (path: &'a str) -> Option<&'a str> {

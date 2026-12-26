@@ -1,6 +1,30 @@
-# ODIN coding rules
+# ODIN (odin-rs) – notes for Claude Code agents
 
-## configuration errors
+ODIN is a Rust workspace of independent crates (one per data source or function, e.g. odin_goesr, odin_orbital,
+odin_nexrad) built on an actor framework (odin_actor) with browser UIs (odin_server + CesiumJS). Read
+`odin_book/src/` (mdBook) for architecture and conventions before larger changes; each crate has its own
+`<crate>/doc/<crate>.md`.
+
+## build & test
+
+- Build/check single crates: `cargo check -p <crate>`, `cargo test -p <crate> --test <name>`. Full workspace or
+  `--release` builds take many minutes - prefer `cargo check` and run long builds in the background.
+- Applications are binaries that are run from their crate dir: `cargo run --release --bin show_<x>`.
+- Don't set RUSTFLAGS or change toolchain/native package versions (GDAL, HDF5, netCDF come from the OS package
+  manager and can't be pinned per project).
+- JS assets have no build step. Check syntax with `node --check` (copy ES modules to a `.mjs` file first).
+
+## runtime layout
+
+- Everything at runtime lives below `$ODIN_ROOT`: `configs/<crate>/*.ron`, `assets/<crate>/`, `data/<crate>/` and
+  `cache/<crate>/`. Configs are loaded with `odin_build::load_config(..)`.
+- Tests and experiments use a temporary ODIN_ROOT: real directories for anything that is written, symlinks only for
+  read-only inputs. Never write to the real ODIN_ROOT data/cache dirs of the developer.
+- Use your own ports for test servers. Don't stop processes or servers you didn't start. Clean up test artifacts.
+
+## coding rules
+
+### configuration errors
 
 Configuration errors (e.g. missing or unreadable files referenced by a config, invalid config values, failed
 initialization of a configured data source) always have to be printed to the console with
@@ -8,3 +32,50 @@ initialization of a configured data source) always have to be printed to the con
 (`error!`, `warn!`, ..). Logging might not be enabled, and silently dropping a data source because of a config error
 is not acceptable. Report the offending path/value in the message, and check configured resources early (e.g.
 `DemSource::check()` when a client is constructed) instead of only failing on first use.
+
+### general
+
+- External dependencies (crates) used by more than one odin crate are declared (with version and common features)
+  in the `[workspace.dependencies]` section of the workspace `Cargo.toml`, and dependent crates reference them as
+  `<dep> = { workspace = true }` (adding crate specific `features` there if needed). This avoids linking different
+  versions of the same dependency. Before adding a dependency, check if the workspace already has it (or an
+  alternative).
+- Config fields with the same purpose in different configs use the same name and type.
+- Helpers shared between modules of a crate go into its `lib.rs`, cross-crate helpers into the lowest common crate
+  (odin_common, odin_gdal, odin_server).
+- Tests go into `<crate>/tests/`, never into inline `#[cfg(test)]` modules. Tests only assert values they define
+  themselves - shipped config files are only parse-checked.
+- New files get an Apache 2.0 license header with the copyright of their author. Don't copy the NASA header of older
+  files into new files (see CLAUDE.local.md for the exact header of the respective developer).
+- Don't rename or move persistent data (files below `$ODIN_ROOT/data`) as part of a code change - point it out instead.
+- New crates and functions are documented in `<odin_crate>/doc/<odin_crate>.md`. This file is linked into the book
+  as a relative symlink `odin_book/src/<odin_crate>/<odin_crate>.md -> ../../../<odin_crate>/doc/<odin_crate>.md`
+  with an entry in `odin_book/src/SUMMARY.md` (see e.g. odin_goesr), i.e. it becomes part of the odin_book.
+  Exception: utility crates that hold unrelated shared modules (odin_common, odin_image, odin_job, odin_macro,
+  odin_onnx) are documented with rustdoc comments. They only get `doc/*.md` files once stabilized, mainly as rustdoc
+  source and not primarily as odin_book chapters.
+- Update the crate doc and the relevant odin_book chapter when changing behavior or UI.
+- Don't commit unless asked. Assess and propose before large changes.
+
+## secrets
+
+Configs can contain credentials (API tokens, map keys, account passwords, e.g. for CDSE, space-track, FIRMS or
+Cesium Ion). Never print, log, echo or quote their values, and never commit them.
+
+## browser UI (odin_server assets)
+
+- Widgets come from `ui.js`, dialogs from `ui_dialogs.js`, non-modal windows from `ui_windows.js` (ImageWindow mixins,
+  SnapshotWindow, SnapshotTree, AttributesWindow). Reuse them instead of hand-written DOM, and use an existing crate
+  (e.g. `odin_orbital.js`) as pattern.
+- Snapshot/annotation data is edited concurrently by several users (labeling is a group effort). Keep server side
+  stamps/conflict checks and websocket broadcasts intact.
+- To verify UI changes, serve the assets (or run the crate's show_* binary on a test port) and drive headless Chrome
+  through CDP. `odin_book/doc/clip/rec.mjs` and `odin_clip.mjs` have reusable launch/attach/click helpers (also used
+  for gallery video clips, see the "Video Clips" chapter of the book).
+
+## known issues
+
+- GDAL netCDF reads of in-memory (`/vsimem/`) or other virtual files print bogus
+  `HDF5-DIAG ... H5FD__sec2_open(): unable to open file` messages on threads other than the one that first opened a
+  netCDF file. These are not read or S3 download failures. Call `odin_gdal::silence_hdf5_current_thread()` before such
+  reads (temporary workaround, see the "GDAL NetCDF-HDF5 silencing" region in `odin_gdal/src/lib.rs`).

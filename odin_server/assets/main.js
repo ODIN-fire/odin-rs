@@ -153,9 +153,11 @@ export class GeoPoint {
         return new GeoPoint( round5(this.lon), round5(this.lat));
     }
 
-    /// note - this should be kept in sync with odin_common::geo::GeoPoint.encode
+    /// ODIN filename group (4 decimals) - this has to be kept in sync with odin_common::fname::FilenameBuilder::push_geo_point
     static encode (pos) {
-        return `${pos.lon.toFixed(4).replace(".", "_")}__${pos.lat.toFixed(4).replace(".", "_")}`;
+        // note - main.js has no imports, this is the same as ui_util.toFnameGeoPoint(pos.lon, pos.lat, 4)
+        const f = (x) => { let s = x.toFixed(4); return /^-[0.]+$/.test(s) ? s.substring(1) : s; };
+        return `${f(pos.lon)}_${f(pos.lat)}`;
     }
 
     static checkType (o) {

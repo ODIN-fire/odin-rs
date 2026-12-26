@@ -202,11 +202,13 @@ fn test_config () {
     assert_eq!( split_camera_key("alert_west/2154"), Some(("alert_west","2154")));
 }
 
-/// the shipped config has to parse (we don't check its values, which are user editable)
+/// the shipped configs have to parse (we don't check their values, which are user editable)
 #[test]
 fn test_shipped_config () {
-    let config: LookoutConfig = ron::from_str( &fs::read_to_string( "configs/lookout.ron").unwrap()).unwrap();
-    assert!( !config.sources.is_empty());
+    for path in ["configs/lookout.ron", "configs/lookout_alertca.ron", "configs/empty_lookout.ron"] {
+        let config: LookoutConfig = ron::from_str( &fs::read_to_string( path).unwrap()).unwrap_or_else( |e| panic!("{path}: {e}"));
+        assert!( !config.sources.is_empty(), "{path}");
+    }
 }
 
 #[test]
@@ -224,11 +226,11 @@ fn test_dem_area () {
 
 #[test]
 fn test_filenames () {
-    // image names follow the normalize_files convention <camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut> (Pacific Time)
+    // image names follow the normalize_files convention <camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimut>deg (Pacific Time)
     let camera = aw_data().camera( &Arc::from("2154")).unwrap(); // Axis-MtChaul, 2026-12-09T21:50:48Z, pan 292.83, zoom 1
     let fname = image_filename( &camera);
     println!("{fname}");
-    assert_eq!( fname, "mtchaul__2026-12-09_135048__1__293.jpg");
+    assert_eq!( fname, "mtchaul__2026-12-09-135048__1x__293deg.jpg");
 }
 
 

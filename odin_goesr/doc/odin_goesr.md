@@ -255,7 +255,7 @@ retrieved. The actor renders one time step at a time in a blocking task:
   satellites (product "mosaic"). Slots are rendered once all satellites have the scan, or after `max_wait` with the scans
   that are available
 
-Rendered time steps are stored as `<cache>/odin_goesr/geoclr/images/geoclr_<product>_<date>.tif` (WEBP compressed with
+Rendered time steps are stored as `<cache>/odin_goesr/geoclr/images/geoclr__<product>__<date>.tif` (WEBP compressed with
 overviews up to 64x). The actor keeps `max_steps` per product, removes the product files after rendering (unless
 `keep_files`) and restores time steps from the image directory on startup. The default 500m CONUS mosaic of GOES-18 and
 GOES-19 takes ~4s per time step (~1.07GB peak memory with the default 256MB GDAL cache) and ~22-25MB of disk.

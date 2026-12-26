@@ -1778,3 +1778,91 @@ pub fn copy_proj (src_ds: &Dataset, tgt_ds: &mut Dataset)->Result<()> {
 
     Ok(())
 }
+
+/* #region GDAL NetCDF-HDF5 silencing *************************************************************************/
+
+// DO NOT MAKE INTERNAL CONSTRUCTS PUBLIC
+//
+// this is a workaround for a problem with the GDAL 3.13.4 NetCDF driver and libhdf5.320 shared library used by it,
+// observed on macOS 27.2 and the `homebrew` package manager.
+// The GDAL NetCDF driver was relying on default behavior to not let HDF5 report errors when checking file availability.
+// With above versions this default behavior has changed, causing frequent bogus stderr messages such as
+//
+// ```
+//  HDF5-DIAG: Error detected in HDF5 (2.3.1):
+//  #000: src/H5F.c line 490 in H5Fis_accessible(): unable to determine if file is accessible as HDF5
+//    major: File accessibility
+//    minor: Not an HDF5 file
+//  ...
+//  #006: src/H5FDsec2.c line 288 in H5FD__sec2_open(): unable to open file: name = 'OR_GLM-L2-LCFA_G19_s20263592057000_e20263592057200_c20263592057220.nc', errno = 2, error message = 'No such file or directory', flags = 0, o_flags = 0
+//    major: File accessibility
+//    minor: Unable to open file
+// ```
+//
+// The following workaround has to use Rust's `unsafe` blocks to extract (once) the function pointer for the
+// libhdf5 `H5Eset_auto2()` function and call it once in every kernel thread that uses NetCDF/hdf5 GDAL functions
+// producing such error messages (see https://support.hdfgroup.org/documentation/hdf5/latest/group___h5_e.html).
+// As of 12/2026 this happens (for instance) when opening NetCDF files from memory (`/vsmem` or `vsis3`).
+//
+// While it is safe to assume libhdf5 will be linked when using GDAL to open/process *.nc files we do not want
+// to add dependencies (such as the outdated `hdf5-sys` crate) that allow abstract use of the `H5Eset_auto2()` function
+// for the sole purpose of this workaround (i.e. calling `H5Eset_auto2()` ourselves). Doing so would have to manually
+// ensure the libhdf5 version of such dependencies point to the same version that is used under the hood (i.e.
+// in the native package) by the GDAL NetCDF driver.
+//
+// THIS IS TEMPORARY AND WILL BE DISABLED / REMOVED WHEN GDAL/HDF5 NATIVE PACKAGES HAVE FIXED THIS PROBLEM
+
+// signature of `herr_t H5Eset_auto2(hid_t estack_id, H5E_auto2_t func, void *client_data)` (hid_t is int64_t since
+// HDF5 1.10, H5E_DEFAULT is 0) and `herr_t H5open(void)`. Fn pointers are Send+Sync, i.e. we don't need a pointer
+// wrapper for the static
+type H5EsetAuto2Fn = unsafe extern "C" fn(i64, *const c_void, *mut c_void) -> i32;
+type H5openFn = unsafe extern "C" fn() -> i32;
+
+/// the one-time looked up `libhdf5` `H5Eset_auto2()` function, wrapped into a Mutex since HDF5 might not be built
+/// threadsafe (concurrent first calls from different threads race in the HDF5 library initialization and abort).
+/// To keep the init race window small we also initialize the library (`H5open()`) as part of the lookup, which is
+/// executed only once. Since the functions are resolved from the symbols of already loaded libraries (RTLD_DEFAULT)
+/// this is `None` if libhdf5 is not linked or only loaded with RTLD_LOCAL (e.g. GDAL netCDF driver plugins), in which
+/// case silencing is a no-op
+#[cfg(unix)]
+static H5E_SET_AUTO: std::sync::LazyLock<Mutex<Option<H5EsetAuto2Fn>>> = std::sync::LazyLock::new(|| {
+    let p_open = unsafe { libc::dlsym( libc::RTLD_DEFAULT, c"H5open".as_ptr()) };
+    let p_set_auto = unsafe { libc::dlsym( libc::RTLD_DEFAULT, c"H5Eset_auto2".as_ptr()) };
+    if p_open.is_null() || p_set_auto.is_null() { return Mutex::new(None) }
+
+    unsafe {
+        let h5open = std::mem::transmute::<*mut c_void, H5openFn>(p_open);
+        if h5open() < 0 { return Mutex::new(None) } // HDF5 library initialization failed, don't touch it
+        Mutex::new( Some( std::mem::transmute::<*mut c_void, H5EsetAuto2Fn>(p_set_auto)))
+    }
+});
+
+/// since Windows GDAL packages are usually older (as of 12/2026 vcpkg still uses GDAL 3.12.4) chances are we don't
+/// need the workaround there. If we do need the workaround we have to either use the `windows-sys` or the `libloading`
+/// crates to provide our own workaround for the missing `libc::dlsym()` function.
+/// The version below turns `silence_hdf5_current_thread()` calls into no-op
+#[cfg(not(unix))]
+static H5E_SET_AUTO: std::sync::LazyLock<Mutex<Option<H5EsetAuto2Fn>>> = std::sync::LazyLock::new(|| Mutex::new(None)); // no dlsym
+
+thread_local! {
+    static IS_HDF5_SILENCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// call the `libhdf5` `H5Eset_auto2()` function to disable HDF5 error messages in the current thread. This is only
+/// done once per thread (subsequent calls just check a thread local flag), i.e. it is cheap to call before each
+/// GDAL netCDF/HDF5 open of in-memory (/vsimem/) or other virtual files.
+/// CALL THIS ONLY WHEN USING HDF5 THROUGH GDAL FUNCTIONS THAT CHECK FOR FAILED OPERATIONS THEMSELVES
+/// THIS IS TEMPORARY AND WILL BE DISABLED / REMOVED WHEN GDAL/HDF5 NATIVE PACKAGES HAVE FIXED THIS PROBLEM
+pub fn silence_hdf5_current_thread() {
+    IS_HDF5_SILENCED.with( |is_silenced| {
+        if !is_silenced.get() {
+            let lock = H5E_SET_AUTO.lock().unwrap_or_else( |e| e.into_inner());
+            if let Some(func) = *lock {
+                unsafe { func( 0, null(), null_mut()); } // H5E_DEFAULT, no auto (print) function
+            }
+            is_silenced.set( true);
+        }
+    });
+}
+
+/* #endregion GDAL NetCDF-HDF5 silencing */

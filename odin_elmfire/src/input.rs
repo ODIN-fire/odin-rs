@@ -27,8 +27,9 @@ use gdal::{Dataset as GdalDataset};
 use odin_common::{
     BoundingBox, arc,
     collections::Grid,
-    datetime::{as_minutes, days, hours, is_between_inclusive, secs, short_utc_datetime_string, ymd, ymd_hms_enc},
-    fs::{create_symlink, ensure_writable_dir, odin_data_filename, path_as_str, path_to_lossy_string, replace_env_var_path},
+    datetime::{as_minutes, days, hours, is_between_inclusive, secs, short_utc_datetime_string},
+    fs::{create_symlink, ensure_writable_dir, path_as_str, path_to_lossy_string, replace_env_var_path},
+    fname::FilenameBuilder,
     geo::{GeoPoint,GeoRect},
     uom::{LengthF32, ToF64Quantity,VelocityF32},
     utm::{UtmPoint,UtmRect,geo_to_utm, try_get_xy_vecs}
@@ -307,7 +308,7 @@ fn create_fixed_wn_input_steps (ef: &ElmFire, config: &ElmfireConfig, fixed: &Fi
         let wd = FixedInput::value_at( &fixed.wd, i).ok_or( op_failed!("no fixed wd values"))?;
         let tcc = FixedInput::value_at( &fixed.tcc, i).unwrap_or( Ratio::new::<percent>(0.0));
         let t2 = FixedInput::value_at( &fixed.t2, i).unwrap_or( ThermodynamicTemperature::new::<degree_fahrenheit>(0.0));
-        let path = wind_dir.join( odin_data_filename( &ef.name, Some(date), &[ &config.wx_model ], Some("tif")));
+        let path = wind_dir.join( FilenameBuilder::new().push_str( &ef.name).push_hmz_dtg( &date).push_str( &config.wx_model).finish( "tif"));
 
         // HRRR band order and units: TMP [C], TCDC [%], UGRD [m/s], VGRD [m/s]
         // wd is the meteorological direction the wind is coming from
@@ -442,7 +443,7 @@ async fn run_wn_steps (ef: &ElmFire, config: &ElmfireConfig, wx_paths: &[PathBuf
     let wind_config: WindConfig = odin_wind::load_config( &config.wind_config_name)?;
     let n_steps = wx_paths.len();
 
-    let dem_path = Arc::new( wind_dir.join( format!("{}.tif", ef.name)));
+    let dem_path = Arc::new( wind_dir.join( FilenameBuilder::new().push_str( &ef.name).finish( "tif")));
     create_symlink( Path::new("../dem.tif"), &dem_path.as_ref())?; // no need to copy
 
     let region = Arc::new(ef.name.clone());

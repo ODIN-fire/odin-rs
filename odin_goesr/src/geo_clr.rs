@@ -41,7 +41,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
-use odin_common::{datetime::deserialize_duration, s3::{S3Client, S3Object, create_s3_client, download_s3_object, list_s3_objects}};
+use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}, s3::{S3Client, S3Object, create_s3_client, download_s3_object, list_s3_objects}};
 use odin_gdal::{gdal::{Dataset, DriverManager, raster::{Buffer, RasterCreationOptions}, spatial_ref::SpatialRef}, wms_srv::WmsConfig};
 
 use crate::{Result, misc_error, parse_goesr_dtg, geo::GoesrProjection};
@@ -872,9 +872,14 @@ pub fn convert_scan (scan: &GeoClrScan, cfg: &GeoClrRenderConfig, out_path: &Pat
     Ok(stats)
 }
 
-/// output file name of a rendered scan, e.g. `G19_geoclr_C_20263241856182.tif`
-pub fn geoclr_file_name (sat: u32, sector: GeoClrSector, start: &DateTime<Utc>)->String {
-    format!("G{}_geoclr_{}_{}.tif", sat, sector.product_suffix(), start.format("%Y%j%H%M%S"))
+/// output file name of a rendered scan, e.g. `G19__geoclr__C__2026-11-20-185618z.tif` or (with variant)
+/// `G19__geoclr__C__2026-11-20-185618z__mosaic.tif` (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
+pub fn geoclr_file_name (sat: u32, sector: GeoClrSector, start: &DateTime<Utc>, variant: Option<&str>)->String {
+    let fb = FilenameBuilder::new().push_str( &format!("G{sat}")).push_str( "geoclr").push_str( sector.product_suffix()).push_hmsz_dtg( start);
+    match variant {
+        Some(v) => fb.push_str( v),
+        None => fb
+    }.finish( "tif")
 }
 
 /* #endregion rendering */
@@ -895,7 +900,7 @@ impl GeoClrEntry {
         GeoClrEntry { product: product.to_string(), date, path: dir.join( geoclr_entry_file_name( product, &date)) }
     }
 
-    /// the WMS layer name (file stem), e.g. "geoclr_G19_20261120T193118Z"
+    /// the WMS layer name (file stem), e.g. "geoclr__G19__2026-11-20-193118z"
     pub fn layer_name (&self)->String {
         self.path.file_stem().and_then( |s| s.to_str()).unwrap_or("").to_string()
     }
@@ -905,16 +910,17 @@ impl GeoClrEntry {
     }
 }
 
-/// file name of a rendered time step, e.g. `geoclr_mosaic_20261120T193118Z.tif`
+/// file name of a rendered time step, e.g. `geoclr__mosaic__2026-11-20-193118z.tif`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn geoclr_entry_file_name (product: &str, date: &DateTime<Utc>)->String {
-    format!("geoclr_{product}_{}.tif", date.format("%Y%m%dT%H%M%SZ"))
+    FilenameBuilder::new().push_str( "geoclr").push_str( product).push_hmsz_dtg( date).finish( "tif")
 }
 
+/// the (product, date) of a [`geoclr_entry_file_name`]
 pub fn parse_geoclr_entry_file_name (name: &str)->Option<(String,DateTime<Utc>)> {
-    let stem = name.strip_prefix("geoclr_")?.strip_suffix(".tif")?;
-    let (product, tag) = stem.rsplit_once('_')?;
-    let date = chrono::NaiveDateTime::parse_from_str( tag, "%Y%m%dT%H%M%SZ").ok()?.and_utc();
-    (!product.is_empty()).then( || (product.to_string(), date))
+    let p = FilenameParser::try_new_with_ext( name, "tif").ok()?;
+    if p.len() != 3 || p.str(0).ok()? != "geoclr" { return None }
+    Some( (p.str(1).ok()?.to_string(), p.hmsz_dtg(2).ok()?) )
 }
 
 /// a new time step and the ones of the same product that were dropped because of it (a re-rendered time step with the

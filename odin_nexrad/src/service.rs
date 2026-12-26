@@ -33,11 +33,12 @@ use odin_cesium::ImgLayerService;
 use odin_gdal::{cmap::CmapEntry, wms_srv::{WmsLayer, WmsLayerConfig, WmsService, WmsStyleConfig}};
 
 use crate::{
-    load_asset, CACHE_DIR, NexradConfig, NexradEntry, Station,
-    actor::{AddConnection, NexradActorMsg, RemoveConnection, Subscribe, Unsubscribe},
+    load_asset, CACHE_DIR, DATA_DIR, NexradConfig, NexradEntry, Station,
+    actor::{AddConnection, ComputeVolume, NexradActorMsg, RemoveVolume, SaveVolume, RemoveConnection, Subscribe, Unsubscribe},
     product::reflectivity_cmap,
     store::{NexradStore, NexradUpdate, station_json},
     mosaic::{MosaicRegion, MosaicUpdate},
+    volume::{VolumeResult, find_volume_file, is_volume_file_name},
 };
 
 /* #region WMS layers *************************************************************************************************/
@@ -106,7 +107,11 @@ pub fn init_msg (config: &NexradConfig, catalog: &[Station], configured: &HashSe
         "defaultRegion": config.default_region,
         "maxSubscriptions": config.max_subscriptions,
         "maxLargeSubscriptions": if config.max_large_connections > 0 { config.max_large_subscriptions } else { config.max_subscriptions },
-        "mosaic": has_mosaic
+        "mosaic": has_mosaic,
+        "volume": config.volume.as_ref().map( |vc| json!({
+            "resolution": vc.resolution_m, "layerHeight": vc.layer_height_m, "maxHeight": vc.max_height_m,
+            "maxCells": vc.max_cells, "maxStationRange": vc.max_station_range_km
+        }))
     });
     ws_msg_from_json( NexradService::mod_path(), "init", &v.to_string())
 }
@@ -143,6 +148,17 @@ pub fn mosaic_msg (update: &MosaicUpdate)->String {
     ws_msg_from_json( NexradService::mod_path(), "mosaic", &update.json_value().to_string())
 }
 
+/// a computed volume grid (the grid data is retrieved by the client from `nexrad/volume/<file>`)
+pub fn volume_msg (res: &VolumeResult)->String {
+    ws_msg_from_json( NexradService::mod_path(), "volume", &res.json_value().to_string())
+}
+
+/// all available (shared) volume grids, newest first
+pub fn volumes_msg (list: &[VolumeResult])->String {
+    let volumes: Vec<serde_json::Value> = list.iter().map( |v| v.json_value()).collect();
+    ws_msg_from_json( NexradService::mod_path(), "volumes", &json!({ "volumes": volumes }).to_string())
+}
+
 /// rejected requests (e.g. exceeded subscription limits)
 pub fn error_msg (msg: &str)->String {
     ws_msg_from_json( NexradService::mod_path(), "error", &json!({ "msg": msg }).to_string())
@@ -164,6 +180,12 @@ struct SubscribePayload { stations: Vec<String>, #[serde(default)] replace: bool
 
 #[derive(Deserialize)]
 struct UnsubscribePayload { stations: Vec<String> }
+
+#[derive(Deserialize)]
+struct VolumeFilePayload { file: String }
+
+#[derive(Deserialize)]
+struct ComputeVolumePayload { #[serde(default)] name: String, bbox: [f64;4], #[serde(default)] date: Option<i64> } // date in epoch millis
 
 impl NexradService {
     /// `wms` has to be the same instance that is used by the server actions of the NexradActor (see
@@ -195,6 +217,11 @@ impl SpaService for NexradService {
                     async move { wms.handle_wms( &q, &headers, &uri).await }
                 }
             }))
+        });
+
+        //--- volume grid files (gzip compressed u8 codes)
+        spa.add_route( |router, spa_server_state| {
+            router.route( &format!("/{}/nexrad/volume/{{file}}", spa_server_state.name.as_str()), get( volume_handler))
         });
 
         //--- mosaic GeoJSON files
@@ -234,6 +261,16 @@ impl SpaService for NexradService {
                 "unsubscribe" => if let Ok(p) = serde_json::from_str::<UnsubscribePayload>( payload) {
                     self.hactor.send_msg( Unsubscribe{ remote_addr, stations: p.stations }).await?;
                 }
+                "computeVolume" => if let Ok(p) = serde_json::from_str::<ComputeVolumePayload>( payload) {
+                    let date = p.date.and_then( chrono::DateTime::from_timestamp_millis);
+                    self.hactor.send_msg( ComputeVolume{ remote_addr, name: p.name, bbox: p.bbox, date }).await?;
+                }
+                "saveVolume" => if let Ok(p) = serde_json::from_str::<VolumeFilePayload>( payload) {
+                    self.hactor.send_msg( SaveVolume{ remote_addr, file: p.file }).await?;
+                }
+                "removeVolume" => if let Ok(p) = serde_json::from_str::<VolumeFilePayload>( payload) {
+                    self.hactor.send_msg( RemoveVolume{ remote_addr, file: p.file }).await?;
+                }
                 other => println!("ignoring unknown nexrad message type: {other}")
             }
         }
@@ -247,6 +284,16 @@ async fn mosaic_handler (AxumPath(file): AxumPath<String>)->Response {
         compressable_file_response( CACHE_DIR.join("mosaic"), &file, "mosaic not found")
     } else {
         (StatusCode::BAD_REQUEST, "invalid mosaic file name").into_response()
+    }
+}
+
+/// volume grids are either transient (cache) or permanent (data)
+async fn volume_handler (AxumPath(file): AxumPath<String>)->Response {
+    if !is_volume_file_name( &file) { return (StatusCode::BAD_REQUEST, "invalid volume file name").into_response() }
+    let (cache_dir, data_dir) = (CACHE_DIR.join("volume"), DATA_DIR.join("volume"));
+    match find_volume_file( &file, &[&cache_dir, &data_dir]) {
+        Some(path) => compressable_file_response( path.parent().unwrap(), &file, "volume not found"),
+        None => (StatusCode::NOT_FOUND, "volume not found").into_response()
     }
 }
 

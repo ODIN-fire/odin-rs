@@ -127,7 +127,8 @@ pub struct L1cTile {
 }
 
 impl L1cTile {
-    /// unique id of this tile part, e.g. "S2C_11SKR_20261126_0"
+    /// unique id of this tile part, e.g. "S2C_11SKR_20261126_0". Note this follows the (external) AWS Sentinel-2
+    /// product id format (as do the L2A source ids that are used for the same mosaic files)
     pub fn id (&self)->String {
         let sat = self.product_name.get(0..3).unwrap_or("S2");
         format!("{}_{}_{}_{}", sat, self.tile_id, self.date.format("%Y%m%d"), self.seq)

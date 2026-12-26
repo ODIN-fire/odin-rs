@@ -28,6 +28,7 @@ use async_trait::async_trait;
 use bit_set::BitSet;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use odin_common::fname::FilenameBuilder;
 use odin_common::{datetime, net::ApiKey};
 use odin_server::delta_edge::{DeltaEdgeClient, EdgeItem, PartitionInfo, PartitionSpec, PartitionState, PartitionUpdate, Progress};
 use crate::{
@@ -45,7 +46,9 @@ const MIN_RETRY_INTERVAL: TimeDelta = TimeDelta::minutes(1);
 pub fn hotspot_product (sat_info: &OrbitalSatelliteInfo)->String { format!("{}-hotspots", sat_info.name) }
 
 /// the (filename compatible) edge partition id for an overpass
-pub fn partition_id (sat_id: u32, start: DateTime<Utc>)->String { format!("{}_{}", sat_id, start.format("%Y%m%dT%H%M%S")) }
+pub fn partition_id (sat_id: u32, start: DateTime<Utc>)->String {
+    FilenameBuilder::new().push_int( sat_id as i64).push_hmsz_dtg( &start).finish_stem() // e.g. "40697__2026-12-16-184900z"
+}
 
 /// the edge item for a hotspot. The key is the rounded ECEF position. The cluster size is not published since it
 /// depends on other hotspots (clients recompute it from all hotspots of the partition)

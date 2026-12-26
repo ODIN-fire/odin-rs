@@ -192,10 +192,6 @@ pub fn ymd (dt: &DateTime<Utc>) -> impl fmt::Display {
     dt.format("%Y-%m-%d")
 }
 
-pub fn ymd_hms_enc (dt: &DateTime<Utc>) -> impl fmt::Display {
-    dt.format("%Y-%m-%d_%H-%M-%S_Z")
-}
-
 pub fn timestamps (dates: &[DateTime<Utc>])->Vec<i64> {
     dates.iter().map( |d| d.timestamp()).collect::<Vec<i64>>()
 }

@@ -177,5 +177,5 @@ registers with `main.setCmdPublisher(..)` (`publishCmd` is a no-op if there is n
 
 General JS modules only use `main.publishCmd(..)` and `main.addSyncHandler(..)`.
 
-Messages published under a role are logged by the server into daily text files `messages-YYYY-MM-DD.txt` in the
+Messages published under a role are logged by the server into daily text files `messages__YYYY-MM-DD.txt` in the
 `logs/` sub-directory of the `odin_share` data dir (`ShareService::with_message_log(None)` turns this off).

@@ -37,7 +37,7 @@ use image::{ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use odin_common::{BoundingBox, fs::{self, EnvPathBuf}, strings::parse_array};
+use odin_common::{BoundingBox, fname::FilenameBuilder, fs::{self, EnvPathBuf}, strings::parse_array};
 
 use crate::{
     get_rasterband_as_vec,
@@ -602,7 +602,7 @@ pub fn load_layers (config: &WmsConfig, read_cmap: Option<&CmapReader>)->HashMap
 /// cache path for a GetMap request
 pub fn get_cache_path (cache_dir: &Path, layer: &WmsLayer, style: &WmsStyle, req: &WmsGetMap)->PathBuf {
     let b = &req.bbox;
-    let fname = format!("{}_{:.7},{:.7},{:.7},{:.7}_{}x{}.png", req.srs.epsg(), b.west, b.south, b.east, b.north, req.width, req.height);
+    let fname = FilenameBuilder::new().push_epsg( req.srs.epsg()).push_bbox( b, 7).push_dims( req.width, req.height).finish( "png");
     cache_dir.join( &layer.name).join( layer.style_key( style, req)).join( fname)
 }
 

@@ -34,9 +34,17 @@ export function filename(path) {
     return path.substring(idx+1);
 }
 
+// allows number extensions and minified web and standard compression 2-dot extensions
+const RE_EXT = /\.(?:(?:min\.(?:js|css|html))|(?:[^.]+(?:\.(?:gz|bz2|xz|zst|lz|lzma))?))$/;
+
 export function stripExtension(fname) {
-    let idx = fname.lastIndexOf(".");
+    let idx = fname.search(RE_EXT);
     return (idx < 0) ? fname : fname.substring(0, idx);
+}
+
+export function extension(fname) {
+    let idx = fname.search(RE_EXT);
+    return idx < 0 ? "" : fname.substring(idx + 1);
 }
 
 /**
@@ -98,6 +106,44 @@ export function glob2regexp(globPattern) {
 
     buf += "$"; // we match whole path strings
     return new RegExp(buf);
+}
+
+/**
+ * ODIN filename support
+ */
+
+// extract groups (0-based) from ODIN filenames. Can be used in `setListItemDisplayColumns()`
+export function odinFnameGroup(fname, n) {
+    let i = 0;
+    let j = -2;
+    while (n >= 0) {
+        i = j + 2;
+        j = fname.indexOf("__", i);
+        if (j < 0) {
+            if (n > 0) return null; // not enough groups
+            if (n == 0) break; // requested group
+        }
+        n--;
+    }
+
+    if (j >= 0) {
+        return fname.substring(i, j);
+    } else { // last group, no ending "__" separator
+        let j = fname.search(RE_EXT);
+        if (j > 0) { // there is an extension
+            return fname.substring(i, j);
+        } else { //no extension
+            return fname.substring(i, fname.length);
+        }
+    }
+}
+
+// return the filename without extension and "__" group separators replaced with a more readable "・" (katakana middle dot)
+// this can be used to make Lists with ODIN filenames more readable without breaking out groups
+export function odinFnameDotted(fname) {
+    let i = fname.search(RE_EXT);
+    if (i < 0) i = fname.length;
+    return fname.substring(0, i).replaceAll("__", "・"); //   "⋅"
 }
 
 /**
@@ -344,6 +390,46 @@ export function toYYYYMMDDhhmmZString(timestamp,withSeconds=false, withZ=false) 
     }
 
     return ts;
+}
+
+//--- ODIN filename convention groups (keep in sync with odin_common::fname::FilenameBuilder)
+
+// sanitized string group, see FilenameBuilder::push_str (empty results are encoded as "-")
+export function toFnameGroup(s) {
+    let res = "";
+    for (let c of s) {
+        if (/[A-Za-z0-9.]/.test(c)) { /* keep */ }
+        else if ("-/\\:".includes(c)) { c = "-"; }
+        else if ("_ \t,;".includes(c)) { c = "_"; }
+        else if ("()[]{}<>'\"`".includes(c)) { continue; }
+        else { c = "-"; }
+
+        if ((c == "_" || c == ".") && res.length == 0) continue; // no leading '_' or '.'
+        if (c == "_" && res.endsWith("_")) continue; // no embedded "__"
+        res += c;
+    }
+    while (res.endsWith("_") || res.endsWith(".")) res = res.slice(0, -1);
+    return res.length > 0 ? res : "-";
+}
+
+// UTC date-time-group with second resolution, e.g. "2026-12-20-200507z", see FilenameBuilder::push_hmsz_dtg
+export function toFnameHmszDtg(timestamp) {
+    return toYYYYMMDDhhmmZString(timestamp, true, false) + "z";
+}
+
+// UTC date-time-group with minute resolution, e.g. "2026-12-20-2005z", see FilenameBuilder::push_hmz_dtg
+export function toFnameHmzDtg(timestamp) {
+    return toYYYYMMDDhhmmZString(timestamp, false, false) + "z";
+}
+
+function toFnameFloat(x, decimals) {
+    let s = x.toFixed(decimals);
+    return /^-[0.]+$/.test(s) ? s.substring(1) : s; // no "-0.00"
+}
+
+// "<lon>_<lat>" group, see FilenameBuilder::push_geo_point
+export function toFnameGeoPoint(lon, lat, decimals) {
+    return `${toFnameFloat(lon, decimals)}_${toFnameFloat(lat, decimals)}`;
 }
 
 export function toISOString(timestamp, withSeconds = false) {

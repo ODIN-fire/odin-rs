@@ -37,10 +37,21 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
-use odin_common::{geo::GeoRect, datetime::deserialize_duration, s3::{S3Client, create_s3_client, get_s3_object_bytes, list_s3_objects}};
-use odin_gdal::gdal::{
-    cpl::CslStringList, raster::{Buffer, Group, MDArray, RasterCreationOptions}, vsi::{create_mem_file, unlink_mem_file},
-    Dataset, DatasetOptions, DriverManager, GdalOpenFlags, spatial_ref::SpatialRef
+use odin_common::{
+    geo::GeoRect,
+    datetime::deserialize_duration,
+    fname::FilenameBuilder,
+    s3::{S3Client, create_s3_client, get_s3_object_bytes, list_s3_objects}
+};
+use odin_gdal::{
+    self,
+    gdal::{
+        cpl::CslStringList,
+        raster::{Buffer, Group, MDArray, RasterCreationOptions},
+        vsi::{create_mem_file, unlink_mem_file},
+        Dataset, DatasetOptions, DriverManager, GdalOpenFlags,
+        spatial_ref::SpatialRef
+    }
 };
 
 use crate::{Result, misc_error, parse_goesr_dtg};
@@ -154,6 +165,7 @@ pub fn read_glm_file (path: impl AsRef<Path>)->Result<GlmData> {
 /// read GLM-L2-LCFA NetCDF data from memory (e.g. as retrieved from S3). The `name` is only used to create a unique
 /// GDAL memory file name and should be the S3 object (file) name
 pub fn read_glm_bytes (name: &str, data: Vec<u8>)->Result<GlmData> {
+    odin_gdal::silence_hdf5_current_thread(); // TODO - remove hack when GDAL NetCDF driver is updated
     let mem_path = format!("/vsimem/{name}");
     create_mem_file( &mem_path, data)?;
     let res = read_glm_file( &mem_path);
@@ -761,14 +773,16 @@ impl GlmStore {
     }
 }
 
-/// file name of a FED frame, e.g. "glm_fed_G19_20260821T190500Z.png"
+/// file name of a FED frame, e.g. "glm_fed__G19__2026-08-21-190500z.png"
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn fed_frame_file_name (sat: &str, date: &DateTime<Utc>)->String {
-    format!("glm_fed_{sat}_{}.png", date.format("%Y%m%dT%H%M%SZ"))
+    FilenameBuilder::new().push_str( "glm_fed").push_str( sat).push_hmsz_dtg( date).finish( "png")
 }
 
-/// file name of a flash batch, e.g. "glm_flashes_G19_20260821T190500Z.json"
+/// file name of a flash batch, e.g. "glm_flashes__G19__2026-08-21-190500z.json"
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn flash_batch_file_name (sat: &str, date: &DateTime<Utc>)->String {
-    format!("glm_flashes_{sat}_{}.json", date.format("%Y%m%dT%H%M%SZ"))
+    FilenameBuilder::new().push_str( "glm_flashes").push_str( sat).push_hmsz_dtg( date).finish( "json")
 }
 
 /// compact JSON of a flash batch: `{"satId":..,"sat":..,"start":..,"date":..,"flashes":[[time,lat,lon,energy,area,duration],..]}`

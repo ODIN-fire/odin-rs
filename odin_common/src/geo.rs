@@ -155,10 +155,6 @@ impl GeoPoint {
         Self::from_lon_lat_degrees( lon_deg, lat_deg)
     }
 
-    pub fn encode (&self, decimals: usize)->String {
-        format!("{:.decimals$}__{:.decimals$}", self.longitude_degrees(), self.latitude_degrees()).replace(".","_")
-    }
-
     /// build grid with this GeoPoint as center
     /// Note that we support different grid resolution for width/height so that we can approximate metric grids
     /// but if a precise metric grid is required it is preferable to first convert the center to UTM, build the grid from there
@@ -411,15 +407,6 @@ impl GeoRect {
         let lon = p.longitude();
 
         lat <= self.north() && lat >= self.south() && lon >= self.west() && lon <= self.east()
-    }
-
-    pub fn encode (&self)->String {
-        let w = format_float( self.west().degrees(), 4).replace(".", "°");
-        let s = format_float( self.south().degrees(), 4).replace(".", "°");
-        let e = format_float( self.east().degrees(), 4).replace(".", "°");
-        let n = format_float( self.north().degrees(), 4).replace(".", "°");
-
-        format!("{}_{}_{}_{}", w,s,e,n)
     }
 
     #[inline] pub fn center (&self)->GeoPoint {

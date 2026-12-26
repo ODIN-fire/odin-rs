@@ -62,6 +62,21 @@ NexradConfig (
         include_tdwr: false,      // TDWR (C-band) attenuates in heavy precipitation
     )),
 
+    // volumetric reflectivity grids for client defined areas, computed from the newest volumes of all stations in range
+    volume: Some((
+        max_station_range_km: 230.0, // stations within this distance of the area are used ..
+        max_stations: 4,             // .. nearest first, at most this many
+        include_tdwr: false,
+        resolution_m: 500.0,         // horizontal cell size [m]
+        layer_height_m: 250.0,       // vertical cell size [m]
+        max_height_m: 12000.0,       // grid top [m MSL]
+        max_cells: 6000000,          // larger requests are rejected (~1.5°x1.5° at 500m)
+        max_age: "15m",              // max age of station volumes relative to the requested time
+        beam_width_deg: 0.95,        // cells within half the beam width of a sweep get its value ..
+        max_interpolation_gap_deg: 4.0, // .. cells between sweeps are interpolated if the gap is not larger
+        max_files: 20,               // grid files we keep in the cache
+    )),
+
     wms: (
         title: "ODIN NEXRAD WMS",
         max_cache: 268435456, // 256MB of cached GetMap images

@@ -28,7 +28,8 @@ use odin_macro::public_struct;
 use odin_build::{define_load_asset, define_load_config, pkg_cache_dir};
 use odin_common::{
     BoundingBox, atan, atan2, cartesian3::Cartesian3, cartographic::Cartographic, collections::RingDeque, cos, datetime,
-    fs::{EnvPathBuf, odin_data_filename, path_str_to_fname, replace_env_var_path, replace_filename, gzip_path},
+    fs::{EnvPathBuf, path_str_to_fname, replace_env_var_path, replace_filename, gzip_path},
+    fname::FilenameBuilder,
     geo::GeoRect, json_writer::{JsonWritable,JsonWriter}, push_all_str,
     ron::{TypedCompactRon, from_typed_compact_ron, to_typed_compact_ron},
     sin, sqrt, strings::extract_json_payload_object,
@@ -221,7 +222,7 @@ impl TypedCompactRon<'_> for Forecast {}
 
 //--- the various paths of WindNinja computed products we derive from wn_out_base_name
 
-pub fn get_tmp_path (wn_out_base_name: &str) -> PathBuf { pkg_cache_dir!().join( format!("{}_.tif", wn_out_base_name)) }
+pub fn get_tmp_path (wn_out_base_name: &str) -> PathBuf { pkg_cache_dir!().join( format!("{}__tmp.tif", wn_out_base_name)) }
 
 // the WindNinja huvw grid based product suffixes
 pub fn huvw_wgs84_suffix ()->&'static str { "__wgs84.tif" }
@@ -252,12 +253,16 @@ pub fn wn_output_path (dir: &PathBuf, region: &str, date: &DateTime<Utc>, mesh_r
     dir.join( fname)
 }
 
-/// the ODIN forecast step output basename (without path and filename extension)
-/// this is the common prefix for all files derived from the WindNinja output
+/// the ODIN forecast step output basename (without path and filename extension), e.g. `bay_area__2026-12-20-2100z__150m__hrrr__huvw`
+/// this is the common prefix for all files derived from the WindNinja output (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn get_wn_out_basename (region: &str, date: DateTime<Utc>, bbox: &BoundingBox<f64>, mesh_res: f64, wx_model: &str) -> String {
-    let mr = format!("{:.0}m", mesh_res);
-    let attrs = &[ mr.as_str(), wx_model, "huvw" ];
-    odin_data_filename( region, Some(date), attrs, None)
+    FilenameBuilder::new()
+        .push_str( region)
+        .push_hmz_dtg( &date)
+        .push_float_unit( mesh_res, 0, "m")
+        .push_str( wx_model)
+        .push_str( "huvw")
+        .finish_stem()
 }
 
 impl Forecast {

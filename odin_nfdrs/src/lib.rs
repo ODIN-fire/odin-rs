@@ -42,6 +42,7 @@ use odin_common::{
     run_captured_cmd,
     datetime::{self, days, get_offset_hours, as_hours, ymd, duration_since, is_between_inclusive},
     fs::{EnvPathBuf, path_as_str},
+    fname::FilenameBuilder,
     geo::GeoPoint,
     net::get_deserialized_cached_json_response
 };
@@ -385,7 +386,7 @@ pub async fn get_fuel_cats (lf_src: &GeoDs, pos: &GeoPoint)->Result<(u8,&'static
 
 pub async fn get_fw21_records (config: &OpenMeteoConfig, pos: &GeoPoint, start: &DateTime<Utc>, end: &DateTime<Utc>, model: ModelId)->Result<Vec<Fw21Record>> {
     let date = Utc::now();
-    let fname = format!("fw21__{}__{}.json", pos.encode(3), ymd( &date));
+    let fname = FilenameBuilder::new().push_str( "fw21").push_geo_point( pos, 3).push_date( &date).finish( "json");
     let path = CACHE_DIR.join( fname);
 
     let url = get_forecast_url( config, &HourlyLocationData::<Fw21Data>::get_point_query( model, start, end, pos));
@@ -441,28 +442,35 @@ pub async fn create_nfdrs_inputs (
     Ok( cfg_path )
 }
 
+/// the NFDRS station id for a location (this is not a filename)
 fn nfdrs_id (pos: &GeoPoint)->String {
-    format!("@__{}", pos.encode(3))
+    let enc = |x: f64| format!("{x:.3}").replace('.', "_");
+    format!("@__{}__{}", enc( pos.longitude_degrees()), enc( pos.latitude_degrees()))
+}
+
+/// NFDRS run file path according to the [ODIN filename convention](https://odin-fire.org/book/conventions.html), e.g.
+/// `nfdrs_output__-121.914_37.882__2026-12-20__72h__gfs_seamless.csv`
+fn run_file_path (prefix: &str, pos: &GeoPoint, start: &DateTime<Utc>, end: &DateTime<Utc>, model: ModelId, ext: &str)->PathBuf {
+    let fname = FilenameBuilder::new()
+        .push_str( prefix).push_geo_point( pos, 3).push_date( start).push_hours_duration( duration_since( end, start)).push_str( model.as_ref())
+        .finish( ext);
+    CACHE_DIR.join( fname)
 }
 
 fn fw21_path (pos: &GeoPoint, start: &DateTime<Utc>, end: &DateTime<Utc>, model: ModelId)->PathBuf {
-    let fname = format!("fw21__{}__{}-{}__{}.csv", pos.encode(3), ymd( &start), as_hours(duration_since(end,start)), model.as_ref());
-    CACHE_DIR.join( fname)
+    run_file_path( "fw21", pos, start, end, model, "csv")
 }
 
 fn cfg_path (pos: &GeoPoint, start: &DateTime<Utc>, end: &DateTime<Utc>, model: ModelId)->PathBuf {
-    let fname = format!("nfdrs_conf__{}__{}-{}__{}.cfg", pos.encode(3), ymd( &start), as_hours(duration_since(end,start)), model.as_ref());
-    CACHE_DIR.join( fname)
+    run_file_path( "nfdrs_conf", pos, start, end, model, "cfg")
 }
 
 fn init_path (pos: &GeoPoint)->PathBuf {
-    let fname = format!("nfdrs_init__{}.cfg", pos.encode(3));
-    CACHE_DIR.join( fname)
+    CACHE_DIR.join( FilenameBuilder::new().push_str( "nfdrs_init").push_geo_point( pos, 3).finish( "cfg"))
 }
 
 pub fn output_path (pos: &GeoPoint, start: &DateTime<Utc>, end: &DateTime<Utc>, model: ModelId)->PathBuf {
-    let fname = format!("nfdrs_output__{}__{}-{}__{}.csv", pos.encode(3), ymd( &start), as_hours(duration_since(end,start)), model.as_ref());
-    CACHE_DIR.join( fname)
+    run_file_path( "nfdrs_output", pos, start, end, model, "csv")
 }
 
 

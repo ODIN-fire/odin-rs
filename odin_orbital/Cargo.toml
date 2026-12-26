@@ -1,6 +1,6 @@
 [package]
 name = "odin_orbital"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 build = "../build_resources.rs"
@@ -45,7 +45,7 @@ rkyv = { workspace = true }
 
 satkit = "0.25"
 numeris = "0.7"
-static_init = "1.0"
+static_init = { workspace = true }
 
 kml = "0.14"
 

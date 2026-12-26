@@ -17,7 +17,7 @@ use std::{collections::{HashMap, VecDeque}, path::{Path,PathBuf}, sync::Arc, tim
 use chrono::{DateTime, Local, NaiveDateTime, Timelike, Utc};
 use reqwest::{Client};
 
-use odin_common::{datetime::{self, day_start, days, with_hms}, fs::{file_length, odin_data_filename}, geo::GeoRect, net::{NO_HEADERS, download_url}};
+use odin_common::{datetime::{self, day_start, days, with_hms}, fs::file_length, fname::FilenameBuilder, geo::GeoRect, net::{NO_HEADERS, download_url}};
 use odin_actor::{errors::op_failed, prelude::*};
 use odin_macro::public_struct;
 use odin_wx::{WxDataSetRequest,AddDataSet,RemoveDataSet,WxFileAvailable};
@@ -150,7 +150,8 @@ impl <A> OpenMeteoActor<A> where A: DataAction<WxFileAvailable> + 'static {
         let url = get_forecast_url( &self.config, &dr.query);
         info!("downloading open-meteo data: {}", url);
 
-        let fname = odin_data_filename( dr.region.as_str(), Some(meta.base_date()?), &[dr.model_name.as_str()], Some("json"));
+        let fname = FilenameBuilder::new()
+            .push_str( dr.region.as_str()).push_hmz_dtg( &meta.base_date()?).push_str( dr.model_name.as_str()).finish( "json");
         let path = Arc::new( CACHE_DIR.join( &fname));
 
         let nbytes = if path.is_file() { // do we already have this file

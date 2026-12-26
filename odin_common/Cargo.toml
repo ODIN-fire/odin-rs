@@ -1,6 +1,6 @@
 [package]
 name = "odin_common"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 build = "../build_resources.rs"
 
@@ -11,6 +11,10 @@ path = "src/bin/get_files.rs"
 [[bin]]
 name = "duplicate_dir"
 path = "src/bin/duplicate_dir.rs"
+
+[[bin]]
+name = "migrate_fnames"
+path = "src/bin/migrate_fnames.rs"
 
 [dependencies]
 chrono = { workspace = true }
@@ -26,7 +30,7 @@ geo = { workspace = true }
 geo-types = { workspace = true }
 uom = { workspace = true }
 thiserror = { workspace = true }
-parse_duration = "2.1.1"
+parse_duration = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 lazy_static = { workspace = true }
 ctrlc = { version = "3.5.0", features = ["termination"] }
@@ -44,31 +48,22 @@ nav-types = "0.5.2"
 trait-set = { workspace = true }
 hashbrown = { workspace = true }
 flate2 = { workspace = true }
-miniz_oxide = { workspace = true }
 memchr = { workspace = true }
 kanal = {workspace = true }
 image = { workspace = true }
 rkyv = { workspace = true }
 bytecheck = { workspace = true }
 
-image-compare = { version = "0.5.0" }
-imageproc = { version = "0.25.0" }
-linreg = { version = "0.2.0" }
-tiff = { version = "0.10.3" }
 keepawake = { version = "0.6" }
 
-aws-config = { version = "1.12", features = ["behavior-version-latest"], optional = true }
-aws-sdk-s3 = { version = "1.152", features = ["rt-tokio"], optional = true }
-aws-smithy-types = { version = "1.8", features = ["serde-serialize"], optional = true }
-aws-smithy-types-convert = { version = "0.61", features = ["convert-chrono"], optional = true }
-aws-smithy-runtime-api = { version = "1.19", optional = true }
+aws-config = { version = "1.15", features = ["behavior-version-latest"], optional = true }
+aws-sdk-s3 = { version = "1.167", features = ["rt-tokio"], optional = true }
+aws-smithy-types = { version = "1.10", features = ["serde-serialize"], optional = true }
+aws-smithy-types-convert = { version = "0.62", features = ["convert-chrono"], optional = true }
+aws-smithy-runtime-api = { version = "1.23", optional = true }
 
-dhat = { version = "0.3.3", optional = true }
+dhat = { workspace = true, optional = true }
 
-# used by aws-smithy in version 0.6.5, which runs into a "unknown feature stdarch_arm_crc32" error with newer nightly toolchains
-# the alternative is to revert to an older toolchain with a rust-toolchain.toml but then we need to install all tools (such
-# as rust-analyzer) for it too.
-crc32c = { version = "0.6.7", optional = true }
 
 odin_build = { workspace = true }
 
@@ -91,7 +86,7 @@ url = { workspace = true }
 odin_build = { workspace = true }
 
 [features]
-s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-types-convert", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:crc32c"]
+s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-types-convert", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 slack_admin = []
 dhat = ["dep:dhat"]
 

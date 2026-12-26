@@ -7,7 +7,7 @@ Create own or proxied Cesium Terrain server. Apart from reducing client network 
 for Safari JS module initialization problems due to hanging odin_cesium.js init (async Ion terrain not loading 
 because of CORS when running in (NASA) VPN).
 
-ODIN server side fire detection from images (e.g. in combination with odin_alertca and odin_sentinel). This
+ODIN server side fire detection from images (e.g. in combination with odin_lookout and odin_sentinel). This
 is mainly intended to reduce the number of false positives from field based sensors and ultimately should
 support continuous model refinement per device.
 

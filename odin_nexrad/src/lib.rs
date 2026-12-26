@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use lazy_static::lazy_static;
 
 use odin_build::{pkg_cache_dir, pkg_data_dir, define_load_config, define_load_asset};
-use odin_common::{datetime::deserialize_duration, fs::EnvPathBuf, s3::{self, S3Client, S3Object}};
+use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}, fs::EnvPathBuf, s3::{self, S3Client, S3Object}};
 use odin_gdal::wms_srv::WmsConfig;
 
 pub mod errors;
@@ -49,6 +49,7 @@ pub mod mosaic;
 pub mod store;
 pub mod actor;
 pub mod service;
+pub mod volume;
 
 lazy_static! {
     pub static ref CACHE_DIR: PathBuf = { pkg_cache_dir!() };
@@ -169,6 +170,10 @@ pub struct NexradConfig {
     /// polygons (see [`mosaic`])
     #[serde(default)]
     pub mosaic: Option<mosaic::MosaicConfig>,
+
+    /// optional volumetric reflectivity grids for client defined areas (see [`volume`])
+    #[serde(default)]
+    pub volume: Option<volume::VolumeConfig>,
 
     /// static WMS settings (title, cache, render limits) - layers are added dynamically for each product time step
     pub wms: WmsConfig,
@@ -559,17 +564,16 @@ impl NexradEntry {
     }
 }
 
-pub fn date_tag (date: &DateTime<Utc>)->String {
-    date.format("%Y%m%dT%H%M%SZ").to_string()
-}
-
-pub fn parse_date_tag (tag: &str)->Option<DateTime<Utc>> {
-    NaiveDateTime::parse_from_str( tag, "%Y%m%dT%H%M%SZ").ok().map( |dt| dt.and_utc())
-}
-
-/// WMS layer name of a product time step, e.g. `KMUX_bref_20261117T001157Z`
+/// WMS layer name (and cache file stem) of a product time step, e.g. `KMUX__bref__2026-11-17-001157z`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn layer_name (station: &str, product: NexradProduct, scan_time: &DateTime<Utc>)->String {
-    format!("{station}_{}_{}", product.name(), date_tag( scan_time))
+    FilenameBuilder::new().push_str( station).push_str( product.name()).push_hmsz_dtg( scan_time).finish_stem()
+}
+
+/// the scan time of a product GeoTIFF file name (see [`entry_path`]) if it is for the given station and product
+pub fn parse_entry_file_name (fname: &str, station: &str, product: NexradProduct)->Option<DateTime<Utc>> {
+    let p = FilenameParser::try_new_with_ext( fname, "tif").ok()?;
+    if p.len() == 3 && p.str(0).ok()? == station && p.str(1).ok()? == product.name() { p.hmsz_dtg(2).ok() } else { None }
 }
 
 /// cache path of a product GeoTIFF: `<cache_dir>/<station>/<product>/<layer_name>.tif`

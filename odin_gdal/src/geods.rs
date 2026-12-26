@@ -25,7 +25,7 @@ use gdal;
 
 use odin_build;
 use odin_common::{fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, NO_HEADERS}, BoundingBox};
-use odin_common::net::ApiKey;
+use odin_common::{net::ApiKey, fname::FilenameBuilder};
 use crate::{
     CACHE_DIR, get_values_for_ds_positions, get_driver_name_for_extension, csl_string_list, create_wh_image_from_ds,
     Dataset, SpatialRef, CslStringList,
@@ -425,8 +425,16 @@ pub fn get_local_res_file_path<P> ( vrt_file: &P, bbox: &BoundingBox<f64>, srs: 
     Ok( fpath )
 }
 
+/// number of (bbox, resolution) decimals of cache filenames: geographic SRS (degrees) need more than projected ones (meters)
+pub fn fname_decimals (epsg: u32)->(usize,usize) {
+    if matches!( epsg, 4326 | 4269 | 4258 | 4283 | 4167) { (6, 9) } else { (2, 3) }
+}
+
+/// cache filename for a resolution based extract, e.g. `epsg_4326__-122.500000_37.250000_-121.750000_38.000000__0.000277778_0.000277778.tif`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn get_res_filename (epsg: u32, bbox: &BoundingBox<f64>, res_x: f64, res_y: f64, file_ext: &str) -> String {
-    format!("{epsg}_{},{},{},{}_{res_x},{res_y}.{file_ext}", bbox.west, bbox.south, bbox.east, bbox.north)
+    let (bd, rd) = fname_decimals( epsg);
+    FilenameBuilder::new().push_epsg( epsg).push_bbox( bbox, bd).push_res( res_x, res_y, rd).finish( file_ext)
 }
 
 pub fn get_local_wh_file_path<P> ( ds_file: &P, bbox: &BoundingBox<f64>, srs: GeoDsSrs, width: u32, height: u32,
@@ -445,21 +453,22 @@ pub fn get_local_wh_overlay_file_path<P> ( ds_files: &[&P], bbox: &BoundingBox<f
                                    img_type: GeoDsImgType) -> Result<PathBuf>
     where P: AsRef<Path>
 {
-    let mut fname = String::with_capacity(256);
+    let mut srcs: Vec<&str> = Vec::with_capacity( ds_files.len());
     for path in ds_files {
-        let src = fs::basename( path).ok_or( invalid_filename(path))?;
-        if !fname.is_empty() { fname.push(','); }
-        fname.push_str( src);
+        srcs.push( fs::basename( path).ok_or( invalid_filename(path))?);
     }
-
-    let suffix = get_wh_filename( srs.epsg(), bbox, width, height, img_type.file_extension());
-    fname.push('_');
-    fname.push_str( &suffix);
+    let (bd, _) = fname_decimals( srs.epsg());
+    let fname = FilenameBuilder::new()
+        .push_list( &srcs).push_epsg( srs.epsg()).push_bbox( bbox, bd).push_dims( width, height)
+        .finish( img_type.file_extension());
 
     let fpath = CACHE_DIR.join(fname);
     Ok( fpath )
 }
 
+/// cache filename for a width/height based extract, e.g. `epsg_4326__-122.500000_37.250000_-121.750000_38.000000__512x512.png`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn get_wh_filename (epsg: u32, bbox: &BoundingBox<f64>, width: u32, height: u32, file_ext: &str) -> String {
-    format!("{epsg}_{},{},{},{}_{width}x{height}.{file_ext}",  bbox.west, bbox.south, bbox.east, bbox.north)
+    let (bd, _) = fname_decimals( epsg);
+    FilenameBuilder::new().push_epsg( epsg).push_bbox( bbox, bd).push_dims( width, height).finish( file_ext)
 }

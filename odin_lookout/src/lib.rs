@@ -15,20 +15,21 @@
  */
 
 //! `odin_lookout` is a generic (multi-provider, multi-type) camera import and display crate. Cameras are obtained from
-//! data source specific *connectors* (initially [`alert_west`]), they can be PTZ, static or mobile (airborne/ground)
+//! data source specific *connectors* ([`alert_west`], [`alert_ca`]), they can be PTZ, static or mobile (airborne/ground)
 //! cameras, and clients explicitly subscribe to the cameras they want to see. See the `odin_lookout.md` doc for
 //! design rationale
 
 use std::{collections::{HashMap,HashSet,VecDeque}, path::PathBuf, sync::Arc};
 use serde::{Serialize,Deserialize,Deserializer};
 use async_trait::async_trait;
+use reqwest::Client;
 use tokio::sync::watch;
 use uom::si::{f64::Length, length::meter};
 
 use odin_build::{define_load_config, define_load_asset, pkg_cache_dir};
 use odin_actor::prelude::*;
 use odin_common::{
-    BoundingBox, fs::sanitize_filename, angle::{Angle360, Angle90}, cartesian3::Cartesian3, datetime::EpochMillis,
+    BoundingBox, fs::{ensure_writable_dir, sanitize_filename}, net::{download_url, NO_HEADERS}, angle::{Angle360, Angle90}, cartesian3::Cartesian3, datetime::EpochMillis,
     geo::GeoPoint3, json_writer::{JsonWritable, JsonWriter, NumFormat}
 };
 use odin_dem::{DemSource, RayHit, RayQuery};
@@ -36,10 +37,13 @@ use odin_server::{spa::SpaService, ws_service::ws_msg_from_json};
 use odin_macro::public_struct;
 
 pub mod errors;
-use errors::{OdinLookoutError, Result};
+use errors::{op_failed, OdinLookoutError, Result};
 
 pub mod alert_west;
 use alert_west::AlertWestConfig;
+
+pub mod alert_ca;
+use alert_ca::AlertCaConfig;
 
 pub mod viewshed;
 use viewshed::ViewshedConfig;
@@ -427,11 +431,15 @@ struct CameraAttrs {
 #[derive(Deserialize,Debug,Clone)]
 pub enum SourceConfig {
     AlertWest(AlertWestConfig),
+    AlertCa(AlertCaConfig),
 }
 
 impl SourceConfig {
     pub fn source_name (&self)->&'static str {
-        match self { SourceConfig::AlertWest(_) => alert_west::ALERT_WEST }
+        match self {
+            SourceConfig::AlertWest(_) => alert_west::ALERT_WEST,
+            SourceConfig::AlertCa(_) => alert_ca::ALERT_CA,
+        }
     }
 }
 
@@ -528,20 +536,70 @@ pub trait CameraConnector: Send + Sync {
 pub fn create_connectors (config: &LookoutConfig)->Vec<Box<dyn CameraConnector>> {
     config.sources.iter().map( |sc| {
         match sc {
-            SourceConfig::AlertWest(c) => Box::new( alert_west::AlertWestConnector::new( c.clone(), config.fov_dist)) as Box<dyn CameraConnector>
+            SourceConfig::AlertWest(c) => Box::new( alert_west::AlertWestConnector::new( c.clone(), config.fov_dist)) as Box<dyn CameraConnector>,
+            SourceConfig::AlertCa(c) => Box::new( alert_ca::AlertCaConnector::new( c.clone(), config.fov_dist)) as Box<dyn CameraConnector>,
         }
     }).collect()
 }
 
+/* #region shared connector functions ********************************************************************/
+
+/// GET the bytes of `url`
+pub async fn get_bytes (client: &Client, url: &str)->Result<Vec<u8>> {
+    let response = client.get( url).send().await?;
+    if !response.status().is_success() { return Err( op_failed!("request {url} failed: {}", response.status())) }
+    Ok( response.bytes().await?.to_vec())
+}
+
+/// download the image of a camera into the cache dir and set its `image` field. Returns false if the download failed
+pub async fn retrieve_image (client: &Client, camera: &mut Camera)->bool {
+    let Some(url) = &camera.image_url else { return false };
+    let dir = image_dir( &camera.source);
+    if let Err(e) = ensure_writable_dir( &dir) { eprintln!("cannot write image dir {dir:?}: {e}"); return false }
+
+    let fname = image_filename( camera);
+    let path = dir.join( &fname);
+    if !path.is_file() {
+        match download_url( client, url, NO_HEADERS, &path).await {
+            Ok(len) if len > 0 => {}
+            Ok(_) => { let _ = std::fs::remove_file( &path); return false }
+            Err(e) => { eprintln!("error retrieving image {url}: {e}"); let _ = std::fs::remove_file( &path); return false }
+        }
+    }
+    (camera.labels, camera.attributes) = odin_common::label::annotation_status( &path); // in case the image was annotated before
+    camera.image = Some( format!("{}/{}", odin_common::fs::sanitize_filename( &camera.source), fname));
+    true
+}
+
+/// concurrently retrieve the images of a chunk of cameras (see [`retrieve_image`]). Returns the success flags
+pub async fn retrieve_images (client: &Client, chunk: &mut [Camera])->Vec<bool> {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, camera) in chunk.iter().enumerate() {
+        let client = client.clone();
+        let mut camera = camera.clone();
+        set.spawn( async move { let ok = retrieve_image( &client, &mut camera).await; (i, ok, camera) });
+    }
+    let mut results = vec![false; chunk.len()];
+    while let Some(res) = set.join_next().await {
+        if let Ok((i, ok, camera)) = res {
+            results[i] = ok;
+            chunk[i] = camera;
+        }
+    }
+    results
+}
+
+/* #endregion shared connector functions */
+
 /// the cache dir for images of `source`
 pub fn image_dir (source: &str)->PathBuf { pkg_cache_dir!().join( sanitize_filename( source)) }
 
-/// image file name: `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>.jpg` (relative to the [`image_dir`] of the source).
+/// image file name: `<camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimut>deg.jpg` (relative to the [`image_dir`] of the source).
 /// This is the same naming convention as used for normalized images (see [`overlay::canonical_image_name`])
 pub fn image_filename (camera: &Camera)->String {
     let date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis( camera.last_update.millis()).unwrap_or_default();
     let name = overlay::canonical_image_name( &camera.image_name, &date, camera.zoom.unwrap_or(1.0), camera.azimut.degrees());
-    format!("{}.jpg", sanitize_filename( &name))
+    format!("{name}.jpg")
 }
 
 /* #endregion connectors */

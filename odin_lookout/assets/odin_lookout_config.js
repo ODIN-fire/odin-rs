@@ -79,7 +79,8 @@ export const config = {
       dc: new Cesium.DistanceDisplayCondition(0, 50000),
     },
 
-    imageWidth: 799,
+    // size so that we have enough space to avoid button-bar wrap-around and the image is shown in full
+    imageWidth: 802,
     imageHeight: 583,
 
     // image annotation (label rectangles stored in YOLO format as <img-basename>.txt, attributes as <img-basename>.yaml)

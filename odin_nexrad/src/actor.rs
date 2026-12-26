@@ -48,13 +48,14 @@ use odin_common::s3::S3Client;
 use odin_server::{spa::{SpaServerMsg, DataAvailable}, subscriptions::{Subscriptions, WsBatch}};
 
 use crate::{
-    CACHE_DIR, NexradConfig, NexradEntry, NexradProduct, RadarKind, Station, VolumeInfo, VolumeTiming,
+    CACHE_DIR, DATA_DIR, NexradConfig, NexradEntry, NexradProduct, RadarKind, Station, VolumeInfo, VolumeTiming,
     available_stations, create_s3_client, list_volumes, list_volumes_between, download_volume, decode_volume, volume_path,
     errors::{Result, op_failed},
     product::compute_products,
     mosaic::{MosaicBuilder, MosaicRegion, NexradMosaic, compute_regions, history_inputs, mosaic_inputs, load_cached_mosaics, remove_mosaic_files},
     store::{NexradStore, NexradUpdate, load_cached_store, remove_files},
-    service::{NexradWms, init_msg, subscriptions_msg, update_msg, regions_msg, mosaic_msg, error_msg},
+    service::{NexradWms, init_msg, subscriptions_msg, update_msg, regions_msg, mosaic_msg, error_msg, volume_msg, volumes_msg},
+    volume::{VolumeResult, compute_volume, list_all_volume_files, remove_volume_file, save_volume_file},
 };
 
 pub use odin_server::subscriptions::server_send_action;
@@ -77,6 +78,15 @@ const LINGER_TIMER: i64 = 2;
 /// switching regions). Requests that would exceed subscription limits are rejected as a whole
 #[derive(Debug)] pub struct Subscribe { pub remote_addr: SocketAddr, pub stations: Vec<String>, pub replace: bool }
 #[derive(Debug)] pub struct Unsubscribe { pub remote_addr: SocketAddr, pub stations: Vec<String> }
+/// compute a volumetric reflectivity grid for a bbox \[west,south,east,north\] from the newest volumes at `date`
+/// (default now) of the stations in range (see [`crate::volume`])
+#[derive(Debug)] pub struct ComputeVolume { pub remote_addr: SocketAddr, pub name: String, pub bbox: [f64;4], pub date: Option<DateTime<Utc>> }
+
+/// make a transient volume grid permanent (move it from the cache to the data dir)
+#[derive(Debug)] pub struct SaveVolume { pub remote_addr: SocketAddr, pub file: String }
+
+/// remove a (transient or permanent) volume grid
+#[derive(Debug)] pub struct RemoveVolume { pub remote_addr: SocketAddr, pub file: String }
 
 //--- external messages
 #[derive(Debug)] pub struct ExecSnapshotAction( pub DynDataRefAction<NexradStore> );
@@ -85,11 +95,15 @@ const LINGER_TIMER: i64 = 2;
 #[derive(Debug)] pub struct ProductsComputed { pub(crate) station: String, pub(crate) entries: Vec<NexradEntry> }
 #[derive(Debug)] pub struct BackfillDone( pub(crate) String );
 #[derive(Debug)] pub struct MosaicsComputed { pub(crate) mosaics: Vec<NexradMosaic> }
+#[derive(Debug)] pub struct VolumeComputed { pub(crate) remote_addr: SocketAddr, pub(crate) result: std::result::Result<VolumeResult,String> }
 
 define_actor_msg_set! { pub NexradActorMsg =
-    AddConnection | RemoveConnection | Subscribe | Unsubscribe | ExecSnapshotAction |
-    ProductsComputed | BackfillDone | MosaicsComputed
+    AddConnection | RemoveConnection | Subscribe | Unsubscribe | ComputeVolume | SaveVolume | RemoveVolume | ExecSnapshotAction |
+    ProductsComputed | BackfillDone | MosaicsComputed | VolumeComputed
 }
+
+/// max number of volume grids that are computed at the same time (each one is parallelized)
+const MAX_VOLUME_JOBS: usize = 2;
 
 /// the import task of an active (or lingering) station
 struct StationTask {
@@ -127,6 +141,7 @@ pub struct NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAct
     regions: Vec<RegionState>,
     conn_regions: HashMap<SocketAddr,Vec<String>>, // region ids last sent to each connection
     is_mosaic_running: bool,
+    volume_jobs: HashSet<SocketAddr>,   // connections with running volume computations
     timers: Vec<AbortHandle>,
 
     init_action: I,   // executed once the store is initialized from the cache (before any import)
@@ -145,7 +160,8 @@ impl<I,U,A> NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAc
             config: Arc::new(config), cache_dir, catalog: Vec::new(), configured: HashSet::new(), store: None,
             subscriptions: Subscriptions::new(), connections: HashSet::new(), large_conns: HashSet::new(),
             client: None, permits, tasks: HashMap::new(), idle_since: HashMap::new(),
-            mosaic_builder: None, regions: Vec::new(), conn_regions: HashMap::new(), is_mosaic_running: false, timers: Vec::new(),
+            mosaic_builder: None, regions: Vec::new(), conn_regions: HashMap::new(), is_mosaic_running: false,
+            volume_jobs: HashSet::new(), timers: Vec::new(),
             init_action, update_action, send_action
         }
     }
@@ -174,6 +190,9 @@ impl<I,U,A> NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAc
         if self.configured.len() > config.max_active_stations {
             odin_common::report_config_error( format!("more pre-configured NEXRAD stations ({}) than max_active_stations ({})",
                                                       self.configured.len(), config.max_active_stations));
+        }
+        if let Some(vc) = &config.volume && let Err(e) = vc.check() {
+            odin_common::report_config_error( format!("invalid NEXRAD volume config: {e}"));
         }
         for r in &config.regions {
             if r.stations.len() > config.max_subscriptions && r.stations.len() > config.max_large_subscriptions {
@@ -288,6 +307,9 @@ impl<I,U,A> NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAc
     fn add_connection (&mut self, remote_addr: SocketAddr, batch: &mut WsBatch) {
         self.connections.insert( remote_addr);
         batch.push( (vec![remote_addr], init_msg( &self.config, &self.catalog, &self.configured, self.mosaic_builder.is_some())));
+        if self.config.volume.is_some() {
+            batch.push( (vec![remote_addr], volumes_msg( &self.volume_list())));
+        }
     }
 
     fn remove_connection (&mut self, remote_addr: &SocketAddr, batch: &mut WsBatch) {
@@ -370,6 +392,88 @@ impl<I,U,A> NexradActor<I,U,A> where I: DataRefAction<NexradStore>, U: DataRefAc
     }
 
     /* #endregion subscriptions */
+
+    /* #region volumes ***********************************************************************/
+
+    /// start a volume grid computation for a connection (at most one per connection and MAX_VOLUME_JOBS overall).
+    /// The result is sent back to us as a VolumeComputed message
+    fn compute_volume (&mut self, msg: ComputeVolume, hself: ActorHandle<NexradActorMsg>, batch: &mut WsBatch) {
+        let remote_addr = msg.remote_addr;
+        let reject = |batch: &mut WsBatch, text: &str| batch.push( (vec![remote_addr], error_msg( text)));
+
+        let (Some(cfg), Some(client)) = (self.config.volume.clone(), self.client.clone()) else {
+            return reject( batch, "NEXRAD volumes are not available")
+        };
+        if self.volume_jobs.contains( &remote_addr) { return reject( batch, "NEXRAD volume computation already in progress") }
+        if self.volume_jobs.len() >= MAX_VOLUME_JOBS { return reject( batch, "NEXRAD volume computation busy - try again later") }
+
+        let (config, cache_dir, catalog) = (self.config.clone(), self.cache_dir.clone(), self.catalog.clone());
+        let date = msg.date.unwrap_or_else( Utc::now);
+        let (name, bbox) = (msg.name, msg.bbox);
+        let res = spawn( "nexrad-volume", async move {
+            let permanent_dir = DATA_DIR.join( "volume");
+            let result = compute_volume( &config, &cfg, &client, &cache_dir, Some(&permanent_dir), &catalog, &name, bbox, date).await
+                .map_err( |e| e.to_string());
+            let _ = hself.send_msg( VolumeComputed{ remote_addr, result }).await;
+        });
+        match res {
+            Ok(_) => { self.volume_jobs.insert( remote_addr); }
+            Err(e) => reject( batch, &format!("failed to start NEXRAD volume computation: {e:?}"))
+        }
+    }
+
+    /// the requesting connection gets the new volume (to show it), all connections get the updated list of volumes
+    /// (volume grids are shared between users)
+    fn volume_computed (&mut self, remote_addr: SocketAddr, result: std::result::Result<VolumeResult,String>, batch: &mut WsBatch) {
+        self.volume_jobs.remove( &remote_addr);
+        match result {
+            Ok(res) => {
+                info!("NEXRAD volume {} ({}x{}x{}, {} stations) in {:?}", res.file, res.nx, res.ny, res.nz, res.sources.len(), res.compute_time);
+                self.broadcast_volumes( batch);
+                if self.connections.contains( &remote_addr) { batch.push( (vec![remote_addr], volume_msg( &res))); }
+            }
+            Err(e) => if self.connections.contains( &remote_addr) {
+                batch.push( (vec![remote_addr], error_msg( &format!("NEXRAD volume computation failed: {e}"))))
+            }
+        }
+    }
+
+    fn save_volume (&mut self, msg: SaveVolume, batch: &mut WsBatch) {
+        let (cache_dir, data_dir) = (self.volume_dir(), self.permanent_volume_dir());
+        match save_volume_file( &msg.file, &cache_dir, &data_dir) {
+            Ok(()) => {
+                info!("NEXRAD volume {} saved to {:?}", msg.file, data_dir);
+                self.broadcast_volumes( batch);
+            }
+            Err(e) => batch.push( (vec![msg.remote_addr], error_msg( &format!("failed to save NEXRAD volume: {e}"))))
+        }
+    }
+
+    fn remove_volume (&mut self, msg: RemoveVolume, batch: &mut WsBatch) {
+        let (cache_dir, data_dir) = (self.volume_dir(), self.permanent_volume_dir());
+        if remove_volume_file( &msg.file, &[&cache_dir, &data_dir]) {
+            info!("NEXRAD volume {} removed", msg.file);
+        }
+        self.broadcast_volumes( batch); // also if it was already removed (the client list might be outdated)
+    }
+
+    /// send the list of available volumes to all connections (volume grids are shared between users)
+    fn broadcast_volumes (&self, batch: &mut WsBatch) {
+        let all: Vec<SocketAddr> = self.connections.iter().cloned().collect();
+        if !all.is_empty() { batch.push( (all, volumes_msg( &self.volume_list()))); }
+    }
+
+    fn volume_list (&self)->Vec<VolumeResult> {
+        list_all_volume_files( &self.volume_dir(), &self.permanent_volume_dir())
+    }
+
+    /// transient volume grids (purged if there are more than `max_files`)
+    fn volume_dir (&self)->PathBuf { self.cache_dir.join( "volume") }
+
+    /// saved (permanent) volume grids
+    fn permanent_volume_dir (&self)->PathBuf { DATA_DIR.join( "volume") }
+
+    /* #endregion volumes */
 
     /* #region products **********************************************************************/
 
@@ -573,6 +677,31 @@ impl_actor! { match msg for Actor<NexradActor<I,U,A>, NexradActorMsg>
     Unsubscribe => cont! {
         let mut batch = Vec::new();
         self.unsubscribe( msg.remote_addr, msg.stations, &mut batch);
+        self.send( batch).await;
+    }
+
+    ComputeVolume => cont! {
+        let mut batch = Vec::new();
+        let hself = self.hself.clone();
+        self.compute_volume( msg, hself, &mut batch);
+        self.send( batch).await;
+    }
+
+    SaveVolume => cont! {
+        let mut batch = Vec::new();
+        self.save_volume( msg, &mut batch);
+        self.send( batch).await;
+    }
+
+    RemoveVolume => cont! {
+        let mut batch = Vec::new();
+        self.remove_volume( msg, &mut batch);
+        self.send( batch).await;
+    }
+
+    VolumeComputed => cont! {
+        let mut batch = Vec::new();
+        self.volume_computed( msg.remote_addr, msg.result, &mut batch);
         self.send( batch).await;
     }
 

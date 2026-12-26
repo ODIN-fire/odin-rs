@@ -50,7 +50,8 @@ use odin_common::{
     cartesian3::Cartesian3,
     collections::{RingDeque,SortedCollection},
     datetime::{Dated, EpochMillis, days, deserialize_duration, full_hour, hours, minutes, secs, to_epoch_millis},
-    fs::{EnvPathBuf, ensure_writable_dir, get_filename_extension, odin_data_filename},
+    fs::{EnvPathBuf, ensure_writable_dir, get_filename_extension},
+    fname::FilenameBuilder,
     geo::{GeoPoint,GeoPoint3,GeoRect},
     json_writer::{JsonWritable, JsonWriter, NumFormat},
     net::{header, post_query}, strings::capitalize_words,
@@ -727,7 +728,7 @@ fn all_stations_metadata_query ()->String {
 }
 
 pub fn metadata_path (station_id: u32)->PathBuf {
-    CACHE_DIR.join( format!("{}__station.json", station_id))
+    CACHE_DIR.join( FilenameBuilder::new().push_int( station_id as i64).push_str( "station").finish( "json"))
 }
 
 pub async fn download_station_metadata<P: AsRef<Path>> (client: &Client, url: &str, path: P, station_id: u32)->Result<u64> {
@@ -737,8 +738,7 @@ pub async fn download_station_metadata<P: AsRef<Path>> (client: &Client, url: &s
 }
 
 pub async fn download_station_list_metadata (client: &Client, url: &str, region: &str, station_ids: &[u32])->Result<PathBuf> {
-    let fname = format!("{}__stations", region);
-    let fname = odin_data_filename( &fname, Some( Utc::now()), &[], Some("json"));
+    let fname = FilenameBuilder::new().push_str( region).push_str( "stations").push_hmsz_dtg( &Utc::now()).finish( "json");
     let path = CACHE_DIR.join( fname);
     let request_body = station_list_metadata_query( station_ids);
     let headers = &[(CONTENT_TYPE, HeaderValue::from_static("application/json"))];
@@ -752,7 +752,7 @@ pub async fn download_station_list_metadata (client: &Client, url: &str, region:
 }
 
 pub async fn download_all_stations_metadata (client: &Client, url: &str)->Result<PathBuf> {
-    let fname = odin_data_filename( "all_stations", Some( Utc::now()), &[], Some("json"));
+    let fname = FilenameBuilder::new().push_str( "all_stations").push_hmsz_dtg( &Utc::now()).finish( "json");
     let path = CACHE_DIR.join( fname);
     let request_body = all_stations_metadata_query();
     let headers = &[(CONTENT_TYPE, HeaderValue::from_static("application/json"))];
@@ -937,8 +937,7 @@ pub async fn download_weather_obs<P: AsRef<Path>> (client: &Client, url: &str, p
 }
 
 pub async fn download_all_weather_obs (client: &Client, url: &str, region: &str, station_ids: &[u32], start: DateTime<Utc>, end: DateTime<Utc>)->Result<PathBuf> {
-    let fname = format!("{}__weather", region);
-    let fname = odin_data_filename( &fname, Some( start), &[], Some("json"));
+    let fname = FilenameBuilder::new().push_str( region).push_str( "weather").push_hmsz_dtg( &start).finish( "json");
     let path = CACHE_DIR.join( fname);
     let request_body = weather_obs_query( station_ids, start, end);
     let headers = &[(CONTENT_TYPE, HeaderValue::from_static("application/json"))];
@@ -952,8 +951,7 @@ pub async fn download_all_weather_obs (client: &Client, url: &str, region: &str,
 }
 
 pub fn station_weather_obs_path (station_id: u32, ref_time: DateTime<Utc>, forecast_hours: u32)->PathBuf {
-    let fname = format!("{}__weather", station_id);
-    let fname = odin_data_filename( &fname, Some( ref_time), &[], Some("json"));
+    let fname = FilenameBuilder::new().push_int( station_id as i64).push_str( "weather").push_hmsz_dtg( &ref_time).finish( "json");
     CACHE_DIR.join( fname)
 }
 
@@ -1132,15 +1130,15 @@ pub async fn download_nfdrs_obs<P: AsRef<Path>> (client: &Client, url: &str, pat
 
 pub fn station_nfdrs_obs_path (station_id: u32, ref_time: DateTime<Utc>, forecast_hours: u32, fuel_models: &[NfdrsFuelModel])->PathBuf {
     let fms = fuel_models.iter().map( |s| s.as_ref()).collect::<Vec<&str>>().join("");
-    let prefix = format!("{}__nfdrs", station_id);
-    let fname = odin_data_filename( &prefix, Some( ref_time), &[ &fms, &forecast_hours.to_string() ], Some("json"));
+    let fname = FilenameBuilder::new()
+        .push_int( station_id as i64).push_str( "nfdrs").push_hmsz_dtg( &ref_time).push_str( &fms).push_hours_duration( std::time::Duration::from_secs( forecast_hours as u64 * 3600))
+        .finish( "json");
     CACHE_DIR.join( fname)
 }
 
 pub async fn download_all_nfdrs_obs (client: &Client, url: &str, region: &str, station_ids: &[u32], start: DateTime<Utc>, end: DateTime<Utc>, fuel_models: &[NfdrsFuelModel])->Result<PathBuf> {
     let fms = fuel_models.iter().map( |s| s.as_ref()).collect::<Vec<&str>>().join("");
-    let fname = format!("{}__nfdrs", region);
-    let fname = odin_data_filename( &fname, Some( start), &[ &fms ], Some("json"));
+    let fname = FilenameBuilder::new().push_str( region).push_str( "nfdrs").push_hmsz_dtg( &start).push_str( &fms).finish( "json");
     let path = CACHE_DIR.join( fname);
     let request_body = nfdrs_obs_query( station_ids, start, end, ALL_FUEL_MODELS);
     let headers = &[(CONTENT_TYPE, HeaderValue::from_static("application/json"))];

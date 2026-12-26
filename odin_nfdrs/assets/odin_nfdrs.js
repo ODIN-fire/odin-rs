@@ -95,7 +95,7 @@ class RunEntry {
                         hour,
                         date: run.date + hour * 3600000,
                         stats,
-                        url: `nfdrs-data/${run.id}/${fs.field}_${hour}.png`,
+                        url: `nfdrs-data/${run.id}/${fs.field}__${hour}.png`, // see odin_nfdrs::grid::png_file_name
                         show: false,
                         layer: null
                     };

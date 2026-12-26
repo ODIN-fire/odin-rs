@@ -25,7 +25,7 @@ use std::result::Result;
 
 use chrono::{Datelike, DateTime, Timelike, Utc};
 use chrono::naive::NaiveDate;
-use geojson::{Feature, FeatureCollection, GeoJson, Value};
+use geojson::{Feature, FeatureCollection, GeoJson, GeometryValue};
 use serde::{Deserialize, Serialize};
 use serde_json;
 use uom::si::area::acre;
@@ -127,7 +127,7 @@ impl Default for FireSummary {
             start: ARGS.start_date.unwrap_or_default(),
             contained: ARGS.end_date.unwrap_or(Utc::now()),
             end: ARGS.end_date.unwrap_or(Utc::now()),
-            location: vec![],
+            location: Vec::<f64>::new().into(), // geojson 1.0 Position (empty until set)
             size: Default::default(),
             perimeters: IndexMap::new(),
             perimeter_filters: Default::default()
@@ -332,9 +332,9 @@ fn f64_property_of_feature (feature: &Feature, prop_name: &str) -> Option<f64> {
 fn geodate_property_of_feature(feature: &Feature) -> Option<&'static str> {
     feature.geometry.as_ref().and_then( |geom| {
         match geom.value {
-            geojson::Value::MultiPolygon(_)    | geojson::Value::Polygon(_)    => Some("PolygonDateTime"),
-            geojson::Value::MultiLineString(_) | geojson::Value::LineString(_) => Some("LineDateTime"),
-            geojson::Value::MultiPoint(_)      | geojson::Value::Point(_)      => Some("PointDateTime"),
+            GeometryValue::MultiPolygon{..}    | GeometryValue::Polygon{..}    => Some("PolygonDateTime"),
+            GeometryValue::MultiLineString{..} | GeometryValue::LineString{..} => Some("LineDateTime"),
+            GeometryValue::MultiPoint{..}      | GeometryValue::Point{..}      => Some("PointDateTime"),
             _ => None,
         }
     })

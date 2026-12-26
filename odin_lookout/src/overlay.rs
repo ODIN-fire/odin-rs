@@ -23,6 +23,7 @@
 #[cfg(feature="ocr")] use std::path::Path;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::Los_Angeles;
+use odin_common::fname::{FilenameBuilder, FilenameParser};
 use lazy_static::lazy_static;
 use regex::Regex;
 #[cfg(feature="ocr")] use odin_image::ocr::{OcrEngine, recognize_bottom_text_in_file};
@@ -64,14 +65,28 @@ impl ImageOverlay {
     }
 }
 
-/// the canonical (unambiguous, human readable) base name of camera images:
-/// `<camera>__<YYYY-mm-dd_HHMMSS>__<zoom>__<azimut>` with local (Pacific Time) date, zoom factor and azimuth rounded to
-/// integers. This is used for both imported images (cache) and normalized images (`normalize_files`, datasets).
-/// `camera` is the overlay camera name (without [`CAMERA_PREFIX`], see [`overlay_camera_name`])
+/// the canonical (unambiguous, human readable) base name of camera images according to the
+/// [ODIN filename convention](https://odin-fire.org/book/conventions.html):
+/// `<camera>__<YYYY-mm-dd-HHMMSS>__<zoom>x__<azimut>deg` (e.g. `blackmtscc__2026-11-03-133853__13x__0deg`) with local
+/// (Pacific Time) date, zoom factor and azimuth rounded to integers. This is used for both imported images (cache) and
+/// normalized images (`normalize_files`, datasets). `camera` is the overlay camera name (without [`CAMERA_PREFIX`],
+/// see [`overlay_camera_name`])
 pub fn canonical_image_name (camera: &str, date: &DateTime<Utc>, zoom: f64, azimut: f64)->String {
-    let date = date.with_timezone( &Los_Angeles).format( "%Y-%m-%d_%H%M%S");
     let azimut = (azimut.round() as i64).rem_euclid( 360); // 359.6 -> 0
-    format!("{}__{}__{}__{}", camera, date, zoom.round() as i64, azimut)
+    FilenameBuilder::new()
+        .push_str( camera)
+        .push_local_hms_dtg( &date.with_timezone( &Los_Angeles))
+        .push_float_unit( zoom.round(), 0, "x")
+        .push_float_unit( azimut as f64, 0, "deg")
+        .finish_stem()
+}
+
+/// the values of a [`canonical_image_name`] stem: (camera, date, zoom, azimut)
+pub fn parse_canonical_image_name (stem: &str)->Option<(String,DateTime<Utc>,f64,f64)> {
+    let p = FilenameParser::new_stem( stem);
+    if p.len() != 4 { return None }
+    let date = p.local_hms_dtg( 1, &Los_Angeles).ok()?.with_timezone( &Utc);
+    Some( (p.str(0).ok()?.to_string(), date, p.float_unit( 2, "x").ok()?, p.float_unit( 3, "deg").ok()?) )
 }
 
 /// the overlay camera name for a camera host or catalog name, e.g. "Axis-MtChaul" -> "mtchaul": lower case, without

@@ -72,51 +72,75 @@ examples of how to use it. Tests that require optional crate features should be 
 
 ### data file name pattern
 
-Many `odin-rs` crates generate files that are stored in the `ODIN_ROOT/data/` or `ODIN_ROOT/cache/` directory trees
-and might be shared between different modules/crates. Such filenames should be composed of components that reflect
-associated meta information. 
+ODIN servers make heavy use of the file system to cache temporary results or generate permanent data. Many `odin-rs` 
+crates generate such files that are stored in the `ODIN_ROOT/data/` or `ODIN_ROOT/cache/` directory trees
+and can be shared between different modules, crates and external applications. Stored files often have to represent
+unique attribute/parameter combination (esp. dates) and should allow
 
-These general rules apply:
+- a consistent encoding scheme
+- compatibility with system shells to enter, list, copy and filter filenames
+- compatibility with URLs to up/download files
+- human readability
 
-- primary use of structured filenames is to support programmatic lookup 
-- filenames for cached items should be suitable to determine if the content needs to be recomputed 
-- filename length is of secondary concern
-- filenames should be compatible with native filesystems (windows, Linux, macOS)
-- filenames should be readable by and compatible with external programs
-- filenames can be composed of components such as region name, date/time etc. 
-- region names of files that are accessed by multiple crates/modules should be keys (paths) of [shared items](odin_share/odin_share.md)
-  to ensure the same spelling  
-- naming convention should support region as primary and date as secondary lexicographic order
-- whitespace characters and non-numeric punctuation within components are replaced with a single underscore (`_`) 
-- numeric components that have decimal points should replace those with 'p': "12.34" -> "12p45"
-- components are separated with double underscore (`__`)
-- name components can use CamelCase
-- only one '.' marking the file extension (e.g. `.csv`) representing the storage format
+To that end we use the following ODIN filename conventions:
 
-To keep related files listed together filename components should follow this order (note that not all component categories might apply):
+(1) ODIN filenames are composed of one or more '__' separated *groups*
+(2) ODIN filenames have mandatory filename extensions (the chars following the last '.' in the filename)
+(3) characters that collide with OS filename conventions or shells for Linux, Windows and macOS are prohibited
+    (esp. '*', ':', ',', ';', '(', ')', '{', '}', '[', ']', '/' and '\')
+(4) embedded '-', '_' and '.' single chars are allowed in groups
+ - '-' can be used as sign or to replace path separator ('/')
+ - '_' can be used to represent space, commas or snake_case strings
+ - '.' embedded dot represents decimal point
+(5) leading or trailing '_' and embedded '__' are prohibited within groups (they would make group separation ambiguous)
+(6) group order depends on primary/secondary sort order and can differ between usages
+(7) the use of suffix units is preferred over raw numbers (e.g. "3h" representing a 3 hour duration). Note that
+    minutes use a "min" suffix to distinguish them from meters ("m")
+(8) clients that parse ODIN filenames need to know group types and formats. They can extract any subset of groups
 
-1. area name - if this refers to a [shared item](odin_share/odin_share.md) key name path separators ('/') should
-  be replaced with '-' to avoid conflicts with native filesystems
-2. related date/time in UTC following an abbreviated `YYYY-MM-DD[THHMM[SS]]Z` format (note that date can refer to
-  a forecast- or snapshot time and there is no need to encode creation time of the file). Time does not need
-  to be present and does not have to include seconds. This follows the [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601)
-  specification
-3. semantic meta information components:
-   + forecast step
-   + spatial reference system
-   + region coordinates
-   + content specifiers such as data fields (e.g. "huvw" for [height, u,v,w] data) or formats (e.g. "vec" for vector field)
-   + ...
+Some recurring types of groups use numeric elements that should be identifiable, as reflected by these additional rules:
 
-Example: `geometry-rect-SantaCruzMtns__2025-06-22T2200Z__2__epsg32610__532097_4087019_620341_4166466__huvw__vec.csv` :
+(9) the preferred way to specify spatial reference systems is by [EPSG](https://epsg.io/) number
+    (this is encoded/decoded as `epsg_<number>`)
+(10) the preferred way to specify geographic locations and bounds is as `GeoPoint` or `GeoRect`
+    (this is encoded/decoded as `<lon-deg>_<lat-deg>` and `<west-deg>_<south-deg>_<east-deg>_<north-deg>`)
+(11) the preferred way to specify time is as `chrono::DateTime<Utc>` or `chrono::NativeDateTime`
+    (e.g. encoded as "2026-12-20-200500z"). Writing/parsing should explicitly specify if UTC time or seconds are required.
+    UTC times have a (deliberately lower case) 'z' suffix to make the time part more readable, local times have no suffix
+(12) the preferred way to specify duration is as `std::time::Duration` 
+    (e.g. encoded as "3d", "6h", "90min" or "25s")
 
-- `geometry-rect-SantaCruzMtns` represents the [shared item](odin_share/odin_share.md) `geometry/rect/SantaCruzMtns`
-- `2025-06-22T2200Z` represents the UTC time 06/22/2025 22:00:00
-- `2` represents the forecast age ()
-- `epsg32610` represents a [UTM](https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system) spatial reference system (zone 10)
-- `532097_4087019_620341_4166466` represents region coordinates (rectangle with UTM easting/northing coordinates in this case)
-- `huww` represents the dataset composition (height, u,v,w velocities)
-- `vec` represents a vector field
-- `.csv` means the file format is [comma separated values](https://en.wikipedia.org/wiki/Comma-separated_values)
+The length of filenames is secondary. Group components and ordering depends on the respective module and should mostly
+be chosen to (a) allow unique identification of contents and (b) allow lexicographical ordering in shells to group
+related files (e.g. by incident + timestamp).
 
-The preferred way to specify spatial reference systems is [EPSG](https://epsg.io/)
+To support consistent use we provide a `odin_common::fname.rs` module with `FilenameBuilder` and `FilenameParser`
+types. Each group type has a `FilenameBuilder::push_<type>(..)` method and a corresponding typed
+`FilenameParser::<type>(idx)` getter:
+
+| group type | example | builder / parser |
+|---|---|---|
+| string (sanitized) | `fw21`, `Mt._Diablo` | `push_str` / `str` |
+| list | `ca_dem-srtm_30` | `push_list` / `list` |
+| tagged value | `seq_12` | `push_tagged` / `tagged` |
+| number | `3.14`, `-42`, `0007` | `push_float`, `push_int`, `push_uint_padded` / `float`, `int`, `uint` |
+| number with unit | `3.5x` | `push_float_unit` / `float_unit` |
+| length | `30m` | `push_length` / `length` |
+| dimensions | `640x480` | `push_dims` / `dims` |
+| resolution | `0.0001_0.0001` | `push_res` / `res` |
+| date | `2026-12-20` | `push_date`, `push_naive_date` / `date`, `utc_date` |
+| UTC date-time-group | `2026-12-20-2005z`, `2026-12-20-200507z`, `2026-12-20-200507123z` | `push_hmz_dtg`, `push_hmsz_dtg`, `push_hmsfz_dtg` / `hmz_dtg`, `hmsz_dtg`, `hmsfz_dtg` |
+| date-time-group without zone | `2026-12-20-2005`, `2026-12-20-200507`, `2026-12-20-200507123` | `push_hm_dtg`, `push_hms_dtg`, `push_hmsf_dtg` / `hm_dtg`, `hms_dtg`, `hmsf_dtg` |
+| local date-time-group | `2026-12-20-1205` | `push_local_hm_dtg`, `push_local_hms_dtg` / `local_hm_dtg`, `local_hms_dtg` |
+| duration | `25s`, `90min`, `6h`, `3d`, `1500ms` | `push_secs_duration`, `push_mins_duration`, `push_hours_duration`, `push_days_duration`, `push_duration` / `secs_duration`, `mins_duration`, `hours_duration`, `days_duration`, `duration` |
+| geographic point | `-122.123_37.456` | `push_geo_point` / `geo_point` |
+| geographic bounds | `-122.50_37.25_-121.75_38.00` | `push_geo_rect`, `push_bbox` / `geo_rect`, `bbox` |
+| spatial reference system | `epsg_4326` | `push_epsg` / `epsg` |
+| UTM zone and bounds | `utm_10S`, `utm_10S_550000_4180000_560000_4190000` | `push_utm_zone`, `push_utm_rect` / `utm_zone`, `utm_rect` |
+| hash | `3f2a9c0e5b7d1146` | `push_hash` / `hash` |
+
+Filenames are finished with `finish(ext)` (the extension can have several parts, e.g. "geojson.gz", which are parsed with
+`FilenameParser::try_new_with_ext(..)`). Directory names and shared file stems are created with `finish_stem()`.
+
+Persistent data files that were created before this convention was implemented by `odin_common::fname` can be renamed
+with the `migrate_fnames` tool of `odin_common` (dry run by default, `--apply` to rename).

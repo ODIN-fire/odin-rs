@@ -40,7 +40,7 @@ use odin_dem::{DemImgType, DemSRS, DemSource, ResampleAlg, dem_cache_dir, get_re
 use odin_gdal::{open_dataset, viewshed::{DEFAULT_CURV_COEFF, ViewshedParams, write_viewshed_geojson}};
 
 use crate::{actor::{LookoutActorMsg, ViewshedResult}, errors::{op_failed, Result}, ws_msg, Camera};
-use odin_common::fs::sanitize_filename;
+use odin_common::{fs::sanitize_filename, fname::FilenameBuilder};
 
 fn default_max_dist()->f64 { 40000.0 }
 fn default_res()->f64 { 30.0 }
@@ -306,13 +306,15 @@ impl VshJob {
         }
     }
 
-    /// file name (without .gz) - fixed camera names include position and height, mobile camera names the time
+    /// file name (without .gz) - fixed camera names include position and height (e.g. `2154__-121.8343_37.1193__8m.geojson`),
+    /// mobile camera names the time (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
     fn filename (&self)->String {
-        let id = sanitize_filename( &self.id);
+        let fb = FilenameBuilder::new().push_str( &self.id);
         if self.is_mobile {
-            format!("{id}__{}.geojson", EpochMillis::now().millis())
+            fb.push_hmsfz_epoch_millis( EpochMillis::now()).finish( "geojson")
         } else {
-            format!("{id}__{:.4}_{:.4}_{:.0}.geojson", self.observer.lon, self.observer.lat, self.observer.height)
+            let pos = GeoPoint::from_lon_lat_degrees( self.observer.lon, self.observer.lat);
+            fb.push_geo_point( &pos, 4).push_float_unit( self.observer.height, 0, "m").finish( "geojson")
         }
     }
 

@@ -15,6 +15,8 @@
 #![allow(unused)]
 
 use std::{ffi::OsString, fs::{read_dir,File}, io::Write, path::{Path,PathBuf}, sync::{Arc,LazyLock}, time::Duration, collections::VecDeque};
+use odin_common::fname::{FilenameBuilder, FilenameParser};
+use chrono::TimeZone;
 use odin_common::{
     collections::RingDeque, 
     fs::{ensure_writable_dir, filepath_contents_as_string, matching_files_in_dir, store_file_contents_in_dir}, is_same_ref
@@ -29,12 +31,6 @@ use regex::Regex;
 use crate::{errors::{tle_error, OdinOrbitalError, Result}, OrbitalSatelliteInfo};
 
 /// obtaining GP data from celestrak
-
-/// regex to extract norad_cat_id, year, month, day and hour from TLE filename
-/// e.g. 54234_2025-03-13_1810.tle
-pub static TLE_FNAME_RE: LazyLock<Regex> = LazyLock::new(|| 
-    Regex::new( r"(\d+)_(\d\d\d\d)-(\d\d)-(\d\d)_(\d\d\d\d)\.tle").unwrap()
-);
 
 /// regex to extract TLE lines from gp and gp_history responses - we don't need to parse the whole
 /// JSON structures since we only feed the TLE lines into satkit::TLE
@@ -255,8 +251,7 @@ impl SpaceTrackTleStore {
                 for entry in read_dir(dir)? {
                     if let Ok(entry) = entry {
                         if let Some(fname) = entry.file_name().to_str() {
-                            if let Some(cap) = TLE_FNAME_RE.captures(fname) {
-                                let sat_id:u32 = cap[1].parse().unwrap();
+                            if let Some(sat_id) = tle_filename_sat_id( fname) {
                                 if sat_id == self.sat_id() {
                                     let path = entry.path();
                                     let text = filepath_contents_as_string(&path)?;
@@ -346,9 +341,17 @@ fn checked_tle_clone (t: Instant, tle: &TLE, max_age: Duration) -> Result<TLE> {
     }
 }
 
+/// TLE cache filename, e.g. "54234__2025-03-13-1810z.tle" (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 fn tle_filename (tle: &TLE) -> String {
-    let (year, month, day, hour, minute, second) = tle.epoch.as_datetime();
-    format!("{}_{:4}-{:02}-{:02}_{:02}{:02}.tle", tle.sat_num, year, month, day, hour, minute)
+    let (year, month, day, hour, minute, _second) = tle.epoch.as_datetime();
+    let epoch = Utc.with_ymd_and_hms( year as i32, month as u32, day as u32, hour as u32, minute as u32, 0).single().unwrap_or_default();
+    FilenameBuilder::new().push_int( tle.sat_num as i64).push_hmz_dtg( &epoch).finish( "tle")
+}
+
+/// the satellite id of a [`tle_filename`]
+fn tle_filename_sat_id (fname: &str)->Option<u32> {
+    let p = FilenameParser::try_new_with_ext( fname, "tle").ok()?;
+    if p.len() == 2 && p.hmz_dtg(1).is_ok() { p.uint(0).ok().map( |id| id as u32) } else { None }
 }
 
 fn parse_tle_text (text: &str)->Result<TLE> {

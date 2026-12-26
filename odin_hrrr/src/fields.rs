@@ -22,6 +22,8 @@ use strum::AsRefStr;
 #[derive(Deserialize,Debug,AsRefStr,Clone,Hash,PartialEq,Eq,Ord)]
 #[allow(nonstandard_style)]
 pub enum FieldId {
+    DPT,
+    HGT,
     PRES,
     RH,
     TCDC,
@@ -47,6 +49,13 @@ pub enum LevelId {
     lev_10_m_above_ground,
     lev_80_m_above_ground,
     lev_entire_atmosphere,
+    lev_1000_mb,
+    lev_925_mb,
+    lev_850_mb,
+    lev_700_mb,
+    lev_500_mb,
+    lev_300_mb,
+    lev_250_mb,
     //... and many more to follow
 }
 

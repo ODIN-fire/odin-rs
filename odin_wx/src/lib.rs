@@ -21,6 +21,7 @@ use odin_actor;
 use odin_common::geo::GeoRect;
 
 pub mod errors;
+pub mod profile;
 pub type Result<T> = errors::Result<T>;
 
 /// abstraction for a weather forecasting service within ODIN

@@ -247,20 +247,42 @@ div.ui_path_input input.invalid {
 }
 
 /* snapshot windows (ui_windows.SnapshotWindow) */
+div.ui_snapshot_paths {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+}
+
+/* action status message of SnapshotWindows (setActionMsg) */
+div.ui_action_msg {
+    display: none;
+    align-items: center;
+    gap: 0.4rem;
+    margin-right: auto; /* keep buttons right aligned */
+    white-space: nowrap;
+}
+
+div.ui_action_msg.show {
+    display: flex;
+}
+
+span.ui_action_icon.spinner {
+    display: inline-block;
+    width: 0.9em;
+    height: 0.9em;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: ui_spin 0.8s linear infinite;
+}
+
+@keyframes ui_spin {
+    to { transform: rotate(360deg); }
+}
+
 div.ui_snapshot_root {
     font: var(--mono-font);
     cursor: pointer;
-}
-
-div.ui_snapshot_target {
-    font: var(--mono-font);
-    overflow-wrap: anywhere;
-    user-select: text;
-    max-width: 30rem;
-}
-
-div.ui_snapshot_target.invalid {
-    color: var(--alert-color, rgb(255, 90, 90));
 }
 
 /* shared item dialogs */

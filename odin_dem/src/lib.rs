@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io;
 use odin_gdal::{
     create_wh_image_from_ds, csl_string_list, get_driver_name_for_extension, CslStringList, Dataset, Driver, SpatialRef,
-    warp::SimpleWarpBuilder,
+    warp::SimpleWarpBuilder, geods::fname_decimals,
 };
 pub use odin_gdal::warp::ResampleAlg; // so that clients don't need to depend on odin_gdal
-use odin_common::{fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, api_key_headers, post_json_query_with_key, ApiKey, NO_HEADERS}, BoundingBox};
+use odin_common::{fname::FilenameBuilder, fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, api_key_headers, post_json_query_with_key, ApiKey, NO_HEADERS}, BoundingBox};
 use odin_build::define_load_config;
 
 pub mod errors;
@@ -165,13 +165,17 @@ pub struct Resolution {
 
 /* #endregion  supported image types, SRS and data sources **********************************************************/
 
+/// DEM cache filename for a width/height based extract, e.g. `3dep13__epsg_4326__-122.500000_37.250000_-121.750000_38.000000__512x512.tif`
+/// (see [ODIN filename convention](https://odin-fire.org/book/conventions.html))
 pub fn get_wh_dem_filename (src: &str, epsg: u32, bbox: &BoundingBox<f64>, width: u32, height: u32, file_ext: &str) -> String {
-    format!("{src}_{epsg}_{},{},{},{}_{width}x{height}.{file_ext}",  bbox.west, bbox.south, bbox.east, bbox.north)
+    let (bd, _) = fname_decimals( epsg);
+    FilenameBuilder::new().push_str( src).push_epsg( epsg).push_bbox( bbox, bd).push_dims( width, height).finish( file_ext)
 }
 
-/// note the resampling algorithm is part of the name since it changes the data
+/// DEM cache filename for a resolution based extract. Note the resampling algorithm is part of the name since it changes the data
 pub fn get_res_dem_filename (src: &str, epsg: u32, bbox: &BoundingBox<f64>, res_x: f64, res_y: f64, alg: ResampleAlg, file_ext: &str) -> String {
-    format!("{src}_{epsg}_{},{},{},{}_{res_x},{res_y}_{}.{file_ext}",  bbox.west, bbox.south, bbox.east, bbox.north, alg.name())
+    let (bd, rd) = fname_decimals( epsg);
+    FilenameBuilder::new().push_str( src).push_epsg( epsg).push_bbox( bbox, bd).push_res( res_x, res_y, rd).push_str( alg.name()).finish( file_ext)
 }
 
 /// HTTP response creation

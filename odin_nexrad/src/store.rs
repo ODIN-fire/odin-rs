@@ -20,7 +20,7 @@ use std::{collections::{HashSet,VecDeque}, path::{Path,PathBuf}};
 use chrono::{DateTime, Utc};
 
 use crate::{
-    NexradConfig, NexradEntry, NexradProduct, Station, entry_path, parse_date_tag,
+    NexradConfig, NexradEntry, NexradProduct, Station, entry_path, parse_entry_file_name,
     product::station_extent,
     mosaic::{NexradMosaic, MosaicUpdate},
 };
@@ -230,13 +230,9 @@ pub fn load_cached_store (stations: Vec<Station>, products: &[NexradProduct], ma
         for product in products {
             let dir = cache_dir.join( id).join( product.name());
             let Ok(rd) = std::fs::read_dir( &dir) else { continue };
-            let prefix = format!("{id}_{}_", product.name());
-
             for de in rd.flatten() {
                 let path = de.path();
-                let scan_time = path.file_name().and_then( |f| f.to_str())
-                    .and_then( |f| f.strip_prefix( &prefix)).and_then( |f| f.strip_suffix(".tif"))
-                    .and_then( parse_date_tag);
+                let scan_time = path.file_name().and_then( |f| f.to_str()).and_then( |f| parse_entry_file_name( f, id, *product));
 
                 match scan_time {
                     Some(scan_time) if path.is_file() => {

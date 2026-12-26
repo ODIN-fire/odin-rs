@@ -167,6 +167,7 @@ pub fn read_frp_file (path: impl AsRef<Path>, detection: FrpDetection)->Result<V
 
 /// read the fire pixels of SLSTR FRP netCDF data in memory. `name` is only used for a unique GDAL memory file name
 pub fn read_frp_bytes (name: &str, data: Vec<u8>, detection: FrpDetection)->Result<Vec<FrpPixel>> {
+    odin_gdal::silence_hdf5_current_thread(); // TODO - remove hack when GDAL NetCDF driver is updated
     let mem_path = format!("/vsimem/{name}");
     create_mem_file( &mem_path, data)?;
     let res = read_frp_file( &mem_path, detection);
