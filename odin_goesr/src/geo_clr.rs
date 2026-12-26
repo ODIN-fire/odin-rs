@@ -42,7 +42,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
 use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}, s3::{S3Client, S3Object, create_s3_client, download_s3_object, list_s3_objects}};
-use odin_gdal::{gdal::{Dataset, DriverManager, raster::{Buffer, RasterCreationOptions}, spatial_ref::SpatialRef}, wms_srv::WmsConfig};
+use odin_gdal::{GdalType, gdal::{Dataset, DriverManager, raster::{Buffer, RasterCreationOptions}, spatial_ref::SpatialRef}, wms_srv::WmsConfig};
 
 use crate::{Result, misc_error, parse_goesr_dtg, geo::GoesrProjection};
 
@@ -834,12 +834,13 @@ pub fn write_geotiff_strips<F> (path: &Path, target: &GeoClrTarget, compress: &s
 /// they are re-read and re-compressed, i.e. they accumulate compression losses (or partially written bands)
 fn write_rgba_strip (ds: &Dataset, width: usize, y0: usize, rows: usize, rgba: &[u8])->Result<()> {
     let mut band_map: [i32;4] = [1, 2, 3, 4];
+
     let res = unsafe {
         gdal_sys::GDALDatasetRasterIO(
             ds.c_dataset(), gdal_sys::GDALRWFlag::GF_Write,
             0, y0 as i32, width as i32, rows as i32,
             rgba.as_ptr() as *mut std::ffi::c_void, width as i32, rows as i32,
-            gdal_sys::GDALDataType::GDT_UInt8, 4, band_map.as_mut_ptr(),
+            <u8 as GdalType>::gdal_ordinal(), 4, band_map.as_mut_ptr(), // GDT_Byte (<3.13) or GDT_UInt8 (>=3.13)
             4, (width * 4) as i32, 1) // pixel, line, band spacing of the interleaved buffer
     };
     if res != gdal_sys::CPLErr::CE_None { return Err( misc_error( format!("writing RGBA rows failed: {res}"))) }

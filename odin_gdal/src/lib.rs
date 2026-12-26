@@ -1779,9 +1779,9 @@ pub fn copy_proj (src_ds: &Dataset, tgt_ds: &mut Dataset)->Result<()> {
     Ok(())
 }
 
-/* #region GDAL NetCDF-HDF5 silencing *************************************************************************/
+/* #region GDAL version incompatibilities *****************************************************************/
 
-// DO NOT MAKE INTERNAL CONSTRUCTS PUBLIC
+// GDAL NetCDF-HDF5 silencing
 //
 // this is a workaround for a problem with the GDAL 3.13.4 NetCDF driver and libhdf5.320 shared library used by it,
 // observed on macOS 27.2 and the `homebrew` package manager.
@@ -1865,4 +1865,11 @@ pub fn silence_hdf5_current_thread() {
     });
 }
 
-/* #endregion GDAL NetCDF-HDF5 silencing */
+// GDAL 3.13 and 3.12 compatibility
+//
+// don't use gdal_sys constants that differ between GDAL versions, such as GDALDataType::GDT_Byte (< 3.13) and its
+// 3.13 replacement GDT_UInt8 (the `#define GDT_Byte GDT_UInt8` compatibility macro is not picked up by bindgen).
+// Use the version independent `gdal` crate abstractions instead, e.g. `<u8 as GdalType>::gdal_ordinal()`, which
+// selects the constant of the installed GDAL version at build time.
+
+/* #endregion GDAL version incompatibilities */

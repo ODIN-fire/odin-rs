@@ -2,8 +2,11 @@
 
 [GDAL](https://gdal.org/en/stable/index.html) is the prevalent native (`odin-rs`-external) library to read, translate and modify geospatial data sets, supporting a wide range of formats (NetCDF, hdf5, tiff, png, jpeg, webp and many more). It is one of the key dependencies of `odin-rs`.
 
-The role of `odin_gdal` is to simplify import and use of this complex library by means of adding utility functions and tools on top of
-the underlying [gdal](https://crates.io/crates/gdal) crate that does the linking to the native gdal libraries.
+The role of `odin_gdal` is to simplify import and use of this complex library by means of adding utility functions and tools on top of the underlying [gdal](https://crates.io/crates/gdal) crate that does the linking to the native gdal libraries.
+
+While the GDAL functionality is crucial and a de-facto standard the use of a large native library (that itself has a large native
+dependency graph) through a infrequently updated interface crate is problematic. Please see the 
+[GDAL version support and migration strategy](#gdal-version-support-and-migration-strategy) section at the end of this page for our mitigation approach.
 
 ### process wide GDAL settings
 
@@ -93,3 +96,30 @@ export DYLD_LIBRARY_PATH=$GDAL_HOME/lib
 ```
 
 Since we change an external library it is recommended to run `cargo clean` before any subsequent `cargo build` or `cargo run`.
+
+### GDAL version support and migration strategy
+
+Using native GDAL causes two kinds of problems for `odin-rs`:
+
+1. GDAL is a native library with a large internal graph of independently changing native libraries (netCDF, HDF5,
+   libtiff, PROJ, OpenJPEG, ..). Breaking changes in this graph often only show up at runtime (e.g. the bogus HDF5
+   error messages for in-memory netCDF reads, see `silence_hdf5_current_thread()`).
+2. GDAL is used through the [gdal](https://crates.io/crates/gdal) interface crate, which is updated infrequently. At
+   the same time the GDAL versions provided by platform package managers differ: macOS (homebrew) is at GDAL 3.13 and
+   a 3.12 installation is hard to get, whereas Linux and Windows package managers mostly provide 3.12 and not 3.13.
+   The two versions are not fully compatible (e.g. `GDT_Byte` was renamed to `GDT_UInt8` in 3.13, and the
+   `#define GDT_Byte GDT_UInt8` compatibility macro is not picked up by `bindgen`).
+
+To get out of this situation we follow a three step strategy:
+
+1. adapt the current GDAL and `gdal` crate use so that ODIN builds and runs with both GDAL 3.13 (macOS) and 3.12
+   (Linux, Windows)
+2. encapsulate the use of `gdal` and `gdal_sys` in `odin_gdal`. Other crates must not use any of their types or
+   functions directly, i.e. `odin_gdal` provides its own types and functions for everything ODIN needs
+3. once this is achieved we will explore pure Rust alternatives for GDAL (e.g. the [terrio](https://crates.io/crates/terrio)
+   crate) to implement the `odin_gdal` interface, with the goal of 
+   
+Until step 2 is done, version-dependent GDAL constructs belong in `odin_gdal`, never in client crates. Do not use
+`gdal_sys` constants that differ between GDAL versions (such as `GDALDataType::GDT_Byte` / `GDT_UInt8`). Use the
+version-independent `gdal` crate abstractions instead (e.g. `<u8 as GdalType>::gdal_ordinal()`), since the `gdal`
+crate selects the right constant at build time.

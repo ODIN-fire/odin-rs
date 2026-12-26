@@ -146,8 +146,8 @@ askama = { version = "0.16" }
 #gdal-sys = { version = "0.12", features = ["bindgen"]}        # <<< reinstate when a new crate version is released
 
 # required as of 07-10-2026 because of GDAL 3.13 compatibility (crates.io version still at 0.19)
-gdal = { git = "https://github.com/georust/gdal.git", features = ["array", "bindgen"] }
-gdal-sys = { git = "https://github.com/georust/gdal.git", features = ["bindgen"] }
+gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266", features = ["array", "bindgen"] }
+gdal-sys = { git = "https://github.com/georust/gdal.git", rev = "c0a6266", features = ["bindgen"] }
 
 # last acceptable fallback if GDAL compatibility patches haven't made it to upstream yet
 # (this is the least favorable workaround)

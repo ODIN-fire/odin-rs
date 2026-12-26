@@ -8,8 +8,6 @@ doctest = false
 
 [dependencies]
 async-trait = { workspace = true }
-anyhow = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-
