@@ -20,7 +20,7 @@ use crate::handlers;
 /// max size of GPS JSON records we accept
 const MAX_BODY_BYTES: usize = 512;
 
-/// PUT /gps {<Gps json>}
+/// `PUT /gps` with a JSON `Gps` record as body
 pub fn gps_route (server_opts: ArcMxSrvOpts) -> Router {
   Router::new()
     .route( "/gps", put( handlers::handle_gps))
