@@ -17,7 +17,8 @@
 
 use std::{io::Read, path::{Path, PathBuf}};
 use odin_common::fs::EnvPathBuf;
-use odin_gdal::{Buffer, DriverManager, SpatialRef};
+use odin_build::TestDir;
+use odin_gdal::{Crs, GeoGrid, Raster, WriteOptions, write_raster};
 use odin_dem::{build_dem_vrt, encode_dem_file, DemEncoding, EncodeOptions};
 use odin_cesium::terrain::*;
 
@@ -33,18 +34,6 @@ fn geoid_path ()->Option<PathBuf> {
     dirs.map( |d| PathBuf::from(d).join( GEOID_FILE)).find( |p| p.is_file())
 }
 
-struct TestDir(PathBuf);
-impl TestDir {
-    fn new (name: &str)->Self {
-        let path = std::env::temp_dir().join( format!("odin_cesium_test_{name}_{}", std::process::id()));
-        std::fs::create_dir_all( &path).unwrap();
-        TestDir(path)
-    }
-}
-impl Drop for TestDir {
-    fn drop (&mut self) { let _ = std::fs::remove_dir_all( &self.0); }
-}
-
 /// synthetic source height, None for NoData (ocean)
 fn height (lon: f64, lat: f64)->Option<f64> {
     if lon < -122.8 && lat < 37.5 { return None }
@@ -52,10 +41,7 @@ fn height (lon: f64, lat: f64)->Option<f64> {
 }
 
 fn create_source (path: &Path, lon0: f64, lat0: f64) {
-    let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
-    let mut ds = driver.create_with_band_type::<f32,_>( path, N, N, 1).unwrap();
-    ds.set_geo_transform( &[lon0, RES, 0.0, lat0 + 1.0, 0.0, -RES]).unwrap();
-    ds.set_spatial_ref( &SpatialRef::from_epsg(4269).unwrap()).unwrap();
+    let grid = GeoGrid::north_up( lon0, lat0 + 1.0, RES, RES, N, N, Crs::Epsg(4269));
     let mut data = Vec::with_capacity( N*N);
     for iy in 0..N {
         for ix in 0..N {
@@ -63,9 +49,8 @@ fn create_source (path: &Path, lon0: f64, lat0: f64) {
             data.push( height( lon, lat).map( |h| h as f32).unwrap_or( SRC_NODATA));
         }
     }
-    let mut band = ds.rasterband(1).unwrap();
-    band.set_no_data_value( Some( SRC_NODATA as f64)).unwrap();
-    band.write( (0,0), (N,N), &mut Buffer::new( (N,N), data)).unwrap();
+    let raster = Raster::from_values( grid, data, Some( SRC_NODATA as f64)).unwrap();
+    write_raster( path, &raster, &WriteOptions::new( odin_gdal::RasterFormat::GTiff)).unwrap();
 }
 
 /// 2x2 deg U16 DEM VRT [-123,-121] x [37,39]
@@ -117,8 +102,8 @@ fn test_tiling_scheme () {
 #[test]
 fn test_terrain_tiles () {
     let td = TestDir::new("terrain");
-    let vrt = create_vrt( &td.0);
-    let tiles = TerrainTiles::new( &config( &td.0, &vrt, None)).unwrap();
+    let vrt = create_vrt( td.path());
+    let tiles = TerrainTiles::new( &config( td.path(), &vrt, None)).unwrap();
 
     //--- availability
     let av = &tiles.availability;
@@ -197,8 +182,8 @@ fn test_geoid () {
     assert!( (g.undulation( 179.99, 10.0) - g.undulation( -180.01, 10.0)).abs() < 0.1);
 
     let td = TestDir::new("geoid");
-    let vrt = create_vrt( &td.0);
-    let tiles = TerrainTiles::new( &config( &td.0, &vrt, geoid_path.to_str())).unwrap();
+    let vrt = create_vrt( td.path());
+    let tiles = TerrainTiles::new( &config( td.path(), &vrt, geoid_path.to_str())).unwrap();
     let r = TileRange::for_bounds( 12, -122.41, 37.79, -122.40, 37.80).unwrap();
     let (hs, _) = decode( &tiles.get_tile( 12, r.x0, r.y0).unwrap());
     let (west, _, _, north) = tile_bounds( 12, r.x0, r.y0);

@@ -28,10 +28,7 @@
 
 use std::{fmt, fs, io::Write, path::{Path, PathBuf}, str::FromStr, time::Instant};
 use serde::{Deserialize, Serialize};
-use odin_gdal::{
-    gdal::{config::{clear_thread_local_config_option, set_thread_local_config_option}, raster::GdalDataType},
-    Buffer, Dataset, DriverManager, GdalType, RasterBand, RasterCreationOptions, SpatialRef
-};
+use odin_gdal::{BandInfo, Compression, Crs, Pixel, PixelType, RasterReader, RasterWriter, Resampling, WriteOptions};
 use crate::{errors::{op_failed, OdinDemError}, Result};
 
 pub const U16_SCALE: f64 = 0.1;
@@ -41,7 +38,7 @@ pub const I16_NODATA: i16 = -32767;
 pub const F32_NODATA: f32 = -999999.0;
 
 /// default overview levels for encoded DEM tiles
-pub const DEFAULT_OVR_LEVELS: [i32;5] = [4, 8, 16, 32, 64];
+pub const DEFAULT_OVR_LEVELS: [usize;5] = [4, 8, 16, 32, 64];
 
 /// the encoding of DEM source tiles (and the respective VRT)
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Serialize,Deserialize,Default)]
@@ -57,13 +54,13 @@ pub enum DemEncoding {
 
 impl DemEncoding {
     /// the data type of encoded tiles
-    pub fn data_type (&self)->GdalDataType {
-        match self { Self::U16 => GdalDataType::UInt16, Self::I16 => GdalDataType::Int16, Self::F32 => GdalDataType::Float32 }
+    pub fn data_type (&self)->PixelType {
+        match self { Self::U16 => PixelType::U16, Self::I16 => PixelType::I16, Self::F32 => PixelType::F32 }
     }
 
     /// the data type of the VRT band (heights in meters)
-    pub fn vrt_data_type (&self)->GdalDataType {
-        match self { Self::I16 => GdalDataType::Int16, _ => GdalDataType::Float32 }
+    pub fn vrt_data_type (&self)->PixelType {
+        match self { Self::I16 => PixelType::I16, _ => PixelType::F32 }
     }
 
     /// the NoData value of encoded tiles
@@ -86,17 +83,17 @@ impl DemEncoding {
         match self { Self::U16 => U16_SCALE / 2.0, Self::I16 => 0.5, Self::F32 => 0.0 }
     }
 
-    fn predictor (&self)->&'static str {
-        match self { Self::F32 => "3", _ => "2" }
+    fn predictor (&self)->u8 {
+        match self { Self::F32 => 3, _ => 2 }
     }
 
-    /// try to determine the encoding of a dataset band from its data type and scale/offset
-    pub fn detect (band: &RasterBand)->Option<DemEncoding> {
-        let (scale, offset) = (band.scale().unwrap_or(1.0), band.offset().unwrap_or(0.0));
-        match band.band_type() {
-            GdalDataType::UInt16 if (scale - U16_SCALE).abs() < 1e-9 && (offset - U16_OFFSET).abs() < 1e-9 => Some(Self::U16),
-            GdalDataType::Int16 if scale == 1.0 && offset == 0.0 => Some(Self::I16),
-            GdalDataType::Float32 if scale == 1.0 && offset == 0.0 => Some(Self::F32),
+    /// try to determine the encoding of a raster band from its (stored) data type and scale/offset
+    pub fn detect (band: &BandInfo)->Option<DemEncoding> {
+        let (scale, offset) = (band.scale.unwrap_or(1.0), band.offset.unwrap_or(0.0));
+        match band.pixel_type? {
+            PixelType::U16 if (scale - U16_SCALE).abs() < 1e-9 && (offset - U16_OFFSET).abs() < 1e-9 => Some(Self::U16),
+            PixelType::I16 if scale == 1.0 && offset == 0.0 => Some(Self::I16),
+            PixelType::F32 if scale == 1.0 && offset == 0.0 => Some(Self::F32),
             _ => None
         }
     }
@@ -127,7 +124,7 @@ impl FromStr for DemEncoding {
 pub struct EncodeOptions {
     pub compress: String,       // GTiff COMPRESS creation option
     pub block_size: usize,      // tile size
-    pub ovr_levels: Vec<i32>,   // overview decimation factors (empty: no overviews)
+    pub ovr_levels: Vec<usize>, // overview decimation factors (empty: no overviews)
     pub num_threads: usize,     // GDAL compression threads per file
 }
 
@@ -150,15 +147,15 @@ pub struct EncodeStats {
 }
 
 /// convert a single DEM source file (any GDAL readable single band raster) into an encoded, tiled GeoTIFF with
-/// overviews. The result is first written to `<dst>.part` and then renamed, i.e. existing `dst` files are only
+/// overviews. The result is first written to a temporary file and then renamed, i.e. existing `dst` files are only
 /// replaced on success
 pub fn encode_dem_file (src: impl AsRef<Path>, dst: impl AsRef<Path>, enc: DemEncoding, opts: &EncodeOptions)->Result<EncodeStats> {
     let (src, dst) = (src.as_ref(), dst.as_ref());
     let t0 = Instant::now();
-    let src_ds = Dataset::open( src)?;
-    if src_ds.raster_count() != 1 { return Err( op_failed( format!("{src:?} has {} bands (expected 1)", src_ds.raster_count()))) }
+    let src_ds = RasterReader::open( src)?;
+    if src_ds.n_bands() != 1 { return Err( op_failed( format!("{src:?} has {} bands (expected 1)", src_ds.n_bands()))) }
 
-    let part = PathBuf::from( format!("{}.part", dst.display()));
+    let part = dst;
     let mut stats = match enc {
         DemEncoding::U16 => {
             let (s, o) = (U16_SCALE, U16_OFFSET);
@@ -179,52 +176,39 @@ pub fn encode_dem_file (src: impl AsRef<Path>, dst: impl AsRef<Path>, enc: DemEn
     };
     drop( src_ds);
 
-    fs::rename( &part, dst)?;
     stats.src_bytes = fs::metadata( src).map( |m| m.len()).unwrap_or(0);
     stats.dst_bytes = fs::metadata( dst)?.len();
     stats.secs = t0.elapsed().as_secs_f64();
     Ok(stats)
 }
 
-fn encode_typed<T> (src_ds: &Dataset, path: &Path, enc: DemEncoding, opts: &EncodeOptions, enc_nodata: T, conv: impl Fn(f64)->(T,bool,f64))->Result<EncodeStats>
-    where T: GdalType + Copy
+fn encode_typed<T> (src_ds: &RasterReader, path: &Path, enc: DemEncoding, opts: &EncodeOptions, enc_nodata: T, conv: impl Fn(f64)->(T,bool,f64))->Result<EncodeStats>
+    where T: Pixel
 {
-    let src_band = src_ds.rasterband(1)?;
-    let (w, h) = src_band.size();
-    let src_nodata = src_band.no_data_value();
+    let src_band = src_ds.band_info(1).cloned().unwrap_or_default();
+    let (w, h) = (src_ds.grid().width, src_ds.grid().height);
+    let src_nodata = src_band.nodata;
     // the source might be encoded itself
-    let (src_scale, src_offset) = (src_band.scale().unwrap_or(1.0), src_band.offset().unwrap_or(0.0));
+    let (src_scale, src_offset) = (src_band.scale.unwrap_or(1.0), src_band.offset.unwrap_or(0.0));
 
-    let bs = opts.block_size.to_string();
-    let mut co = RasterCreationOptions::new();
-    co.add_name_value( "TILED", "YES")?;
-    co.add_name_value( "BLOCKXSIZE", &bs)?;
-    co.add_name_value( "BLOCKYSIZE", &bs)?;
-    co.add_name_value( "COMPRESS", &opts.compress)?;
-    co.add_name_value( "PREDICTOR", enc.predictor())?;
-    co.add_name_value( "BIGTIFF", "IF_SAFER")?;
-    co.add_name_value( "NUM_THREADS", &opts.num_threads.max(1).to_string())?;
+    let compression = Compression::from_name( &opts.compress).ok_or_else( || op_failed( format!("unknown compression {}", opts.compress)))?;
+    let mut wopts = WriteOptions::gtiff().with_compression( compression).with_tiles( opts.block_size)
+        .with_predictor_value( enc.predictor()).with_threads( opts.num_threads.max(1));
+    let levels: Vec<usize> = opts.ovr_levels.iter().copied().filter( |l| *l > 1 && w.min(h) / *l >= 16).collect();
+    if !levels.is_empty() { wopts = wopts.with_overview_levels( Resampling::Average, &levels) }
 
-    let driver = DriverManager::get_driver_by_name("GTiff")?;
-    let mut ds = driver.create_with_band_type_with_options::<T,_>( path, w, h, 1, &co)?;
-    ds.set_geo_transform( &src_ds.geo_transform()?)?;
-    ds.set_spatial_ref( &src_ds.spatial_ref()?)?;
+    let mut writer = RasterWriter::<T>::create( path, src_ds.grid(), 1, Some( enc.nodata()), &wopts)?;
+    let mut band_info = BandInfo::new( Some( enc.nodata()));
+    if let Some((s,o)) = enc.scale_offset() { band_info.scale = Some(s); band_info.offset = Some(o); }
+    writer.set_band_info( 1, &band_info)?;
 
     let mut stats = EncodeStats { n_pixels: w*h, ..EncodeStats::default() };
     {
-        let mut band = ds.rasterband(1)?;
-        band.set_no_data_value( Some( enc.nodata()))?;
-        if let Some((s,o)) = enc.scale_offset() {
-            band.set_scale( s)?;
-            band.set_offset( o)?;
-        }
-
         // process in full-width strips of block rows so that we complete output tile rows
         let mut y = 0;
         while y < h {
             let n = opts.block_size.min( h - y);
-            let buf: Buffer<f64> = src_band.read_as( (0, y as isize), (w, n), (w, n), None)?;
-            let (_, data) = buf.into_shape_and_vec();
+            let data = src_ds.read_window::<f64>( 1, 0, y, w, n)?;
             let mut out: Vec<T> = Vec::with_capacity( data.len());
             for v in data {
                 if Some(v) == src_nodata || !v.is_finite() {
@@ -236,23 +220,12 @@ fn encode_typed<T> (src_ds: &Dataset, path: &Path, enc: DemEncoding, opts: &Enco
                     out.push( c);
                 }
             }
-            band.write( (0, y as isize), (w, n), &mut Buffer::new( (w, n), out))?;
+            writer.write_band_rows( 1, y, n, &out)?;
             y += n;
         }
     }
 
-    let levels: Vec<i32> = opts.ovr_levels.iter().copied().filter( |l| *l > 1 && w.min(h) / *l as usize >= 16).collect();
-    if !levels.is_empty() {
-        ds.flush_cache()?;
-        let n_threads = opts.num_threads.max(1).to_string();
-        let ovr_opts = [("COMPRESS_OVERVIEW", opts.compress.as_str()), ("PREDICTOR_OVERVIEW", enc.predictor()),
-                        ("GDAL_TIFF_OVR_BLOCKSIZE", bs.as_str()), ("GDAL_NUM_THREADS", n_threads.as_str())];
-        for (k,v) in ovr_opts { set_thread_local_config_option( k, v)?; }
-        let res = ds.build_overviews( "AVERAGE", &levels, &[]);
-        for (k,_) in ovr_opts { clear_thread_local_config_option( k)?; }
-        res?;
-    }
-    ds.flush_cache()?;
+    writer.finish()?; // builds overviews and renames the file
     Ok(stats)
 }
 
@@ -268,36 +241,38 @@ pub struct DemSourceInfo {
     pub height: usize,
     pub geo_transform: [f64;6],
     pub block_size: (usize,usize),
-    pub data_type: GdalDataType,
+    pub data_type: PixelType,
     pub nodata: Option<f64>,
     pub scale: Option<f64>,
     pub offset: Option<f64>,
-    pub n_overviews: i32,
+    pub n_overviews: usize,
     pub encoding: Option<DemEncoding>,
-    pub srs: SpatialRef,
+    pub crs: Crs,
 }
 
 impl DemSourceInfo {
     pub fn read (path: impl AsRef<Path>)->Result<Self> {
         let path = path.as_ref();
-        let ds = Dataset::open( path)?;
-        if ds.raster_count() != 1 { return Err( op_failed( format!("{path:?} has {} bands (expected 1)", ds.raster_count()))) }
-        let band = ds.rasterband(1)?;
-        let (width, height) = band.size();
-        let geo_transform = ds.geo_transform()?;
+        let info = odin_gdal::read_raster_info( path)?;
+        if info.n_bands() != 1 { return Err( op_failed( format!("{path:?} has {} bands (expected 1)", info.n_bands()))) }
+        let band = &info.band_info[0];
+        let (width, height) = (info.grid.width, info.grid.height);
+        let geo_transform = info.grid.geo_transform;
         if geo_transform[2] != 0.0 || geo_transform[4] != 0.0 || geo_transform[5] >= 0.0 {
             return Err( op_failed( format!("{path:?} is not north-up")))
         }
+        let data_type = band.pixel_type.ok_or_else( || op_failed( format!("{path:?} has an unsupported data type")))?;
+        let crs = info.grid.crs.clone().ok_or_else( || op_failed( format!("{path:?} has no SRS")))?;
         Ok( DemSourceInfo {
             path: path.to_path_buf(), width, height, geo_transform,
-            block_size: band.block_size(),
-            data_type: band.band_type(),
-            nodata: band.no_data_value(),
-            scale: band.scale().filter( |s| *s != 1.0),
-            offset: band.offset().filter( |o| *o != 0.0),
-            n_overviews: band.overview_count()?,
-            encoding: DemEncoding::detect( &band),
-            srs: ds.spatial_ref()?,
+            block_size: band.block_size,
+            data_type,
+            nodata: band.nodata,
+            scale: band.scale.filter( |s| *s != 1.0),
+            offset: band.offset.filter( |o| *o != 0.0),
+            n_overviews: band.n_overviews,
+            encoding: DemEncoding::detect( band),
+            crs,
         })
     }
 
@@ -349,7 +324,7 @@ pub fn build_dem_vrt (sources: &[PathBuf], vrt_path: impl AsRef<Path>, enc: DemE
     let infos: Vec<DemSourceInfo> = sources.iter().map( DemSourceInfo::read).collect::<Result<_>>()?;
     let mut warnings = Vec::new();
     for info in &infos {
-        if info.srs != infos[0].srs { return Err( op_failed( format!("{:?} has a different SRS than {:?}", info.path, infos[0].path))) }
+        if !info.crs.is_same( &infos[0].crs)? { return Err( op_failed( format!("{:?} has a different SRS than {:?}", info.path, infos[0].path))) }
         match info.encoding {
             Some(e) if e == enc => {}
             Some(e) => return Err( op_failed( format!("{:?} has encoding {e} (VRT is {enc})", info.path))),
@@ -380,7 +355,7 @@ pub fn build_dem_vrt (sources: &[PathBuf], vrt_path: impl AsRef<Path>, enc: DemE
 
             // the raw mosaic carries Offset/Scale metadata for documentation (GDAL does not apply it)
             let md = format!("    <Offset>{U16_OFFSET}</Offset>\n    <Scale>{U16_SCALE}</Scale>\n");
-            let xml = mosaic_xml( &grid, &infos, &vrt_dir, GdalDataType::UInt16, U16_NODATA as f64, enc, &md, &mut warnings)?;
+            let xml = mosaic_xml( &grid, &infos, &vrt_dir, PixelType::U16, U16_NODATA as f64, enc, &md, &mut warnings)?;
             write_vrt( &mosaic_path, &xml)?;
 
             let xml = derived_xml( &grid, "mul", &format!("k=\"{U16_SCALE}\""), &fname( &mosaic_path), U16_NODATA as f64, None);
@@ -409,7 +384,7 @@ fn vrt_grid (infos: &[DemSourceInfo])->Result<VrtGrid> {
     let height = ((north - south) / res_y - PIXEL_EPS).ceil() as usize;
 
     let mut header = format!("<VRTDataset rasterXSize=\"{width}\" rasterYSize=\"{height}\">\n");
-    header.push_str( &format!("  <SRS>{}</SRS>\n", xml_escape( &infos[0].srs.to_wkt()?)));
+    header.push_str( &format!("  <SRS>{}</SRS>\n", xml_escape( &infos[0].crs.to_wkt()?)));
     header.push_str( &format!("  <GeoTransform>{west:.16e}, {res_x:.16e}, 0.0, {north:.16e}, 0.0, {:.16e}</GeoTransform>\n", -res_y));
     Ok( VrtGrid { width, height, west, north, res_x, res_y, header })
 }
@@ -418,7 +393,7 @@ fn encoding_metadata (enc: DemEncoding)->String {
     format!("  <Metadata><MDI key=\"ODIN_DEM_ENCODING\">{enc}</MDI></Metadata>\n")
 }
 
-fn mosaic_xml (grid: &VrtGrid, infos: &[DemSourceInfo], vrt_dir: &Path, band_type: GdalDataType, nodata: f64, enc: DemEncoding,
+fn mosaic_xml (grid: &VrtGrid, infos: &[DemSourceInfo], vrt_dir: &Path, band_type: PixelType, nodata: f64, enc: DemEncoding,
                band_md: &str, warnings: &mut Vec<String>)->Result<String> {
     let mut xml = String::with_capacity( 1024 + infos.len() * 640);
     xml.push_str( &grid.header);

@@ -38,9 +38,6 @@ pub enum OdinFemsError {
     #[error("DEM error {0}")]
     DemError( #[from] odin_dem::errors::OdinDemError),
 
-    #[error("GDAL error {0}")]
-    GdalError( #[from] odin_gdal::errors::OdinGdalError),
-
     #[error("actor error {0}")]
     ActorError( #[from] odin_actor::errors::OdinActorError),
 

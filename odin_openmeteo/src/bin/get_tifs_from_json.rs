@@ -15,17 +15,16 @@
  #![allow(unused)]
 
 use std::{sync::Arc,any::type_name};
-use gdal::{Metadata};
 use anyhow::{anyhow,Result};
 use uom::si::{pressure::hectopascal, thermodynamic_temperature::degree_celsius, velocity::meter_per_second, angle::degree,ratio::percent};
 
 use odin_common::{define_cli, geo::GeoRect, datetime::{days,utc_now}};
-use odin_gdal::{get_gtiff_create_opts, grid::GdalGridAlgorithmOptions, is_tiff_ext, no_create_opts};
+use odin_gdal::grid::GdalGridAlgorithmOptions;
 use odin_wx::{WxDataSetRequest};
 use odin_openmeteo::{
     DataSet, VecDataSet, LocationData, HourlyLocationData, OpenMeteoTemporal,
     dataset::{BasicData},
-    convert::create_hourly_geo_ds,
+    convert::create_hourly_geo_rasters,
     parse_location_data
 };
 
@@ -64,14 +63,11 @@ fn main ()->Result<()> {
         get_bbox( &data)  // get bbox from data values
     };
 
-    let create_opts = if is_tiff_ext( &ARGS.ext) { get_gtiff_create_opts() } else { no_create_opts() };
-
-    let mut res = create_hourly_geo_ds::<BasicData,_,f32,_> (
+    let mut res = create_hourly_geo_rasters::<BasicData,_,f32,_> (
         data.as_slice(),
         0..n_timesteps,
         &alg,
         &ARGS.tgt_dir, &ARGS.region, &ARGS.model, BasicData::dataset_name(), &ARGS.ext,
-        &create_opts,
         8,
         &bbox,
         0.1, 0.1,
@@ -87,19 +83,13 @@ fn main ()->Result<()> {
         }
     )?;
 
-    for ds in res.iter_mut() {
-        let fname = ds.description()?;
-        // NOTE these have to be the corresponding HRRR descriptions
-        ds.rasterband(1)?.set_description("temperature_2m")?;
-        ds.rasterband(2)?.set_description("surface_pressure")?;
-        ds.rasterband(3)?.set_description("relative_humidity_2m")?;
-        ds.rasterband(4)?.set_description("cloud_cover")?;
-        ds.rasterband(5)?.set_description("wind_speed_10m")?;
-        ds.rasterband(6)?.set_description("wind_direction_10m")?;
-        ds.rasterband(7)?.set_description("wind_speed_100m")?;
-        ds.rasterband(8)?.set_description("wind_direction_100m")?;
-
-        println!( "created {:?}", fname);
+    // NOTE these have to be the corresponding HRRR descriptions
+    const DESCRIPTIONS: [&str;8] = [ "temperature_2m", "surface_pressure", "relative_humidity_2m", "cloud_cover",
+                                     "wind_speed_10m", "wind_direction_10m", "wind_speed_100m", "wind_direction_100m" ];
+    for hr in res.iter_mut() {
+        for (info, descr) in hr.raster.band_info.iter_mut().zip( DESCRIPTIONS) { info.description = Some( descr.to_string()) }
+        hr.write()?;
+        println!( "created {:?}", hr.path);
     }
 
     Ok(())

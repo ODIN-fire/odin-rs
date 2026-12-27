@@ -32,9 +32,6 @@ pub enum OdinNexradError {
     #[error("CSV error {0}")]
     CsvError( #[from] csv::Error),
 
-    #[error("GDAL error {0}")]
-    GdalError( #[from] gdal::errors::GdalError),
-
     #[error("odin_gdal error {0}")]
     OdinGdalError( #[from] odin_gdal::errors::OdinGdalError),
 

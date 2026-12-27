@@ -1,9 +1,14 @@
 [package]
 name = "odin_gdal"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 build = "../build_resources.rs"
+
+[[bin]]
+name = "tif_viewer"
+path = "src/bin/tif_viewer.rs"
+required-features = ["viewer"]
 
 [[bin]]
 name = "simplewarp"
@@ -59,8 +64,11 @@ odin_build = { workspace = true }
 odin_common = { workspace = true }
 odin_image = { workspace = true }
 odin_server = { workspace = true }
+minifb = { version = "0.29", optional = true } # tif_viewer only
 
 [features]
+## interactive GeoTIFF viewer (tif_viewer binary)
+viewer = ["dep:minifb"]
 trace_server = []
 embedded_resources = []
 

@@ -1,6 +1,6 @@
 [package]
 name = "odin_nexrad"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 build = "../build_resources.rs"
 
@@ -14,7 +14,6 @@ odin_macro = { workspace = true }
 odin_server = { workspace = true }
 odin_cesium = { workspace = true }
 odin_gdal = { workspace = true }
-gdal-sys = { workspace = true }
 
 nexrad = { workspace = true, features = ["data", "process", "render"] }
 tokio = { workspace = true }
@@ -24,7 +23,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 ron = { workspace = true }
 chrono = { workspace = true }
-gdal = { workspace = true }
 csv = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }

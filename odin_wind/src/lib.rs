@@ -39,7 +39,10 @@ use odin_action::DynDataRefAction;
 use odin_actor::{info,debug};
 use odin_wx::WxDataSetRequest;
 use odin_dem::DemSource;
-use odin_gdal::{{gdal::{Dataset,raster::RasterBand}}, contour::ContourBuilder, get_resolution, read_row, warp::{ResampleAlg, warp_to_res_mem}};
+use odin_gdal::{
+    Crs, FillNoDataAlg, Raster, RasterFormat, Resampling, WarpTarget, WriteOptions,
+    contour::write_contour_polygons, fill_nodata_raster, read_raster, read_raster_info, warp_raster, write_raster
+};
 
 //mod fetchdem;
 pub mod actor;
@@ -420,68 +423,156 @@ pub fn forecast_regions_to_json (fcs: &ForecastStore)->String {
 }
 
 //--- derived windfield product generation
-// the input `ds` is the WGS84 huvw dataset, either WindNinja output or wx based (10m or 80m).
+// the input `raster` is the WGS84 huvw raster, either WindNinja output or wx based (10m or 80m).
 // Those can come from the same file(s) using different band sets (which is the case for direct wx datasets)
 
+/// nodata value of WindNinja huvw output
+const WN_NODATA: f64 = -9999.0;
+
+/// project the UTM huvw WindNinja output at `wn_path` into a WGS84 (EPSG:4326) grid, fill the nodata cells around
+/// the edges that are caused by the projection, store it as `tgt_path` GeoTIFF and return the raster
+pub fn huvw_wgs84_raster (wn_path: impl AsRef<Path>, tgt_path: impl AsRef<Path>)->Result<Raster<f32>> {
+    let wn: Raster<f32> = read_raster( wn_path, &[])?;
+    let mut huvw = warp_raster( &wn, &WarpTarget::new( Crs::WGS84).with_nodata( WN_NODATA))?; // this has NODATA values around edges
+    fill_nodata_raster( &mut huvw, 50, 3, FillNoDataAlg::InverseDistance)?;
+    write_raster( tgt_path, &huvw, &WriteOptions::gtiff().with_predictor())?;
+    Ok( huvw )
+}
+
+/// warp the (HRRR compliant) wx dataset at `wx_path` into the same WGS84 grid as the `huvw` raster and compute the
+/// windspeed bands for 10m and 80m (since we need them for respective contours). The result is stored as `tgt_path`
+/// GeoTIFF and has [u10, v10, u80, v80, s10, s80, h] bands (h is copied from `huvw`)
+pub fn wx_wgs84_raster (wx_path: impl AsRef<Path>, huvw: &Raster<f32>, tgt_path: impl AsRef<Path>)->Result<Raster<f32>> {
+    let wx_path = wx_path.as_ref();
+    let info = read_raster_info( wx_path)?;
+
+    // since the wx data set can contain extra fields we have to query/check the band numbers
+    // NOTE this assumes HRRR compliant grib2 band metadata
+    let band = |element: &str, level: &str| info.find_band( &[("GRIB_ELEMENT", element), ("GRIB_SHORT_NAME", level)]);
+    let (Some(u10), Some(v10), Some(u80), Some(v80)) = (band("UGRD","10-HTGL"), band("VGRD","10-HTGL"), band("UGRD","80-HTGL"), band("VGRD","80-HTGL")) else {
+        return Err( OdinWindError::OpFailedError( format!("invalid wx dataset {wx_path:?}")))
+    };
+
+    let src: Raster<f64> = read_raster( wx_path, &[u10, v10, u80, v80])?;
+    let gt = huvw.grid.geo_transform;
+    let (w, s, e, n) = huvw.grid.bounds();
+    let tgt = WarpTarget::new( Crs::WGS84).with_bounds( w, s, e, n).with_resolution( gt[1], gt[5]).with_resampling( Resampling::CubicSpline);
+    let warped = warp_raster( &src, &tgt)?; // resampled in f64, stored as f32 (as in GDAL with f64 source and f32 target)
+    if warped.grid.width != huvw.width() || warped.grid.height != huvw.height() {
+        return Err( op_failed!("warped wx grid {}x{} does not match huvw grid {}x{}", warped.width(), warped.height(), huvw.width(), huvw.height()))
+    }
+
+    let mut bands: Vec<Vec<f32>> = warped.bands.iter().map( |b| b.iter().map( |v| *v as f32).collect()).collect();
+
+    // HRRR GRIB wind components are relative to the Lambert conformal grid axes - rotate to east/north
+    if has_grid_relative_winds( &info)? {
+        rotate_wx_winds( &info, &warped.grid, &mut bands, &[(0,1), (2,3)])?;
+    }
+
+    // compute the wind speed bands and copy the height band from huvw
+    for (ui, vi) in [(0,1), (2,3)] {
+        let spd: Vec<f32> = bands[ui].iter().zip( bands[vi].iter()).map( |(u,v)| (u.powi(2) + v.powi(2)).sqrt()).collect();
+        bands.push( spd);
+    }
+    bands.push( huvw.bands[0].clone());
+
+    let mut band_info = warped.band_info.clone();
+    band_info.resize( bands.len(), Default::default());
+    let wx = Raster { grid: warped.grid, bands, band_info, metadata: Vec::new() };
+    write_raster( tgt_path, &wx, &WriteOptions::new( RasterFormat::GTiff))?;
+    Ok( wx )
+}
+
+/// GRIB2 datasets on projected grids (HRRR: Lambert conformal) have grid-relative UGRD/VGRD components.
+/// Datasets we create ourselves from other sources (e.g. Open-Meteo GeoTIFFs in EPSG:4326 or UTM) are earth-relative
+fn has_grid_relative_winds (info: &odin_gdal::RasterInfo) -> Result<bool> {
+    Ok( info.format == "GRIB" && match &info.grid.crs { Some(crs) => crs.is_projected()?, None => false } )
+}
+
+/// rotate the grid-relative (u,v) band pairs (0-based band indices) of the (already warped) EPSG:4326 `grid` values
+/// into earth-relative components, using the grid orientation of the `wx` source projection at each target cell center
+fn rotate_wx_winds (wx: &odin_gdal::RasterInfo, grid: &odin_gdal::GeoGrid, bands: &mut [Vec<f32>], uv_bands: &[(usize,usize)]) -> Result<()> {
+    let src_crs = wx.grid.crs.as_ref().ok_or( op_failed!("wx dataset has no CRS"))?;
+    let dx = wx.grid.geo_transform[1] * 0.1; // small step along the source grid x-axis
+    let gt = grid.geo_transform;
+    let (nx, ny) = (grid.width, grid.height);
+
+    let mut lonlats = Vec::with_capacity( nx * ny);
+    for row in 0..ny {
+        for col in 0..nx {
+            let (c, r) = (col as f64 + 0.5, row as f64 + 0.5);
+            lonlats.push( (gt[0] + c*gt[1] + r*gt[2], gt[3] + c*gt[4] + r*gt[5]) );
+        }
+    }
+    let angles = odin_hrrr::grid_rotation_at( src_crs, &lonlats, dx)
+        .map_err( |e| op_failed!("failed to compute HRRR grid rotation: {e}"))?;
+
+    for &(ub, vb) in uv_bands {
+        for i in 0..angles.len() {
+            let (sin_a, cos_a) = angles[i];
+            (bands[ub][i], bands[vb][i]) = odin_hrrr::rotate_to_earth_relative( bands[ub][i], bands[vb][i], sin_a, cos_a);
+        }
+    }
+    Ok(())
+}
+
 /// create the wind field CSV file that is the basis for client side particle animation from the provided
-/// WGS84 huvw `ds` dataset using `bands` (1-based) and store it as `path`
-pub fn create_grid_csv (path: &PathBuf, ds: &Dataset, bands: &[usize])->Result<()> {
+/// WGS84 huvw `raster` using `bands` (1-based) and store it as `path`
+pub fn create_grid_csv (path: &PathBuf, raster: &Raster<f32>, bands: &[usize])->Result<()> {
     info!("creating grid CSV: {:?}", path);
-    write_huvw_csv_grid( ds, path, bands)?;
+    write_huvw_csv_grid( raster, path, bands)?;
     gzip_path( path)?; // this stores as "*.gz" so we can delete the uncompressed version
     remove_file( path)?;
     Ok(())
 }
 
 /// create the wind vector CSV file that is the basis for client side vector display from the provided
-/// WGS84 huvw `ds` dataset using `bands` (1-based) and store it as `path`
-pub fn create_vector_csv (path: &PathBuf, ds: &Dataset, bands: &[usize], mesh_res: f64)->Result<()> {
+/// WGS84 huvw `raster` using `bands` (1-based) and store it as `path`
+pub fn create_vector_csv (path: &PathBuf, raster: &Raster<f32>, bands: &[usize], mesh_res: f64)->Result<()> {
     info!("creating vector CSV: {:?}", path);
-    write_huvw_csv_cell_vectors( ds, path, mesh_res, bands)?;
+    write_huvw_csv_cell_vectors( raster, path, mesh_res, bands)?;
     gzip_path( path)?; // this stores as "*.gz" so we can delete the uncompressed version
     remove_file( path)?;
     Ok(())
 }
 
 /// create the GeoJSON contour file that is the basis for client side contour (polygon) rendering from the provided
-/// WGS84 huvw `ds` dataset using `bands` (1-based) and store it as `path`.
+/// WGS84 huvw `raster` using `band` (1-based) and store it as `path`.
 /// Contouring on the native wind grid creates angular outlines (straight segments per cell) and many small fragments,
 /// hence we up-sample before contouring (2x is sufficient - higher factors increase size without visible improvement)
-pub fn create_contour_json (path: &PathBuf, ds: &Dataset, band: usize)->Result<()> {
+pub fn create_contour_json (path: &PathBuf, raster: &Raster<f32>, band: usize)->Result<()> {
     info!("creating contour JSON: {:?}", path);
-    let (x_res, y_res) = get_resolution( ds)?;
-    let ds = warp_to_res_mem( ds, x_res / 2.0, y_res / 2.0, ResampleAlg::CubicSpline)?;
-    write_windspeed_contour( &ds, path, band)?;
+    let gt = raster.grid.geo_transform;
+    let crs = raster.grid.crs.clone().ok_or( op_failed!("no CRS for contour raster"))?;
+    let tgt = WarpTarget::new( crs).with_resolution( gt[1] / 2.0, gt[5] / 2.0).with_resampling( Resampling::CubicSpline);
+    let upsampled = warp_raster( raster, &tgt)?;
+    write_windspeed_contour( &upsampled, path, band)?;
     gzip_path( path)?;
     remove_file( path)?;
     Ok(())
 }
 
+/// the bands (1-based) of a huvw raster, the w band is optional
+fn huvw_bands<'a> (raster: &'a Raster<f32>, bands: &[usize])->Result<(&'a [f32], &'a [f32], &'a [f32], Option<&'a [f32]>)> {
+    if bands.len() < 3 { return Err( errors::OdinWindError::OpFailedError("not enough bands for huvw grid".into())) }
+    let band = |b: usize| raster.bands.get( b.wrapping_sub(1)).map( |v| v.as_slice()).ok_or( op_failed!("invalid huvw band {b}"));
+    Ok( (band( bands[0])?, band( bands[1])?, band( bands[2])?, if bands.len() > 3 { Some( band( bands[3])?) } else { None }) )
+}
+
 // this is saving huvw data as a CSV grid with the wind speed components for each grid position
 // it is used as input data for particle system animations
-pub fn write_huvw_csv_grid<P> (ds: &Dataset, path: P, bands: &[usize])->Result<()> where P: AsRef<Path> {
-    if bands.len() < 3 { return Err( errors::OdinWindError::OpFailedError("not enough bands for huvw grid".into())) }
-
-    let (cols,rows) = ds.raster_size();
-    let a = ds.geo_transform()?;
+pub fn write_huvw_csv_grid<P> (raster: &Raster<f32>, path: P, bands: &[usize])->Result<()> where P: AsRef<Path> {
+    let (h_band, u_band, v_band, w_band) = huvw_bands( raster, bands)?;
+    let (cols, rows) = (raster.width(), raster.height());
+    let a = raster.grid.geo_transform;
 
     let x0 = a[0];
     let cx = a[1];
     let y0 = a[3];
     let cy = a[5];
 
-    let h_band = ds.rasterband(bands[0])?;
-    let u_band = ds.rasterband(bands[1])?;
-    let v_band = ds.rasterband(bands[2])?;
-
     // the w band is optional (we might only have horizontal wind components in the input dataset)
-    let w_band = if bands.len() > 3 { Some(ds.rasterband(bands[3])?) } else { None };
-
-    let mut h_line: Vec<f32> = vec![0.0; cols];
-    let mut u_line: Vec<f32> = vec![0.0; cols];
-    let mut v_line: Vec<f32> = vec![0.0; cols];
     let mut w_line: Vec<f32> = vec![0.0; cols];
-
     w_line[0] = 0.1; // FIXME - something in the shaders breaks if there is only one w value
     // TODO - if we don't have a w_band (HRRR) we should approximate it from the terrain slope (in windspeed dir) for the 10m level
 
@@ -492,11 +583,9 @@ pub fn write_huvw_csv_grid<P> (ds: &Dataset, path: P, bands: &[usize])->Result<(
     write!( buf, "h, u, v, w, spd\n");
 
     for j in 0..rows {
-        read_row( &h_band, j as isize, h_line.as_mut_slice())?;
-        read_row( &u_band, j as isize, u_line.as_mut_slice())?;
-        read_row( &v_band, j as isize, v_line.as_mut_slice())?;
-
-        if let Some(w_band) = &w_band { read_row( w_band, j as isize, w_line.as_mut_slice())?; }
+        let row = j*cols .. (j+1)*cols;
+        let (h_line, u_line, v_line) = (&h_band[row.clone()], &u_band[row.clone()], &v_band[row.clone()]);
+        if let Some(w_band) = w_band { w_line.copy_from_slice( &w_band[row]); }
 
         for i in 0..cols {
             let h = h_line[i];
@@ -523,12 +612,11 @@ fn cell_scale_factor (spd: f64) ->f64 {
 }
 
 /// note that vector origins are in ECEF and the length is relative (to the cell size) for display purposes.
-/// Note also that the input dataset has to be a WGS84 grid and x- and y- resolution (cell size) should be the same
-pub fn write_huvw_csv_cell_vectors<P> (ds: &Dataset, path: P, mesh_res: f64, bands: &[usize])->Result<()> where P: AsRef<Path> {
-    if bands.len() < 3 { return Err( errors::OdinWindError::OpFailedError("not enough bands for huvw grid".into())) }
-
-    let (cols,rows) = ds.raster_size();
-    let a = ds.geo_transform()?;
+/// Note also that the input raster has to be a WGS84 grid and x- and y- resolution (cell size) should be the same
+pub fn write_huvw_csv_cell_vectors<P> (raster: &Raster<f32>, path: P, mesh_res: f64, bands: &[usize])->Result<()> where P: AsRef<Path> {
+    let (h_band, u_band, v_band, w_band) = huvw_bands( raster, bands)?;
+    let (cols, rows) = (raster.width(), raster.height());
+    let a = raster.grid.geo_transform;
 
     let x0 = a[0];
     let cx = a[1];
@@ -537,18 +625,6 @@ pub fn write_huvw_csv_cell_vectors<P> (ds: &Dataset, path: P, mesh_res: f64, ban
     let cx2 = cx / 2.0;
     let cy2 = cy / 2.0;
 
-    let h_band = ds.rasterband(bands[0])?;
-    let u_band = ds.rasterband(bands[1])?;
-    let v_band = ds.rasterband(bands[2])?;
-
-    // the w band is optional (we might only have horizontal wind components in the input dataset)
-    let w_band = if bands.len() > 3 { Some(ds.rasterband(bands[3])?) } else { None };
-
-    let mut h_line: Vec<f32> = vec![0.0; cols];
-    let mut u_line: Vec<f32> = vec![0.0; cols];
-    let mut v_line: Vec<f32> = vec![0.0; cols];
-    let mut w_line: Vec<f32> = vec![0.0; cols];
-
     let mut file = File::create(path)?;
     let mut buf = BufWriter::new( file);
 
@@ -556,19 +632,12 @@ pub fn write_huvw_csv_cell_vectors<P> (ds: &Dataset, path: P, mesh_res: f64, ban
     write!( buf, "x0, y0, z0, x1, y1, z1, spd\n");
 
     for j in 0..rows {
-        read_row( &h_band, j as isize, h_line.as_mut_slice())?;
-        read_row( &u_band, j as isize, u_line.as_mut_slice())?;
-        read_row( &v_band, j as isize, v_line.as_mut_slice())?;
-
-        if let Some(w_band) = &w_band {
-            read_row( w_band, j as isize, w_line.as_mut_slice())?;
-        }
-
         for i in 0..cols {
-            let h = h_line[i] as f64;  // TODO - does this include wind height or do we have to add it explicitly?
-            let u = u_line[i] as f64;
-            let v = v_line[i] as f64;
-            let w = w_line[i] as f64;
+            let k = j*cols + i;
+            let h = h_band[k] as f64;  // TODO - does this include wind height or do we have to add it explicitly?
+            let u = u_band[k] as f64;
+            let v = v_band[k] as f64;
+            let w = w_band.map( |w| w[k] as f64).unwrap_or(0.0);
 
             let spd = sqrt(u*u + v*v + w*w); // in m/s
 
@@ -577,7 +646,6 @@ pub fn write_huvw_csv_cell_vectors<P> (ds: &Dataset, path: P, mesh_res: f64, ban
             let lat_deg = y0 + (cy * j as f64) + cy2; // grid point latitude (degrees)
             let cp = Cartographic::from_degrees( lon_deg, lat_deg, h);
             let p: Cartesian3 = cp.into();
-
 
             // those angles are geodetic
             let alpha = atan2( v, u); // bearing
@@ -601,23 +669,11 @@ pub fn write_huvw_csv_cell_vectors<P> (ds: &Dataset, path: P, mesh_res: f64, ban
     Ok(())
 }
 
-pub fn write_windspeed_contour<P> (ds: &Dataset, path: P, band: usize) -> Result<()> where P: AsRef<Path> {
-    if ds.raster_count() < 5 { return Err( errors::OdinWindError::OpFailedError("invalid input data set".into())) }
-
-    let mut contourer = ContourBuilder::new( ds, path)?;
-
-    contourer
-        .set_band( band as i32)
-        .set_interval( 2.2352) // in m/sec, 5mph steps
-        .set_poly()  // one (Multi)Polygon per speed band [minSpeed,maxSpeed] - bands share edges, i.e. there are no gaps or overlaps
-        .set_attr_min_name("minSpeed")?
-        .set_attr_max_name("maxSpeed")?
-        //.set_attr_name("windSpeed")?
-        .set_quiet()
-        .exec()?;
-
-    // compress here
-
+/// write wind speed contour polygons of `band` (1-based) in 5mph steps (one (Multi)Polygon per speed range
+/// `[minSpeed,maxSpeed]`) to `path`
+pub fn write_windspeed_contour<P> (raster: &Raster<f32>, path: P, band: usize) -> Result<()> where P: AsRef<Path> {
+    if raster.n_bands() < 5 { return Err( errors::OdinWindError::OpFailedError("invalid input data set".into())) }
+    write_contour_polygons( raster, band, 2.2352, "minSpeed", "maxSpeed", path)?; // in m/sec, 5mph steps
     Ok(())
 }
 

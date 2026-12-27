@@ -17,18 +17,17 @@
 //! tests for the toa post processing (cumulative burn area polygons). The test raster is the (cropped) toa_wgs84.tif
 //! output of a 4h Woods-1 run with a single point ignition 1080 sec after base date
 
-use std::{fs::{File, remove_file}, io::BufReader, path::PathBuf};
+use std::{fs::File, io::BufReader};
 use serde_json::Value;
-use odin_gdal::{get_rasterband_as_vec, get_resolution, open_dataset};
-use odin_elmfire::toa::{contour_levels, count_burned_cells, prepare_toa_contour_ds, to_cumulative_poly_geo_json};
+use odin_build::TestDir;
+use odin_gdal::{Raster, read_raster};
+use odin_elmfire::toa::{contour_levels, count_burned_cells, prepare_toa_contour_raster, to_cumulative_poly_geo_json};
 
 const TOA_PATH: &str = "resources/woods-1_toa_wgs84.tif";
 const T_START: i64 = 1080;
 const N_HOURS: u32 = 4;
 
-fn tmp_path (name: &str)->PathBuf {
-    PathBuf::from( env!("CARGO_TARGET_TMPDIR")).join( name)
-}
+fn read_toa ()->Raster<f32> { read_raster( TOA_PATH, &[1]).unwrap() }
 
 /// planar (shoelace) area of a ring in deg²
 fn ring_area (ring: &Value)->f64 {
@@ -57,15 +56,14 @@ fn multi_polygon_area (coords: &Value)->(f64,usize) {
 
 /// create the polygons, check basic structure and return (level, area, n_holes) for each feature
 fn create_polygons (cell_threshold: usize, name: &str)->Vec<(f64,f64,usize)> {
-    let ds = open_dataset( TOA_PATH).unwrap();
-    let ds = prepare_toa_contour_ds( &ds, cell_threshold, N_HOURS).unwrap();
+    let ds = prepare_toa_contour_raster( &read_toa(), cell_threshold, N_HOURS).unwrap();
     let levels = contour_levels( T_START, N_HOURS);
 
-    let path = tmp_path( name);
+    let dir = TestDir::new( "elmfire_toa");
+    let path = dir.join( name);
     to_cumulative_poly_geo_json( &ds, &levels, &path).unwrap();
 
     let fc: Value = serde_json::from_reader( BufReader::new( File::open( &path).unwrap())).unwrap();
-    remove_file( &path).unwrap();
     assert_eq!( fc["type"], "FeatureCollection");
 
     let features = fc["features"].as_array().unwrap();
@@ -84,10 +82,10 @@ fn test_cumulative_polygons () {
     let polys = create_polygons( 0, "toa_poly.geojson"); // no up-sampling
 
     // reference: number of raster cells with toa <= level
-    let ds = open_dataset( TOA_PATH).unwrap();
-    let (x_res, y_res) = get_resolution( &ds).unwrap();
-    let cell_area = (x_res * y_res).abs();
-    let vs: Vec<f32> = get_rasterband_as_vec( &ds, 1).unwrap();
+    let ds = read_toa();
+    let gt = ds.grid.geo_transform;
+    let cell_area = (gt[1] * gt[5]).abs();
+    let vs = &ds.bands[0];
 
     let mut last_area = 0.0;
     for (level, area, n_holes) in &polys {
@@ -120,13 +118,13 @@ fn test_upsampled_polygons () {
 fn test_small_fire_threshold () {
     // the threshold applies to the number of burned cells, not the raster size (spot fires can spread a small number
     // of burned cells over a large area)
-    let ds = open_dataset( TOA_PATH).unwrap();
-    assert_eq!( ds.raster_size(), (100, 84));
-    assert_eq!( count_burned_cells( &ds).unwrap(), 2071);
+    let ds = read_toa();
+    assert_eq!( (ds.width(), ds.height()), (100, 84));
+    assert_eq!( count_burned_cells( &ds), 2071);
 
-    let ds_up = prepare_toa_contour_ds( &ds, 5000, N_HOURS).unwrap(); // 2071 < 5000 < 8400 raster cells
-    assert_eq!( ds_up.raster_size(), (200, 168));
+    let ds_up = prepare_toa_contour_raster( &ds, 5000, N_HOURS).unwrap(); // 2071 < 5000 < 8400 raster cells
+    assert_eq!( (ds_up.width(), ds_up.height()), (200, 168));
 
-    let ds_orig = prepare_toa_contour_ds( &ds, 2071, N_HOURS).unwrap();
-    assert_eq!( ds_orig.raster_size(), (100, 84));
+    let ds_orig = prepare_toa_contour_raster( &ds, 2071, N_HOURS).unwrap();
+    assert_eq!( (ds_orig.width(), ds_orig.height()), (100, 84));
 }

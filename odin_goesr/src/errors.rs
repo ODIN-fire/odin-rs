@@ -63,9 +63,6 @@ pub enum OdinGoesrError {
 
     #[error("ODIN GDAL error {0}")]
     OdinGdalError( #[from] odin_gdal::errors::OdinGdalError),
-
-    #[error("ODIN GDAL error {0}")]
-    GdalError( #[from] odin_gdal::errors::GdalError)
 }
 
 pub fn misc_error (msg: impl ToString)->OdinGoesrError {

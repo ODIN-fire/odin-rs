@@ -1,6 +1,6 @@
 [package]
 name = "odin_elmfire"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 build = "../build_resources.rs"
 
@@ -17,8 +17,6 @@ ron = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
-gdal = { workspace = true }
-wkt = { workspace = true }
 async-trait = { workspace = true }
 uom = { workspace = true }
 interp = { workspace = true }

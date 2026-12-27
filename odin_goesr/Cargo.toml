@@ -1,6 +1,6 @@
 [package]
 name = "odin_goesr"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 build = "../build_resources.rs"
@@ -21,7 +21,6 @@ odin_actor = { workspace = true }
 odin_common = { workspace = true, features = ["s3"] }
 odin_macro = { workspace = true }
 odin_gdal = { workspace = true }
-gdal-sys = { workspace = true }
 odin_server = { workspace = true }
 odin_cesium = { workspace = true }
 odin_dem = { workspace = true }
@@ -41,7 +40,6 @@ thiserror = { workspace = true }
 
 serde_with = { workspace = true }
 anyhow = { workspace = true }
-meshgridrs = "0.1.1"
 paste = { workspace = true }
 clap = { workspace = true }
 lazy_static = { workspace = true }

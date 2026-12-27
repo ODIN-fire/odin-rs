@@ -39,15 +39,10 @@
 //! Blending and smoothing are done in dBZ, with "no echo" being `levels[0] - NO_ECHO_OFFSET` (this determines how much
 //! smoothing shrinks the lowest band). Range folded cells are treated as missing data, i.e. other stations can fill in
 
-use std::{collections::{HashMap,HashSet}, path::{Path,PathBuf}, ptr::null_mut, sync::Arc, thread, time::{Duration, Instant}};
+use std::{collections::{HashMap,HashSet}, path::{Path,PathBuf}, sync::Arc, thread, time::{Duration, Instant}};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use gdal::{
-    Dataset, DriverManager, cpl::CslStringList, raster::Buffer, spatial_ref::SpatialRef,
-    vector::{Geometry, LayerAccess, LayerOptions, OGRFieldType}
-};
-use gdal_sys::OGRwkbGeometryType;
-use gdal::vector::geometry_type_flatten;
+use odin_gdal::{Crs, GeoGrid, contour::contour_polygons, read_raster};
 
 use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}};
 
@@ -170,11 +165,10 @@ pub struct StationGrid {
 impl StationGrid {
     /// read and reduce the product GeoTIFF of an entry
     pub fn from_entry (entry: &NexradEntry, station: &Station, target_res_m: f64, no_echo: f32)->Result<Self> {
-        let ds = Dataset::open( &entry.path)?;
-        let gt = ds.geo_transform()?;
-        let (width, height) = ds.raster_size();
-        let grid = ProductGrid { west: gt[0], north: gt[3], res_lon: gt[1], res_lat: -gt[5], width, height };
-        let codes = ds.rasterband(1)?.read_band_as::<u8>()?.into_shape_and_vec().1;
+        let mut raster = read_raster::<u8>( &entry.path, &[1])?;
+        let gt = raster.grid.geo_transform;
+        let grid = ProductGrid { west: gt[0], north: gt[3], res_lon: gt[1], res_lat: -gt[5], width: raster.grid.width, height: raster.grid.height };
+        let codes = raster.bands.swap_remove(0);
         Self::from_codes( station, entry.scan_time, &codes, &grid, target_res_m, no_echo)
     }
 
@@ -364,92 +358,29 @@ impl ContourBand {
     }
 }
 
-/// contour the mosaic into polygons for each band between `levels` (GDAL), simplify polygons and drop small ones
+/// contour the mosaic into polygons for each band between `levels`, simplify polygons and drop small ones
 pub fn contour (values: &[f32], grid: &ProductGrid, levels: &[f32], simplify_m: f64, min_area_km2: f64)->Result<Vec<ContourBand>> {
     if values.len() != grid.width * grid.height { return Err( op_failed!("grid size mismatch")) }
     if levels.is_empty() { return Ok( Vec::new()) }
 
-    let srs = SpatialRef::from_epsg( 4326)?;
-    let mem = DriverManager::get_driver_by_name("MEM")?;
-    let mut ds = mem.create_with_band_type::<f32,_>( "", grid.width, grid.height, 1)?;
-    ds.set_geo_transform( &grid.geotransform())?;
-    ds.set_spatial_ref( &srs)?;
-    let mut band = ds.rasterband(1)?;
-    band.write( (0,0), (grid.width, grid.height), &mut Buffer::new( (grid.width, grid.height), values.to_vec()))?;
-
-    let mut vds = mem.create_vector_only( "")?;
-    let mut layer = vds.create_layer( LayerOptions { name: "contour", srs: Some(&srs), ty: OGRwkbGeometryType::wkbMultiPolygon, options: None })?;
-    layer.create_defn_fields( &[ ("lo", OGRFieldType::OFTReal), ("hi", OGRFieldType::OFTReal) ])?;
-
-    // GDAL does not create the polygons above the highest level, hence we add one above the max value
-    let top = values.iter().cloned().filter( |v| !v.is_nan()).fold( f32::MIN, f32::max).max( *levels.last().unwrap()) + 1.0;
-    let level_list: Vec<String> = levels.iter().chain( std::iter::once( &top)).map( |l| l.to_string()).collect();
-    let mut opts = CslStringList::new();
-    opts.add_string( &format!("FIXED_LEVELS={}", level_list.join(",")))?;
-    opts.add_string( "POLYGONIZE=YES")?;
-    opts.add_string( "ELEV_FIELD_MIN=0")?;
-    opts.add_string( "ELEV_FIELD_MAX=1")?;
-
-    let err = unsafe { gdal_sys::GDALContourGenerateEx( band.c_rasterband(), layer.c_layer() as *mut _, opts.as_ptr(), None, null_mut()) };
-    if err != gdal_sys::CPLErr::CE_None { return Err( op_failed!("contour generation failed")) }
-
+    let geo_grid = GeoGrid::north_up( grid.west, grid.north, grid.res_lon, grid.res_lat, grid.width, grid.height, Crs::WGS84);
     let tolerance = simplify_m / METERS_PER_DEG_LAT;
     let cos_lat = (grid.north - grid.height as f64 * grid.res_lat / 2.0).to_radians().cos();
     let min_area_deg2 = min_area_km2 * 1e6 / (METERS_PER_DEG_LAT * METERS_PER_DEG_LAT * cos_lat);
-    let lowest = levels[0] - 1e-3;
-    let highest = *levels.last().unwrap();
+    let levels64: Vec<f64> = levels.iter().map( |l| *l as f64).collect();
 
-    let mut bands = Vec::new();
-    for f in layer.features() {
-        let lo = f.field_as_double(0)?.unwrap_or( f64::MIN) as f32;
-        if lo < lowest { continue } // the area below the lowest level (no echo)
-        let hi = f.field_as_double(1)?.map( |v| v as f32).filter( |v| *v <= highest + 1e-3 && *v > lo);
-        let Some(geom) = f.geometry() else { continue };
-
-        let geom = if tolerance > 0.0 { geom.simplify_preserve_topology( tolerance)? } else { geom.clone() };
-        let mut polygons = Vec::new();
-        collect_polygons( &geom, min_area_deg2, &mut polygons);
-        if !polygons.is_empty() {
-            bands.push( ContourBand { lo: snap_level( lo, levels), hi: hi.map( |v| snap_level( v, levels)), polygons });
-        }
-    }
-    bands.sort_by( |a,b| a.lo.total_cmp( &b.lo));
-    Ok(bands)
+    let bands = contour_polygons( values, &geo_grid, &levels64, tolerance, min_area_deg2)
+        .map_err( |e| op_failed!("contour generation failed: {e}"))?;
+    Ok( bands.into_iter().map( |b| ContourBand {
+        lo: snap_level( b.lo as f32, levels),
+        hi: b.hi.map( |v| snap_level( v as f32, levels)),
+        polygons: b.polygons
+    }).collect())
 }
 
-/// GDAL reports band limits as f64 - map back to our (f32) levels
+/// contour levels are passed to GDAL as f64 - map back to our (f32) levels
 fn snap_level (v: f32, levels: &[f32])->f32 {
     levels.iter().cloned().find( |l| (l - v).abs() < 1e-3).unwrap_or(v)
-}
-
-fn collect_polygons (geom: &Geometry, min_area_deg2: f64, polygons: &mut Vec<Vec<Vec<[f64;2]>>>) {
-    match geometry_type_flatten( geom.geometry_type()) {
-        OGRwkbGeometryType::wkbPolygon => {
-            let mut rings = Vec::new();
-            for i in 0..geom.geometry_count() {
-                let ring = geom.get_geometry(i);
-                let mut pts = Vec::new();
-                ring.get_points( &mut pts);
-                let ring: Vec<[f64;2]> = pts.iter().map( |p| [p.0, p.1]).collect();
-                if ring.len() < 4 || ring_area( &ring) < min_area_deg2 {
-                    if i == 0 { return } else { continue } // drop small polygon (outer ring) or hole
-                }
-                rings.push( ring);
-            }
-            if !rings.is_empty() { polygons.push( rings) }
-        }
-        OGRwkbGeometryType::wkbMultiPolygon | OGRwkbGeometryType::wkbGeometryCollection => {
-            for i in 0..geom.geometry_count() { collect_polygons( &geom.get_geometry(i), min_area_deg2, polygons) }
-        }
-        _ => {}
-    }
-}
-
-/// area of a closed ring in deg² (shoelace)
-fn ring_area (ring: &[[f64;2]])->f64 {
-    let mut a = 0.0;
-    for w in ring.windows(2) { a += w[0][0] * w[1][1] - w[1][0] * w[0][1] }
-    (a / 2.0).abs()
 }
 
 /// run `f(row, row_values)` on all rows of a row-major grid in parallel

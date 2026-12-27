@@ -14,43 +14,23 @@
  * limitations under the License.
  */
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use geo::{Distance, Geodesic, Point};
 use odin_common::{cartographic::earth_radius_at_geodetic_latitude, fs::EnvPathBuf, geo::GeoPoint, utm::geo_to_utm, BoundingBox};
-use odin_gdal::{Buffer, DriverManager, RasterCreationOptions, SpatialRef};
+use odin_build::TestDir;
+use odin_gdal::{Crs, GeoGrid, Raster, RasterFormat, WriteOptions, write_raster};
 use odin_dem::{get_res_dem, DemBlockCache, DemGrid, DemImgType, DemSRS, DemSource, RayQuery, ResampleAlg, DEFAULT_CURV_COEFF};
 
 const LON0: f64 = -122.0;
 const LAT0: f64 = 37.5;
 const M_PER_DEG: f64 = 111_320.0;
 
-/// a scratch dir that is removed when dropped
-struct TestDir(PathBuf);
-impl TestDir {
-    fn new (name: &str)->Self {
-        let path = std::env::temp_dir().join( format!("odin_dem_test_{name}_{}", std::process::id()));
-        std::fs::create_dir_all( &path).unwrap();
-        TestDir(path)
-    }
-}
-impl Drop for TestDir {
-    fn drop (&mut self) { let _ = std::fs::remove_dir_all( &self.0); }
-}
 
 /// create a tiled (128x128 blocks) geographic GeoTIFF of n x n pixels with pixel size `res` [deg] centered on
 /// (LON0,LAT0). Heights are computed from the approximate (east,north) offsets [m] of pixel centers
 fn create_dem (path: &Path, n: usize, res: f64, f: impl Fn(f64,f64)->f32) {
-    let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
-    let mut opts = RasterCreationOptions::new();
-    opts.add_name_value( "TILED", "YES").unwrap();
-    opts.add_name_value( "BLOCKXSIZE", "128").unwrap();
-    opts.add_name_value( "BLOCKYSIZE", "128").unwrap();
-
-    let mut ds = driver.create_with_band_type_with_options::<f32,_>( path, n, n, 1, &opts).unwrap();
     let x0 = LON0 - res * n as f64 / 2.0;
     let y0 = LAT0 + res * n as f64 / 2.0;
-    ds.set_geo_transform( &[x0, res, 0.0, y0, 0.0, -res]).unwrap();
-    ds.set_spatial_ref( &SpatialRef::from_epsg(4326).unwrap()).unwrap();
 
     let cos_lat = LAT0.to_radians().cos();
     let mut data = Vec::with_capacity( n*n);
@@ -61,9 +41,9 @@ fn create_dem (path: &Path, n: usize, res: f64, f: impl Fn(f64,f64)->f32) {
             data.push( f( (lon - LON0) * M_PER_DEG * cos_lat, (lat - LAT0) * M_PER_DEG));
         }
     }
-    let mut band = ds.rasterband(1).unwrap();
-    band.set_no_data_value( Some(-9999.0)).unwrap();
-    band.write( (0,0), (n,n), &mut Buffer::new( (n,n), data)).unwrap();
+    let grid = GeoGrid::north_up( x0, y0, res, res, n, n, Crs::Epsg(4326));
+    let raster = Raster::from_bands( grid, vec![data], Some(-9999.0)).unwrap();
+    write_raster( path, &raster, &WriteOptions::new( RasterFormat::GTiff).with_tiles(128)).unwrap();
 }
 
 fn origin ()->GeoPoint { GeoPoint::from_lon_lat_degrees( LON0, LAT0) }
@@ -71,7 +51,7 @@ fn origin ()->GeoPoint { GeoPoint::from_lon_lat_degrees( LON0, LAT0) }
 #[test]
 fn test_flat () {
     let td = TestDir::new("bc_flat");
-    let path = td.0.join("flat.tif");
+    let path = td.join("flat.tif");
     create_dem( &path, 1000, 0.001, |_,_| 0.0); // ~110km x 88km
     let mut dem = DemBlockCache::open( &path, 64).unwrap();
 
@@ -102,7 +82,7 @@ fn test_flat () {
 #[test]
 fn test_narrow_ridge () {
     let td = TestDir::new("bc_ridge");
-    let path = td.0.join("ridge.tif");
+    let path = td.join("ridge.tif");
     let res = 0.0001; // ~9m east-west
     let px_m = res * M_PER_DEG * LAT0.to_radians().cos();
     let ridge = 3000.0;
@@ -117,7 +97,7 @@ fn test_narrow_ridge () {
 #[test]
 fn test_lru_eviction () {
     let td = TestDir::new("bc_lru");
-    let path = td.0.join("hills.tif");
+    let path = td.join("hills.tif");
     create_dem( &path, 1000, 0.0005, |dx,dy| (150.0 * (1.0 + (dx/2500.0).sin() * (dy/3100.0).cos())) as f32);
 
     // rays from 400m above ground that travel across several blocks before they hit (or leave the DEM)
@@ -142,7 +122,7 @@ fn test_lru_eviction () {
 async fn test_dem_source_vs_grid () {
     // compare native (block cache) and UTM grid (warped at 30m) results on smooth hills
     let td = TestDir::new("bc_vs_grid");
-    let path = td.0.join("hills.tif");
+    let path = td.join("hills.tif");
     create_dem( &path, 1600, 0.0002, |dx,dy| (300.0 * (1.0 + (dx/2500.0).sin() * (dy/3100.0).cos())) as f32); // ~18m pixels
 
     let src = DemSource::File( EnvPathBuf( path.clone()));
@@ -152,7 +132,7 @@ async fn test_dem_source_vs_grid () {
     let o = geo_to_utm( &origin()).unwrap();
     let (x, y) = (o.easting.round(), o.northing.round());
     let bbox = BoundingBox::new( x - 13_000.0, y - 13_000.0, x + 13_000.0, y + 13_000.0);
-    let grid_path = td.0.join("grid.tif");
+    let grid_path = td.join("grid.tif");
     get_res_dem( &bbox, DemSRS::from_epsg( o.utm_zone.epsg()).unwrap(), 30.0, 30.0, ResampleAlg::Bilinear, DemImgType::TIF, &path, &grid_path).unwrap();
     let grid = DemGrid::from_file( &grid_path).unwrap();
 
@@ -174,7 +154,7 @@ async fn test_dem_source_vs_grid () {
 #[test]
 fn test_errors () {
     let td = TestDir::new("bc_errors");
-    let path = td.0.join("flat.tif");
+    let path = td.join("flat.tif");
     create_dem( &path, 200, 0.001, |_,_| 50.0);
     let mut dem = DemBlockCache::open( &path, 16).unwrap();
 

@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use odin_common::fs::EnvPathBuf;
-use odin_gdal::{gdal::raster::ResampleAlg, Buffer, Dataset};
+use odin_gdal::{RasterReader, Resampling};
 
 /// number of samples per tile row/column (tiles share edge samples)
 pub const TILE_SIZE: usize = 65;
@@ -326,11 +326,10 @@ fn bilinear (data: &[f32], w: usize, h: usize, u: f64, v: f64)->f32 {
 
 /// sample a single band dataset on a regular geographic grid of `n x n` points with spacing `d` (degrees), starting
 /// at (west,north). Returns row-major values (north to south), NaN for points outside of the dataset or NoData
-pub fn sample_dataset (ds: &Dataset, west: f64, north: f64, d: f64, n: usize)->Result<Vec<f32>> {
-    let gt = ds.geo_transform()?;
-    let (ds_w, ds_h) = ds.raster_size();
-    let band = ds.rasterband(1)?;
-    let nodata = band.no_data_value();
+pub fn sample_dataset (ds: &RasterReader, west: f64, north: f64, d: f64, n: usize)->Result<Vec<f32>> {
+    let gt = ds.grid().geo_transform;
+    let (ds_w, ds_h) = (ds.grid().width, ds.grid().height);
+    let nodata = ds.nodata(1);
     let mut result = vec![ f32::NAN; n*n];
 
     // continuous pixel coordinates of the sample grid
@@ -344,17 +343,16 @@ pub fn sample_dataset (ds: &Dataset, west: f64, north: f64, d: f64, n: usize)->R
     let x0 = (px_min - s).floor().max( 0.0) as isize;
     let x1 = (px_max + s).ceil().min( ds_w as f64) as isize;
     let y0 = (py_min - s).floor().max( 0.0) as isize;
-    let y1 = (py_max + s).ceil().min( ds_h as f64) as isize;
+    let y1 = (py_max + s).ceil().min( ds_h as f64) as isize; // isize: the window can be empty (no overlap)
     if x1 <= x0 || y1 <= y0 || px_max < -0.5 || px_min > ds_w as f64 + 0.5 || py_max < -0.5 || py_min > ds_h as f64 + 0.5 {
         return Ok( result) // no overlap
     }
     let (win_w, win_h) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let buf_w = ((win_w as f64 / s).round() as usize).clamp( 1, win_w);
     let buf_h = ((win_h as f64 / s).round() as usize).clamp( 1, win_h);
-    let alg = if buf_w < win_w || buf_h < win_h { ResampleAlg::Average } else { ResampleAlg::NearestNeighbour };
+    let alg = if buf_w < win_w || buf_h < win_h { Resampling::Average } else { Resampling::Nearest };
 
-    let buf: Buffer<f32> = band.read_as( (x0, y0), (win_w, win_h), (buf_w, buf_h), Some(alg))?;
-    let mut data = buf.into_shape_and_vec().1;
+    let mut data: Vec<f32> = ds.read_window_resampled( 1, x0 as usize, y0 as usize, win_w, win_h, buf_w, buf_h, alg)?;
     if let Some(nd) = nodata {
         let nd = nd as f32;
         for v in data.iter_mut() { if *v == nd || !v.is_finite() { *v = f32::NAN } }
@@ -387,19 +385,18 @@ impl GeoidGrid {
     /// load a geoid grid, subsampling to a grid spacing of at least `min_spacing` degrees (to save memory - the full
     /// 2.5' EGM2008 grid has 150MB, 5' is accurate to a few cm)
     pub fn load (path: &Path, min_spacing: f64)->Result<Self> {
-        let ds = Dataset::open( path).with_context( || format!("opening geoid grid {path:?}"))?;
-        let gt = ds.geo_transform()?;
-        let (w, h) = ds.raster_size();
+        let ds = RasterReader::open( path).with_context( || format!("opening geoid grid {path:?}"))?;
+        let gt = ds.grid().geo_transform;
+        let (w, h) = (ds.grid().width, ds.grid().height);
         if (gt[1] + gt[5]).abs() > 1e-9 || gt[2] != 0.0 || gt[4] != 0.0 { return Err( anyhow!("unsupported geoid grid {path:?}")) }
         let res = gt[1];
         let stride = ((min_spacing / res).round() as usize).max(1);
-        let band = ds.rasterband(1)?;
         let nx = (w + stride - 1) / stride;
         let ny = (h + stride - 1) / stride;
         let mut data = Vec::with_capacity( nx*ny);
         for j in (0..h).step_by( stride) {
-            let row: Buffer<f32> = band.read_as( (0, j as isize), (w, 1), (w, 1), None)?;
-            data.extend( row.data().iter().step_by( stride));
+            let row: Vec<f32> = ds.read_window( 1, 0, j, w, 1)?;
+            data.extend( row.iter().step_by( stride));
         }
         Ok( GeoidGrid{ data, nx, ny, lon0: gt[0] + res/2.0, lat0: gt[3] - res/2.0, d: res * stride as f64 })
     }
@@ -435,7 +432,7 @@ pub struct TerrainTiles {
 
     pub seed_level: Option<u32>,
 
-    datasets: Mutex<Vec<Dataset>>, // pool of open VRT datasets (Dataset is Send but not Sync)
+    datasets: Mutex<Vec<RasterReader>>, // pool of open VRT readers (RasterReader is Send but not Sync)
     geoid: OnceLock<Option<GeoidGrid>>,
 }
 
@@ -489,10 +486,10 @@ impl TerrainTiles {
         }).to_string()
     }
 
-    fn with_dataset<T> (&self, f: impl FnOnce(&Dataset)->Result<T>)->Result<T> {
+    fn with_dataset<T> (&self, f: impl FnOnce(&RasterReader)->Result<T>)->Result<T> {
         let ds = match self.datasets.lock().unwrap().pop() {
             Some(ds) => ds,
-            None => Dataset::open( &self.vrt_path).with_context( || format!("opening DEM {:?}", self.vrt_path))?
+            None => RasterReader::open( &self.vrt_path).with_context( || format!("opening DEM {:?}", self.vrt_path))?
         };
         let res = f( &ds);
         self.datasets.lock().unwrap().push( ds);

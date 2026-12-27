@@ -46,7 +46,7 @@ use odin_common::{
     geo::GeoPoint,
     utm::{UtmPoint, UtmZone, geo_to_utm, geo_to_utm_zone, utm_to_geo}
 };
-use odin_gdal::{Dataset, Buffer};
+use odin_gdal::{Crs, Raster, read_raster};
 use crate::{DemImgType, DemSRS, DemSource, ResampleAlg, Result, dem_cache_dir, errors::op_failed, get_res_dem_filename};
 
 /// GDAL default for the curvature coefficient (`1 - refraction`, with a standard refraction coefficient of 1/7).
@@ -177,31 +177,28 @@ impl DemGrid {
         Ok( DemGrid { data, width, height, x0, y0, dx, dy: dy.abs(), no_data, utm_zone } )
     }
 
-    /// read band 1 of a (north-up) UTM dataset into memory
-    pub fn from_dataset (ds: &Dataset)->Result<Self> {
-        let srs = ds.spatial_ref()?;
-        let epsg = srs.auth_code().map_err( |_| op_failed("DEM dataset has no EPSG code"))? as u32;
+    /// grid from band 1 of a (north-up) UTM raster
+    pub fn from_raster (raster: Raster<f32>)->Result<Self> {
+        let epsg = match &raster.grid.crs { Some(Crs::Epsg(epsg)) => *epsg, _ => return Err( op_failed("DEM dataset has no EPSG code")) };
         let utm_zone = match epsg {
             32601..=32660 => UtmZone { zone: epsg - 32600, band: 'N' },
             32701..=32760 => UtmZone { zone: epsg - 32700, band: 'M' },
             _ => return Err( op_failed( format!("DEM dataset is not in a UTM projection (EPSG {epsg})")))
         };
 
-        let gt = ds.geo_transform()?;
+        let gt = raster.grid.geo_transform;
         if gt[2] != 0.0 || gt[4] != 0.0 || gt[5] >= 0.0 { return Err( op_failed("DEM dataset is not north-up")) }
 
-        let band = ds.rasterband(1)?;
-        let (width, height) = ds.raster_size();
-        let no_data = band.no_data_value().map( |v| v as f32);
-        let buf: Buffer<f32> = band.read_as( (0,0), (width,height), (width,height), None)?;
-        let (_, data) = buf.into_shape_and_vec();
+        let (width, height) = (raster.grid.width, raster.grid.height);
+        let no_data = raster.nodata(0).map( |v| v as f32);
+        let mut raster = raster;
+        let data = raster.bands.swap_remove(0);
 
         DemGrid::new( data, width, height, gt[0], gt[3], gt[1], -gt[5], no_data, utm_zone)
     }
 
     pub fn from_file (path: impl AsRef<Path>)->Result<Self> {
-        let ds = Dataset::open( path.as_ref())?;
-        DemGrid::from_dataset( &ds)
+        DemGrid::from_raster( read_raster::<f32>( path, &[1])?)
     }
 
     /// get a DEM grid with resolution `res` \[m\] that covers `radius` \[m\] around `center` from the given `DemSource`.

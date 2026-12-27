@@ -187,25 +187,21 @@ pub fn wind_profile_levels ()->Vec<LevelId> {
 
 /// HRRR GRIB2 UGRD/VGRD components are grid-relative (aligned with the Lambert conformal x/y axes), i.e. they
 /// have to be rotated before they can be used as earth-relative (east/north) components.
-/// This returns `(sin a, cos a)` of the counter-clockwise angle `a` between the grid x-axis of the `grid_srs`
+/// This returns `(sin a, cos a)` of the counter-clockwise angle `a` between the grid x-axis of the `grid_crs`
 /// projection and true east, for each of the given `lonlats` (degrees). `dx` is a small step (in grid units)
 /// along the grid x-axis that is used to numerically determine the local grid orientation.
 /// Use [`rotate_to_earth_relative`] to apply the result.
-pub fn grid_rotation_at (grid_srs: &gdal::spatial_ref::SpatialRef, lonlats: &[(f64,f64)], dx: f64) -> Result<Vec<(f32,f32)>> {
-    use gdal::spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef};
+pub fn grid_rotation_at (grid_crs: &odin_gdal::Crs, lonlats: &[(f64,f64)], dx: f64) -> Result<Vec<(f32,f32)>> {
+    use odin_gdal::{Crs, CrsTransform};
 
-    let mut grid_srs = grid_srs.clone();
-    grid_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    let mut geo_srs = SpatialRef::from_epsg(4326).map_err(|e| op_failed(e))?;
-    geo_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    let to_grid = CoordTransform::new( &geo_srs, &grid_srs).map_err(|e| op_failed(e))?;
-    let to_geo = CoordTransform::new( &grid_srs, &geo_srs).map_err(|e| op_failed(e))?;
+    let to_grid = CrsTransform::new( &Crs::WGS84, grid_crs).map_err(|e| op_failed(e))?;
+    let to_geo = CrsTransform::new( grid_crs, &Crs::WGS84).map_err(|e| op_failed(e))?;
 
     let mut xs: Vec<f64> = lonlats.iter().map(|p| p.0).collect();
     let mut ys: Vec<f64> = lonlats.iter().map(|p| p.1).collect();
-    to_grid.transform_coords( &mut xs, &mut ys, &mut []).map_err(|e| op_failed(e))?;
+    to_grid.transform_points( &mut xs, &mut ys).map_err(|e| op_failed(e))?;
     for x in xs.iter_mut() { *x += dx }
-    to_geo.transform_coords( &mut xs, &mut ys, &mut []).map_err(|e| op_failed(e))?;
+    to_geo.transform_points( &mut xs, &mut ys).map_err(|e| op_failed(e))?;
 
     Ok( lonlats.iter().zip( xs.iter().zip( ys.iter())).map( |(&(lon0,lat0),(&lon1,&lat1))| {
         grid_rotation_angle( lon0, lat0, lon1, lat1)

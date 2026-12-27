@@ -16,35 +16,25 @@
 
 //! tests for drawing buffered (wide) lines into projected datasets
 
-use gdal::{Dataset, DriverManager, spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef}};
 use uom::si::{f64::Length, length::meter};
 use odin_common::{geo::{GeoEllipse, GeoPoint}, angle::{Angle360, Latitude, Longitude}};
-use odin_gdal::{get_rasterband_as_vec, draw::{draw_geo_line_string_buffer, fill_geo_line_string_buffer, geo_ellipse_coverage, geo_line_string_coverage}};
+use odin_gdal::{Crs, CrsTransform, GeoGrid, Raster, draw::{draw_geo_line_string_buffer, fill_geo_line_string_buffer, geo_ellipse_coverage, geo_line_string_coverage}};
 
 const N: usize = 40;       // raster size
 const RES: f64 = 30.0;     // cell size [m]
 const X0: f64 = 590000.0;  // UTM zone 10N origin (upper left)
 const Y0: f64 = 4110000.0;
 
-fn create_ds ()->Dataset {
-    let mut ds = DriverManager::get_driver_by_name("MEM").unwrap().create_with_band_type::<f32,_>( "", N, N, 1).unwrap();
-    ds.set_geo_transform( &[X0, RES, 0.0, Y0, 0.0, -RES]).unwrap();
-    ds.set_spatial_ref( &SpatialRef::from_epsg(32610).unwrap()).unwrap();
-    ds
-}
+fn grid ()->GeoGrid { GeoGrid::north_up( X0, Y0, RES, RES, N, N, Crs::Epsg(32610)) }
+
+fn create_ds ()->Raster<f32> { Raster::filled( grid(), 1, 0.0, None) }
 
 /// convert UTM points into geo points
 fn geo_points (utm: &[(f64,f64)])->Vec<GeoPoint> {
-    let mut src = SpatialRef::from_epsg(32610).unwrap();
-    src.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    let mut tgt = SpatialRef::from_epsg(4326).unwrap();
-    tgt.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    let ct = CoordTransform::new( &src, &tgt).unwrap();
-
+    let ct = CrsTransform::new( &Crs::Epsg(32610), &Crs::Epsg(4326)).unwrap();
     utm.iter().map( |(x,y)| {
-        let (mut xs, mut ys) = ([*x], [*y]);
-        ct.transform_coords( &mut xs, &mut ys, &mut []).unwrap();
-        GeoPoint::from_lon_lat_degrees( xs[0], ys[0])
+        let (lon, lat) = ct.transform_point( *x, *y).unwrap();
+        GeoPoint::from_lon_lat_degrees( lon, lat)
     }).collect()
 }
 
@@ -53,7 +43,7 @@ fn cell_center (col: usize, row: usize)->(f64,f64) {
     (X0 + (col as f64 + 0.5) * RES, Y0 - (row as f64 + 0.5) * RES)
 }
 
-fn values (ds: &Dataset)->Vec<f32> { get_rasterband_as_vec( ds, 1).unwrap() }
+fn values (ds: &Raster<f32>)->Vec<f32> { ds.bands[0].clone() }
 
 #[test]
 fn test_gap_free_diagonal () {
@@ -87,7 +77,7 @@ fn test_fill_center_inside () {
 
 #[test]
 fn test_coverage () {
-    let ds = create_ds();
+    let ds = grid();
 
     // a 15m wide horizontal line through the cell centers of row 10 covers half of each cell in that row
     let ps = geo_points( &[cell_center(5,10), cell_center(30,10)]);
@@ -107,7 +97,7 @@ fn test_coverage () {
 
 #[test]
 fn test_ellipse_coverage () {
-    let ds = create_ds();
+    let ds = grid();
 
     // 120m x 40m ellipse centered in cell (20,20), major axis pointing east
     let c = geo_points( &[cell_center(20,20)])[0];

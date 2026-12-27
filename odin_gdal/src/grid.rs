@@ -260,28 +260,7 @@ pub fn create_grid_ds_from_scatter<T:GdalType + NumericType, P: AsRef<Path>> (
 
         let mut band_no = 1;
         for i in 0..xy_values.len() {
-            let mut grid_data:Vec<T> = Vec::with_capacity(x_size*y_size);
-
-            let d = &xy_values[i];
-            let result = gdal_sys::GDALGridCreate(
-                alg.algorithm_type(),
-                alg.as_ptr(),
-                x_coords.len() as c_uint,
-                x_coords.as_ptr() as *const c_double,
-                y_coords.as_ptr() as *const c_double,
-                d.as_ptr() as *const c_double,
-                x_min, x_max, y_min, y_max,
-                x_size as c_uint, y_size as c_uint,
-                T::gdal_ordinal(),
-                grid_data.as_mut_ptr() as *mut c_void,
-                None,
-                ptr::null_mut(),
-            );
-
-            if result != gdal_sys::CPLErr::CE_None {
-                return Err(last_gdal_error());
-            }
-            grid_data.set_len( x_size*y_size);
+            let grid_data: Vec<T> = grid_create( alg, x_coords, y_coords, &xy_values[i], x_min, x_max, y_min, y_max, x_size, y_size)?;
 
             let mut band = ds.rasterband(band_no)?;
             let mut buf = Buffer::new((x_size,y_size), grid_data);
@@ -303,6 +282,47 @@ pub fn create_grid_ds_from_scatter<T:GdalType + NumericType, P: AsRef<Path>> (
         ds.flush_cache();
         Ok(ds)
     }
+}
+
+/// run the GDAL grid algorithm for one set of scattered values
+fn grid_create<T: GdalType> (alg: &GdalGridAlgorithmOptions, x_coords: &[f64], y_coords: &[f64], values: &[f64],
+                             x_min: f64, x_max: f64, y_min: f64, y_max: f64, x_size: usize, y_size: usize)->Result<Vec<T>> {
+    let mut grid_data: Vec<T> = Vec::with_capacity( x_size*y_size);
+    unsafe {
+        let result = gdal_sys::GDALGridCreate(
+            alg.algorithm_type(),
+            alg.as_ptr(),
+            x_coords.len() as c_uint,
+            x_coords.as_ptr() as *const c_double,
+            y_coords.as_ptr() as *const c_double,
+            values.as_ptr() as *const c_double,
+            x_min, x_max, y_min, y_max,
+            x_size as c_uint, y_size as c_uint,
+            T::gdal_ordinal(),
+            grid_data.as_mut_ptr() as *mut c_void,
+            None,
+            ptr::null_mut(),
+        );
+        if result != gdal_sys::CPLErr::CE_None { return Err( last_gdal_error()) }
+        grid_data.set_len( x_size*y_size);
+    }
+    Ok( grid_data )
+}
+
+/// interpolate scattered point values onto the cells of a north-up `grid`. All value sets (one per result band) use
+/// the same `x_coords`,`y_coords` point positions (in `grid` CRS units). Bands get the nodata value of `alg`
+pub fn grid_scatter<T: crate::Pixel> (grid: &crate::GeoGrid, x_coords: &[f64], y_coords: &[f64], values: &[Vec<f64>],
+                                      alg: &GdalGridAlgorithmOptions)->Result<crate::Raster<T>> {
+    if !grid.is_north_up() { return Err( misc_error( "scatter gridding requires a north-up grid".into())) }
+    if x_coords.len() != y_coords.len() { return Err( misc_error( "x and y coordinates do not have same length".into())) }
+    if let Some(v) = values.iter().find( |v| v.len() != x_coords.len()) {
+        return Err( misc_error( format!("{} values for {} x,y coordinates", v.len(), x_coords.len())))
+    }
+    let (x_min, y_min, x_max, y_max) = grid.bounds();
+    let bands = values.iter()
+        .map( |v| grid_create::<T>( alg, x_coords, y_coords, v, x_min, x_max, y_min, y_max, grid.width, grid.height))
+        .collect::<Result<Vec<_>>>()?;
+    crate::Raster::from_bands( grid.clone(), bands, Some( alg.nodata_value_f64()))
 }
 
 /// create a ds with bands that are initialized with the given const values

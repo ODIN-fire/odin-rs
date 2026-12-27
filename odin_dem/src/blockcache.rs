@@ -31,7 +31,7 @@
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{LazyLock, Mutex}};
 use geo::{Destination, Geodesic, Point};
 use odin_common::geo::GeoPoint;
-use odin_gdal::{Dataset, Buffer, RasterBand};
+use odin_gdal::RasterReader;
 use crate::{
     Result, errors::op_failed,
     raycast::{RayHit, RayQuery, NO_DATA_HEIGHT, march, ray_height_fn}
@@ -55,7 +55,7 @@ struct Block {
 
 /// a lazily loaded block cache for a north-up geographic DEM dataset
 pub struct DemBlockCache {
-    ds: Dataset,
+    reader: RasterReader,
     width: usize,          // raster size in pixels
     height: usize,
     x0: f64,               // west edge [deg]
@@ -77,24 +77,24 @@ pub struct DemBlockCache {
 impl DemBlockCache {
     pub fn open (path: impl AsRef<Path>, max_blocks: usize)->Result<Self> {
         let path = path.as_ref();
-        let ds = Dataset::open( path)?;
-        let srs = ds.spatial_ref()?;
-        if !srs.is_geographic() { return Err( op_failed( format!("DEM {path:?} does not use a geographic SRS"))) }
+        let reader = RasterReader::open( path)?;
+        let is_geographic = match &reader.grid().crs { Some(crs) => crs.is_geographic()?, None => false };
+        if !is_geographic { return Err( op_failed( format!("DEM {path:?} does not use a geographic SRS"))) }
 
-        let gt = ds.geo_transform()?;
+        let gt = reader.grid().geo_transform;
         if gt[2] != 0.0 || gt[4] != 0.0 || gt[5] >= 0.0 { return Err( op_failed( format!("DEM {path:?} is not north-up"))) }
 
-        let (width, height) = ds.raster_size();
+        let (width, height) = (reader.grid().width, reader.grid().height);
         if width < 2 || height < 2 { return Err( op_failed( format!("DEM {path:?} is too small"))) }
 
-        let band = ds.rasterband(1)?;
-        let (bw, bh) = band.block_size();
+        let band = reader.band_info(1).ok_or_else( || op_failed( format!("DEM {path:?} has no bands")))?;
+        let (bw, bh) = band.block_size;
         // datasets that are stored in rows (strips) have too small blocks - we read at least 256 rows/columns
         let (bw, bh) = (bw.clamp( 64, 512), bh.clamp( 64, 512));
-        let no_data = band.no_data_value();
+        let no_data = band.nodata;
 
         Ok( DemBlockCache {
-            ds, width, height, x0: gt[0], y0: gt[3], dx: gt[1], dy: -gt[5], bw, bh, no_data,
+            reader, width, height, x0: gt[0], y0: gt[3], dx: gt[1], dy: -gt[5], bw, bh, no_data,
             blocks: Vec::new(), index: HashMap::new(), last: None, max_blocks: max_blocks.max(4), clock: 0, n_loaded: 0
         })
     }
@@ -162,9 +162,7 @@ impl DemBlockCache {
         let w = self.bw.min( self.width - x);
         let h = self.bh.min( self.height - y);
 
-        let band = self.ds.rasterband(1)?;
-        let buf: Buffer<f32> = band.read_as( (x as isize, y as isize), (w,h), (w,h), None)?;
-        let (_, data) = buf.into_shape_and_vec();
+        let data = self.reader.read_window::<f32>( 1, x, y, w, h)?;
 
         let block = Block { key, data, width: w, last_use: self.clock };
         self.n_loaded += 1;

@@ -13,9 +13,9 @@
  */
 
 use std::path::Path;
-use gdal::{Dataset, spatial_ref::SpatialRef};
+use gdal::{Dataset, raster::GdalDataType, spatial_ref::SpatialRef};
 use odin_common::define_cli;
-use odin_gdal::{GdalDataType, get_driver_name_for_filename, to_csl_string_list, warp::{MetaEntry, ResampleAlg, SimpleWarpBuilder}};
+use odin_gdal::{get_driver_name_for_filename, to_csl_string_list, warp::{MetaEntry, ResampleAlg, SimpleWarpBuilder}};
 use anyhow::{Result, anyhow};
 
 define_cli! { ARGS [about="simple GDAL warper"] =

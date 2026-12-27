@@ -44,7 +44,7 @@ fn main ()->Result<()> {
     let mut opts = EncodeOptions { compress: ARGS.compress.clone(), ..EncodeOptions::default() };
     if let Some(levels) = &ARGS.ovr_levels {
         opts.ovr_levels = if levels == "none" { Vec::new() } else {
-            levels.split(',').map( |l| l.trim().parse::<i32>()).collect::<std::result::Result<_,_>>().map_err( |e| anyhow!("invalid overview levels: {e}"))?
+            levels.split(',').map( |l| l.trim().parse::<usize>()).collect::<std::result::Result<_,_>>().map_err( |e| anyhow!("invalid overview levels: {e}"))?
         };
     }
 

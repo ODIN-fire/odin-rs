@@ -63,13 +63,12 @@ fn test_read_wind_profile() -> Result<()> {
 /// (n = sin(38.5°), lon0 = -97.5°), i.e. ~15° in California and 0° along the central meridian
 #[test]
 fn test_grid_rotation() -> Result<()> {
-    use gdal::Dataset;
     use odin_hrrr::{grid_rotation_at, rotate_to_earth_relative};
 
-    let ds = Dataset::open("resources/hrrr-wind-profile.grib2").unwrap();
-    let srs = ds.spatial_ref().unwrap();
+    let info = odin_gdal::read_raster_info("resources/hrrr-wind-profile.grib2").unwrap();
+    let crs = info.grid.crs.expect("no CRS in HRRR GRIB file");
     let lonlats = [(-122.0, 37.5), (-97.5, 38.5), (-75.0, 40.0)];
-    let angles = grid_rotation_at(&srs, &lonlats, 300.0)?;
+    let angles = grid_rotation_at(&crs, &lonlats, 300.0)?;
 
     let n = 38.5f64.to_radians().sin();
     for (&(lon, lat), &(sin_a, cos_a)) in lonlats.iter().zip(angles.iter()) {

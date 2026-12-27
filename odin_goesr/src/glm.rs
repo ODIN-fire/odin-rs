@@ -43,16 +43,7 @@ use odin_common::{
     fname::FilenameBuilder,
     s3::{S3Client, create_s3_client, get_s3_object_bytes, list_s3_objects}
 };
-use odin_gdal::{
-    self,
-    gdal::{
-        cpl::CslStringList,
-        raster::{Buffer, Group, MDArray, RasterCreationOptions},
-        vsi::{create_mem_file, unlink_mem_file},
-        Dataset, DatasetOptions, DriverManager, GdalOpenFlags,
-        spatial_ref::SpatialRef
-    }
-};
+use odin_gdal::{Crs, GeoGrid, NcFile, Pixel, Raster, WriteOptions, write_raster};
 
 use crate::{Result, misc_error, parse_goesr_dtg};
 
@@ -156,38 +147,32 @@ impl GlmData {
 /// read a GLM-L2-LCFA NetCDF file
 pub fn read_glm_file (path: impl AsRef<Path>)->Result<GlmData> {
     let path = path.as_ref();
-    let opts = DatasetOptions { open_flags: GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER, ..Default::default() };
-    let ds = Dataset::open_ex( path, opts)?;
-    let root = ds.root_group()?;
-    read_glm_group( &root).map_err(|e| misc_error( format!("failed to read GLM file {path:?}: {e}")))
+    let nc = NcFile::open( path)?;
+    read_glm_nc( &nc).map_err(|e| misc_error( format!("failed to read GLM file {path:?}: {e}")))
 }
 
-/// read GLM-L2-LCFA NetCDF data from memory (e.g. as retrieved from S3). The `name` is only used to create a unique
-/// GDAL memory file name and should be the S3 object (file) name
+/// read GLM-L2-LCFA NetCDF data from memory (e.g. as retrieved from S3). The `name` is only used for diagnostics and
+/// should be the S3 object (file) name
 pub fn read_glm_bytes (name: &str, data: Vec<u8>)->Result<GlmData> {
-    odin_gdal::silence_hdf5_current_thread(); // TODO - remove hack when GDAL NetCDF driver is updated
-    let mem_path = format!("/vsimem/{name}");
-    create_mem_file( &mem_path, data)?;
-    let res = read_glm_file( &mem_path);
-    let _ = unlink_mem_file( &mem_path);
-    res
+    let nc = NcFile::from_bytes( name, data)?;
+    read_glm_nc( &nc).map_err(|e| misc_error( format!("failed to read GLM data {name}: {e}")))
 }
 
-fn read_glm_group (root: &Group)->Result<GlmData> {
-    let platform = root.attribute("platform_ID")?.read_as_string();
-    let start = parse_dtg( &root.attribute("time_coverage_start")?.read_as_string())?;
-    let end = parse_dtg( &root.attribute("time_coverage_end")?.read_as_string())?;
-    let sub_lon = read_scalar( root, "nominal_satellite_subpoint_lon")?;
+fn read_glm_nc (nc: &NcFile)->Result<GlmData> {
+    let platform = nc.attribute_string("platform_ID")?;
+    let start = parse_dtg( &nc.attribute_string("time_coverage_start")?)?;
+    let end = parse_dtg( &nc.attribute_string("time_coverage_end")?)?;
+    let sub_lon = nc.read_scalar_scaled( "nominal_satellite_subpoint_lon")?;
 
     //--- flashes
-    let flash_id: Vec<u16> = read_raw( root, "flash_id")?;
-    let flash_lat: Vec<f32> = read_raw( root, "flash_lat")?;
-    let flash_lon: Vec<f32> = read_raw( root, "flash_lon")?;
-    let flash_area = read_scaled( root, "flash_area")?;
-    let flash_energy = read_scaled( root, "flash_energy")?;
-    let flash_quality: Vec<u16> = read_raw( root, "flash_quality_flag")?;
-    let (t_first, base) = read_time_offsets( root, "flash_time_offset_of_first_event")?;
-    let (t_last, _) = read_time_offsets( root, "flash_time_offset_of_last_event")?;
+    let flash_id: Vec<u16> = read_raw( nc, "flash_id")?;
+    let flash_lat: Vec<f32> = read_raw( nc, "flash_lat")?;
+    let flash_lon: Vec<f32> = read_raw( nc, "flash_lon")?;
+    let flash_area = nc.read_var_scaled( "flash_area")?;
+    let flash_energy = nc.read_var_scaled( "flash_energy")?;
+    let flash_quality: Vec<u16> = read_raw( nc, "flash_quality_flag")?;
+    let (t_first, base) = read_time_offsets( nc, "flash_time_offset_of_first_event")?;
+    let (t_last, _) = read_time_offsets( nc, "flash_time_offset_of_last_event")?;
 
     let n_flashes = flash_id.len();
     let mut flashes = Vec::with_capacity( n_flashes);
@@ -207,8 +192,8 @@ fn read_glm_group (root: &Group)->Result<GlmData> {
     }
 
     //--- groups (only needed to map events to flashes)
-    let group_id: Vec<u32> = read_raw( root, "group_id")?;
-    let group_parent: Vec<u16> = read_raw( root, "group_parent_flash_id")?;
+    let group_id: Vec<u32> = read_raw( nc, "group_id")?;
+    let group_parent: Vec<u16> = read_raw( nc, "group_parent_flash_id")?;
     let n_groups = group_id.len();
     let mut group_map: HashMap<u32,u32> = HashMap::with_capacity( n_groups);
     for i in 0..n_groups {
@@ -218,9 +203,9 @@ fn read_glm_group (root: &Group)->Result<GlmData> {
     }
 
     //--- events
-    let event_lat = read_scaled( root, "event_lat")?;
-    let event_lon = read_scaled( root, "event_lon")?;
-    let event_parent: Vec<u32> = read_raw( root, "event_parent_group_id")?;
+    let event_lat = nc.read_var_scaled( "event_lat")?;
+    let event_lon = nc.read_var_scaled( "event_lon")?;
+    let event_parent: Vec<u32> = read_raw( nc, "event_parent_group_id")?;
     let n_events = event_lat.len();
     let mut events = GlmEvents {
         lat: Vec::with_capacity( n_events), lon: Vec::with_capacity( n_events), flash_idx: Vec::with_capacity( n_events)
@@ -236,49 +221,17 @@ fn read_glm_group (root: &Group)->Result<GlmData> {
     Ok( GlmData { platform, start, end, sub_lon, flashes, events, n_groups } )
 }
 
-fn open_array<'a> (root: &'a Group, name: &str)->Result<MDArray<'a>> {
-    Ok( root.open_md_array( name, CslStringList::new())? )
-}
-
-/// read the raw (unscaled) values of a 1-dim array. Note that GDAL already handles `_Unsigned`
-fn read_raw<T: Copy + odin_gdal::gdal::raster::GdalType> (root: &Group, name: &str)->Result<Vec<T>> {
-    let a = open_array( root, name)?;
-    let n = a.num_elements() as usize;
-    if n == 0 { return Ok( Vec::new()) }
-    Ok( a.read_as::<T>( vec![0], vec![n])? )
-}
-
-fn scale_offset (a: &MDArray)->(f64,f64) {
-    let scale = a.attribute("scale_factor").map( |a| a.read_as_f64()).unwrap_or(1.0);
-    let offset = a.attribute("add_offset").map( |a| a.read_as_f64()).unwrap_or(0.0);
-    (scale, offset)
-}
-
-/// read the physical values of a 1-dim array (with `scale_factor` and `add_offset` applied)
-fn read_scaled (root: &Group, name: &str)->Result<Vec<f64>> {
-    let a = open_array( root, name)?;
-    let n = a.num_elements() as usize;
-    if n == 0 { return Ok( Vec::new()) }
-    let (scale, offset) = scale_offset( &a);
-    let mut v: Vec<f64> = a.read_as::<f64>( vec![0], vec![n])?;
-    for x in v.iter_mut() { *x = *x * scale + offset; }
-    Ok(v)
-}
-
-fn read_scalar (root: &Group, name: &str)->Result<f64> {
-    let a = open_array( root, name)?;
-    let (scale, offset) = scale_offset( &a);
-    let v: Vec<f64> = a.read_as::<f64>( vec![], vec![])?;
-    v.first().map( |x| x * scale + offset).ok_or_else( || misc_error( format!("no value for {name}")))
+/// read the raw (unscaled) values of a variable. Note that GDAL already handles `_Unsigned`
+fn read_raw<T: Pixel> (nc: &NcFile, name: &str)->Result<Vec<T>> {
+    Ok( nc.read_var::<T>( name)? )
 }
 
 /// read time offsets [sec] together with their base time (which is encoded in the CF `units` attribute, e.g.
 /// "seconds since 2026-08-21 19:00:40.000")
-fn read_time_offsets (root: &Group, name: &str)->Result<(Vec<f64>,DateTime<Utc>)> {
-    let a = open_array( root, name)?;
-    let units = a.attribute("units")?.read_as_string();
+fn read_time_offsets (nc: &NcFile, name: &str)->Result<(Vec<f64>,DateTime<Utc>)> {
+    let units = nc.var_attribute_string( name, "units")?;
     let base = parse_cf_time_base( &units)?;
-    Ok( (read_scaled( root, name)?, base) )
+    Ok( (nc.read_var_scaled( name)?, base) )
 }
 
 pub fn parse_cf_time_base (units: &str)->Result<DateTime<Utc>> {
@@ -436,15 +389,9 @@ impl FedGrid {
 
     /// save as single band UInt16 GeoTIFF (EPSG:4326), e.g. for visual inspection with GIS tools
     pub fn save_as_geotiff (&self, path: impl AsRef<Path>)->Result<()> {
-        let driver = DriverManager::get_driver_by_name( "GTiff")?;
-        let mut ds = driver.create_with_band_type::<u16,_>( path.as_ref(), self.width, self.height, 1)?;
-        ds.set_geo_transform( &self.geo_transform())?;
-        ds.set_spatial_ref( &SpatialRef::from_epsg( 4326)?)?;
-        let mut band = ds.rasterband(1)?;
-        band.set_no_data_value( Some(0.0))?;
-        let mut buf = Buffer::new( (self.width, self.height), self.counts.clone());
-        band.write( (0,0), (self.width, self.height), &mut buf)?;
-        Ok(())
+        let grid = GeoGrid::new( self.width, self.height, self.geo_transform(), Some(Crs::WGS84));
+        let raster = Raster::from_values( grid, self.counts.clone(), Some(0.0))?;
+        Ok( write_raster( path, &raster, &WriteOptions::gtiff())? )
     }
 
     /// the counts clipped to 255 (row 0 is north), e.g. to create 8bit greyscale images
@@ -573,20 +520,9 @@ fn gaussian_kernel (sigma: f64)->Vec<f32> {
 
 /// save 8bit greyscale cell values (row 0 is north) as PNG
 pub fn save_u8_png (path: impl AsRef<Path>, width: usize, height: usize, data: Vec<u8>)->Result<()> {
-    let path = path.as_ref();
-    let mem = DriverManager::get_driver_by_name( "MEM")?;
-    let mut ds = mem.create_with_band_type::<u8,_>( "", width, height, 1)?;
-    let mut band = ds.rasterband(1)?;
-    let mut buf = Buffer::new( (width, height), data);
-    band.write( (0,0), (width, height), &mut buf)?;
-
-    // write to a temp file first so that clients never see partial images
-    let tmp_path = path.with_extension("tmp");
-    let png = DriverManager::get_driver_by_name( "PNG")?;
-    ds.create_copy( &png, &tmp_path, &RasterCreationOptions::from_iter( ["ZLEVEL=6"]))?;
-    std::fs::rename( &tmp_path, path)?;
-    let _ = std::fs::remove_file( tmp_path.with_extension("tmp.aux.xml")); // GDAL PAM side car (if any)
-    Ok(())
+    let grid = GeoGrid::new( width, height, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], None); // plain image
+    let raster = Raster::from_values( grid, data, None)?;
+    Ok( write_raster( path, &raster, &WriteOptions::new( odin_gdal::RasterFormat::Png))? ) // written atomically
 }
 
 /* #endregion flash extent density */

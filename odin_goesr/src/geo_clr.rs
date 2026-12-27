@@ -42,7 +42,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
 use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}, s3::{S3Client, S3Object, create_s3_client, download_s3_object, list_s3_objects}};
-use odin_gdal::{GdalType, gdal::{Dataset, DriverManager, raster::{Buffer, RasterCreationOptions}, spatial_ref::SpatialRef}, wms_srv::WmsConfig};
+use odin_gdal::{ColorInterp, Compression, Crs, GeoGrid, RasterReader, RasterWriter, Resampling, WriteOptions, wms_srv::WmsConfig};
 
 use crate::{Result, misc_error, parse_goesr_dtg, geo::GoesrProjection};
 
@@ -386,33 +386,27 @@ impl BandGrid {
 const EQ_RADIUS: f64 = 6378137.0;
 const POL_RADIUS: f64 = 6356752.31414;
 
-/// open a netCDF variable as GDAL dataset (without GDAL warnings about the fixed grid axis units)
-fn open_nc_var (path: &Path, var: &str)->Result<Dataset> {
-    Ok( odin_gdal::quiet_nc_dataset( path, var)? )
-}
-
-/// read a CMI variable of a CMIP or MCMIP file
-fn read_band (path: &Path, var: &str, band: u8)->Result<(BandGrid,GoesrProjection,String)> {
-    let ds = open_nc_var( path, var)?;
-    let proj = GoesrProjection::from_dataset( &ds)?;
-    let srs = ds.spatial_ref()?.to_wkt()?;
-    let gt = ds.geo_transform()?;
+/// read a CMI variable of a CMIP or MCMIP file (opened without GDAL warnings about the fixed grid axis units)
+fn read_band (path: &Path, var: &str, band: u8)->Result<(BandGrid,GoesrProjection,Crs)> {
+    let reader = RasterReader::open_nc_var( path, var)?;
+    let proj = GoesrProjection::from_metadata( reader.metadata())?;
+    let crs = reader.grid().crs.clone().ok_or_else( || misc_error( format!("no fixed grid CRS in {path:?}:{var}")))?;
+    let gt = reader.grid().geo_transform;
     let pph = proj.sat_distance() - EQ_RADIUS; // GDAL fixed grid coordinates are scan angles * perspective point height
 
-    let rb = ds.rasterband(1)?;
-    let (width, height) = rb.size();
-    let scale = rb.scale().unwrap_or(1.0) as f32;
-    let offset = rb.offset().unwrap_or(0.0) as f32;
-    let nodata = rb.no_data_value().map( |v| v as u16).unwrap_or( u16::MAX);
-    let buf: Buffer<u16> = rb.read_as( (0,0), (width, height), (width, height), None)?;
-    let (_, data) = buf.into_shape_and_vec();
+    let (width, height) = (reader.grid().width, reader.grid().height);
+    let bi = reader.band_info(1).cloned().unwrap_or_default();
+    let scale = bi.scale.unwrap_or(1.0) as f32;
+    let offset = bi.offset.unwrap_or(0.0) as f32;
+    let nodata = bi.nodata.map( |v| v as u16).unwrap_or( u16::MAX);
+    let data = reader.read_window::<u16>( 1, 0, 0, width, height)?;
 
     let grid = BandGrid {
         band, width, height, scale, offset, nodata, data,
         x0: (gt[0] + 0.5 * gt[1]) / pph, dx: gt[1] / pph,
         y0: (gt[3] + 0.5 * gt[5]) / pph, dy: gt[5] / pph,
     };
-    Ok( (grid, proj, srs) )
+    Ok( (grid, proj, crs) )
 }
 
 /// the bands of a scan that are needed for GeoColor
@@ -420,7 +414,7 @@ pub struct GeoClrScene {
     pub sat_id: u32,
     pub start: DateTime<Utc>,
     pub proj: GoesrProjection,
-    pub srs_wkt: String, // fixed grid SRS (SpatialRef is not Sync)
+    pub crs: Crs, // fixed grid CRS
     pub blue: BandGrid,
     pub red: BandGrid,
     pub nir: BandGrid,
@@ -446,7 +440,7 @@ impl GeoClrScene {
         let mut it = bands.into_iter();
         let (blue, red, nir, swir, ir) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
         let red_lo = (red.width > blue.width).then( || red.reduce( red.width / blue.width));
-        Ok( GeoClrScene { sat_id: scan.sat_id, start: scan.start, proj, srs_wkt: srs, blue, red, nir, swir, ir, red_lo })
+        Ok( GeoClrScene { sat_id: scan.sat_id, start: scan.start, proj, crs: srs, blue, red, nir, swir, ir, red_lo })
     }
 
     /// the band whose grid has the closest nominal resolution to `resolution_m` (used as native output grid)
@@ -627,7 +621,7 @@ pub struct GeoClrTarget {
     pub width: usize,
     pub height: usize,
     pub geo_transform: [f64;6],
-    pub srs_wkt: String,
+    pub crs: Crs,
 }
 
 /// time spent in rendering (pixel computation) and writing (compression, overviews) of an image
@@ -695,7 +689,7 @@ pub fn native_target (scene: &GeoClrScene, cfg: &GeoClrRenderConfig)->GeoClrTarg
     let grid = scene.grid_for_resolution( cfg.resolution_m);
     let pph = scene.proj.sat_distance() - EQ_RADIUS;
     let geo_transform = [ (grid.x0 - grid.dx/2.0) * pph, grid.dx * pph, 0.0, (grid.y0 - grid.dy/2.0) * pph, 0.0, grid.dy * pph ];
-    GeoClrTarget { width: grid.width, height: grid.height, geo_transform, srs_wkt: scene.srs_wkt.clone() }
+    GeoClrTarget { width: grid.width, height: grid.height, geo_transform, crs: scene.crs.clone() }
 }
 
 /// render a scene on its native fixed grid into a GeoTIFF
@@ -729,7 +723,7 @@ impl LatLonGrid {
 
     pub fn target (&self)->Result<GeoClrTarget> {
         let geo_transform = [ self.west, self.res_deg, 0.0, self.north, 0.0, -self.res_deg ];
-        Ok( GeoClrTarget { width: self.width(), height: self.height(), geo_transform, srs_wkt: SpatialRef::from_epsg( 4326)?.to_wkt()? } )
+        Ok( GeoClrTarget { width: self.width(), height: self.height(), geo_transform, crs: Crs::WGS84 } )
     }
 }
 
@@ -780,29 +774,16 @@ pub fn render_lat_lon (scenes: &[&GeoClrScene], grid: &LatLonGrid, cfg: &GeoClrR
 pub fn write_geotiff_strips<F> (path: &Path, target: &GeoClrTarget, compress: &str, quality: u8, render_row: F)->Result<GeoClrTiming>
     where F: Fn(usize, &mut [u8]) + Sync
 {
-    use odin_gdal::gdal::raster::ColorInterpretation::*;
     let mut timing = GeoClrTiming::default();
-    let tmp_path = path.with_extension( "tmp.tif");
+    let compression = Compression::from_name( compress).ok_or_else( || misc_error( format!("unknown compression {compress}")))?;
+    let mut opts = WriteOptions::gtiff().with_compression( compression).with_tiles( STRIP_ROWS)
+        .with_overview_levels( Resampling::Average, &[2, 4, 8, 16, 32, 64]); // zoomed out WMS requests use the coarse levels
+    if compression.is_lossy() { opts = opts.with_quality( quality) } else { opts = opts.with_predictor() }
+
+    let grid = GeoGrid::new( target.width, target.height, target.geo_transform, Some( target.crs.clone()));
+    let mut writer = RasterWriter::<u8>::create( path, &grid, 4, None, &opts)?;
+    writer.set_color_interpretation( &[ColorInterp::Red, ColorInterp::Green, ColorInterp::Blue, ColorInterp::Alpha])?;
     {
-        let driver = DriverManager::get_driver_by_name( "GTiff")?;
-        let mut opts = vec![ "TILED=YES".to_string(), format!("BLOCKXSIZE={STRIP_ROWS}"), format!("BLOCKYSIZE={STRIP_ROWS}"),
-                             "BIGTIFF=IF_SAFER".into(), "NUM_THREADS=ALL_CPUS".into() ];
-        let c = compress.to_uppercase();
-        if c != "NONE" { opts.push( format!("COMPRESS={c}")) }
-        match c.as_str() {
-            "DEFLATE" | "ZSTD" | "LZW" | "LZMA" => opts.push( "PREDICTOR=2".into()),
-            "WEBP" => opts.push( format!("WEBP_LEVEL={}", quality.clamp(1, 100))),
-            _ => {}
-        }
-        let opts = RasterCreationOptions::from_iter( opts.iter().map( |s| s.as_str()));
-
-        let mut ds = driver.create_with_band_type_with_options::<u8,_>( &tmp_path, target.width, target.height, 4, &opts)?;
-        ds.set_geo_transform( &target.geo_transform)?;
-        ds.set_spatial_ref( &SpatialRef::from_wkt( &target.srs_wkt)?)?;
-        for (b, ci) in [RedBand, GreenBand, BlueBand, AlphaBand].into_iter().enumerate() {
-            ds.rasterband( b + 1)?.set_color_interpretation( ci)?;
-        }
-
         let mut strip = vec![ 0u8; target.width * STRIP_ROWS.min( target.height) * 4];
         for y0 in (0..target.height).step_by( STRIP_ROWS) {
             let rows = STRIP_ROWS.min( target.height - y0);
@@ -812,39 +793,20 @@ pub fn write_geotiff_strips<F> (path: &Path, target: &GeoClrTarget, compress: &s
             render_rows( buf, target.width, y0, &render_row);
             timing.render_secs += t.elapsed().as_secs_f64();
 
+            // interleaved RGBA rows are written with a single dataset level call. Writing band by band would be wrong
+            // for lossy pixel interleaved compression (WEBP): if tiles get flushed from the block cache before all
+            // bands are written they are re-read and re-compressed, i.e. they accumulate compression losses
             let t = Instant::now();
-            write_rgba_strip( &ds, target.width, y0, rows, buf)?;
+            writer.write_interleaved_rows( y0, rows, buf).map_err( |e| misc_error( format!("writing RGBA rows failed: {e}")))?;
             timing.write_secs += t.elapsed().as_secs_f64();
         }
-        drop( strip);
-
-        // overviews inherit the compression settings, GDAL_NUM_THREADS parallelizes their compression
-        let t = Instant::now();
-        odin_gdal::gdal::config::set_config_option( "GDAL_NUM_THREADS", "ALL_CPUS")?;
-        if c == "WEBP" { odin_gdal::gdal::config::set_config_option( "WEBP_LEVEL_OVERVIEW", &quality.clamp(1, 100).to_string())?; }
-        ds.build_overviews( "AVERAGE", &[2, 4, 8, 16, 32, 64], &[])?; // zoomed out WMS requests use the coarse levels
-        timing.write_secs += t.elapsed().as_secs_f64();
     }
-    std::fs::rename( &tmp_path, path)?;
+
+    // overviews inherit the compression settings (quality and threads are set by the writer)
+    let t = Instant::now();
+    writer.finish()?;
+    timing.write_secs += t.elapsed().as_secs_f64();
     Ok(timing)
-}
-
-/// write interleaved RGBA rows with a single dataset level RasterIO call. Writing band by band would be wrong for
-/// lossy pixel interleaved compression (WEBP): if tiles get flushed from the block cache before all bands are written
-/// they are re-read and re-compressed, i.e. they accumulate compression losses (or partially written bands)
-fn write_rgba_strip (ds: &Dataset, width: usize, y0: usize, rows: usize, rgba: &[u8])->Result<()> {
-    let mut band_map: [i32;4] = [1, 2, 3, 4];
-
-    let res = unsafe {
-        gdal_sys::GDALDatasetRasterIO(
-            ds.c_dataset(), gdal_sys::GDALRWFlag::GF_Write,
-            0, y0 as i32, width as i32, rows as i32,
-            rgba.as_ptr() as *mut std::ffi::c_void, width as i32, rows as i32,
-            <u8 as GdalType>::gdal_ordinal(), 4, band_map.as_mut_ptr(), // GDT_Byte (<3.13) or GDT_UInt8 (>=3.13)
-            4, (width * 4) as i32, 1) // pixel, line, band spacing of the interleaved buffer
-    };
-    if res != gdal_sys::CPLErr::CE_None { return Err( misc_error( format!("writing RGBA rows failed: {res}"))) }
-    Ok(())
 }
 
 /// timing and size statistics of a conversion

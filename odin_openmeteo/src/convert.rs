@@ -12,7 +12,6 @@
  * and limitations under the License.
  */
 use std::{path::{Path,PathBuf}, sync::Arc, ops::Range};
-use gdal::{Metadata, raster::RasterCreationOptions, Dataset as GdalDataset};
 use chrono::{DateTime,Utc};
 use serde::Deserialize;
 use ndarray::prelude::*;
@@ -31,10 +30,8 @@ use uom::si::{
 
 use odin_common::{utm::UtmRect, geo::GeoRect, fname::FilenameBuilder, num_type::NumericType, datetime::hours};
 use odin_gdal::{
-    get_driver_for_extension, get_driver_by_name, get_gtiff_create_opts, get_gtiff_driver, CslStringList, set_band_meta, GdalType, is_gtiff_driver,
-    errors::OdinGdalError,
-    geods::{GeoDs, GeoDsImgType, GeoDsSrs},
-    grid::{self, GdalGridAlgorithmOptions, create_grid_ds_from_scatter, create_grid_ds_from_raster}
+    BandInfo, Crs, GeoGrid, Pixel, Raster, WriteOptions, write_raster,
+    grid::{GdalGridAlgorithmOptions, grid_scatter}
 };
 use odin_wx::WxDataSetRequest;
 use odin_hrrr::{meta, op_failed};
@@ -77,24 +74,22 @@ pub fn wn_dataset_to_hrrr<P,T> (region: &str, model_name: &str, bbox: &GeoRect, 
         let alg = GdalGridAlgorithmOptions::nearest_neighbor_within( 0.2, -9999.0);
         let ref_data = &data[0];
         let n_time_steps = ref_data.hourly.n_time_steps();
-        let basedate = ref_data.hourly.times()[0];
         let n_bands = if ref_data.hourly.wind_speed_100m().is_some() { 6 } else { 4 };
 
-        let co = RasterCreationOptions::from_iter(["COMPRESS=DEFLATE", "PREDICTOR=2"]);
-        let mut res = create_hourly_geo_ds::<T,_,f32,_>(
+        let rasters = create_hourly_geo_rasters::<T,_,f32,_>(
             data,
             0..n_time_steps,
             &alg,
-            tgt_dir, region, model_name, T::dataset_name(), "tif" ,
-            &co, n_bands, bbox, 0.1, 0.1, push_hrrr_timestep
+            tgt_dir, region, model_name, T::dataset_name(), "tif",
+            n_bands, bbox, 0.1, 0.1, push_hrrr_timestep
         )?;
 
-        let mut paths: Vec<Arc<PathBuf>> = Vec::new();
-        for ds in res.iter_mut() {
-            let fc_epoch = ds.metadata_item("forecast_epoch", "").unwrap();
-            set_hrrr_metadata(ds, n_bands, &fc_epoch)?;
-            let fname = ds.description()?;
-            paths.push( Arc::new( Path::new(&fname).to_path_buf()) );
+        let mut paths: Vec<Arc<PathBuf>> = Vec::with_capacity( rasters.len());
+        for mut hr in rasters {
+            let fc_epoch = hr.raster.metadata_item( FORECAST_EPOCH).unwrap_or_default().to_string();
+            set_hrrr_metadata( &mut hr.raster, &fc_epoch)?;
+            hr.write()?;
+            paths.push( Arc::new( hr.path));
         }
 
         Ok( paths )
@@ -120,35 +115,36 @@ fn push_hrrr_timestep<T,U> (d: &T, ts: usize, tgt: &mut Vec<Vec<U>>) where T: Wi
     }
 }
 
-pub fn set_hrrr_metadata (ds: &mut GdalDataset, n_bands: usize, fc_epoch: &str)->Result<()> {
-    set_band_meta( ds, 1, meta::TMP_2_HTGL_GRIB_META);
-    set_band_meta( ds, 2, meta::TCDC_0_EATM_GRIB_META);
-    set_band_meta( ds, 3, meta::UGRD_10_HTGL_GRIB_META);
-    set_band_meta( ds, 4, meta::VGRD_10_HTGL_GRIB_META);
+/// set the HRRR GRIB band metadata (TMP, TCDC, UGRD, VGRD and optionally 80m UGRD, VGRD) of a raster with HRRR band order
+pub fn set_hrrr_metadata<U: Pixel> (raster: &mut Raster<U>, fc_epoch: &str)->Result<()> {
+    let n_bands = raster.n_bands();
+    if n_bands != 4 && n_bands != 6 { return Err( op_failed!("HRRR rasters need 4 or 6 bands, got {n_bands}")) }
 
+    let mut band_meta = vec![ meta::TMP_2_HTGL_GRIB_META, meta::TCDC_0_EATM_GRIB_META, meta::UGRD_10_HTGL_GRIB_META, meta::VGRD_10_HTGL_GRIB_META ];
     if n_bands == 6 {
-        set_band_meta( ds, 5, meta::UGRD_80_HTGL_GRIB_META);  // should be 100
-        set_band_meta( ds, 6, meta::VGRD_80_HTGL_GRIB_META);  // ditto
+        band_meta.push( meta::UGRD_80_HTGL_GRIB_META);  // should be 100
+        band_meta.push( meta::VGRD_80_HTGL_GRIB_META);  // ditto
     }
 
     // TODO - not sure we need those
-    let dt_grib_meta = &[
+    let dt_grib_meta: &[(&str,&str,&str)] = &[
         ("GRIB_REF_TIME", fc_epoch, ""),
         ("GRIB_VALID_TIME", fc_epoch, ""),
         ("GRIB_FORECAST_SECONDS", "0", "")
     ];
 
-    set_band_meta( ds, 1, dt_grib_meta);
-    set_band_meta( ds, 2, dt_grib_meta);
-    set_band_meta( ds, 3, dt_grib_meta);
-    set_band_meta( ds, 4, dt_grib_meta);
-
-    if n_bands == 6 {
-        set_band_meta( ds, 5, dt_grib_meta);
-        set_band_meta( ds, 6, dt_grib_meta);
+    for (info, md) in raster.band_info.iter_mut().zip( band_meta.iter()) {
+        apply_grib_meta( info, md);
+        apply_grib_meta( info, dt_grib_meta);
     }
-
     Ok(())
+}
+
+/// apply odin_hrrr::meta (key,value,domain) entries to band properties ("Description" is the band description)
+fn apply_grib_meta (info: &mut BandInfo, md: &[(&str,&str,&str)]) {
+    for (k,v,_d) in md { // all HRRR GRIB entries are in the default domain
+        if *k == "Description" { info.description = Some( v.to_string()) } else { info.set_metadata_item( k, v) }
+    }
 }
 
 /// the Dataset metainfo key for the forecast time
@@ -157,11 +153,27 @@ pub const FORECAST_EPOCH: &'static str = "forecast_epoch";
 /// the Dataset metainfo key for the forecast time step (usually number of hours since base time)
 pub const FORECAST_STEP: &'static str = "forecast_step";
 
-/// turn a set of homogenous HourlyLocationData records into a list of GDAL Datasets with one instance/file per
-/// time point, using an EPSG 4326 SRS.
+/// a computed hourly raster together with the path it should be stored at
+pub struct HourlyRaster<U: Pixel> {
+    pub path: PathBuf,
+    pub date: DateTime<Utc>,
+    pub raster: Raster<U>,
+}
+
+impl<U: Pixel> HourlyRaster<U> {
+    /// write the raster to its path (DEFLATE compressed GeoTIFF for TIFF paths, format by extension otherwise)
+    pub fn write (&self)->Result<()> {
+        let opts = WriteOptions::for_path( &self.path)?.with_predictor();
+        Ok( write_raster( &self.path, &self.raster, &opts)? )
+    }
+}
+
+/// turn a set of homogenous HourlyLocationData records into a list of EPSG:4326 rasters with one instance per time
+/// point (that are not yet written, see [`HourlyRaster::write`]). Rasters have `FORECAST_EPOCH` and `FORECAST_STEP`
+/// dataset metadata items.
 /// This essentially creates geographic grids with single time points out of a list of locations that all
 /// have the same DataSet type with the same list of time points
-pub fn create_hourly_geo_ds<T,P,U,F> (
+pub fn create_hourly_geo_rasters<T,P,U,F> (
     data: &[HourlyLocationData<T>],
     time_interval: Range<usize>,
     alg: &GdalGridAlgorithmOptions,
@@ -170,17 +182,16 @@ pub fn create_hourly_geo_ds<T,P,U,F> (
     model_name: &str,
     dataset_name: &str,
     file_ext: &str,
-    create_opts: &RasterCreationOptions,
     n_tgt_bands: usize, // we might need additional ones for computed values
     bbox: &GeoRect,
     x_res: f64,
     y_res: f64,
     mut push_timestep: F
-)->Result<Vec<GdalDataset>>
+)->Result<Vec<HourlyRaster<U>>>
     where
         T: DataSet + VecDataSet,
         P: AsRef<Path>,
-        U: GdalType + NumericType,
+        U: Pixel,
         F: FnMut(&T,usize,&mut Vec<Vec<f64>>),
 {
     if data.is_empty() { return Ok( Vec::with_capacity(0)) }
@@ -190,12 +201,11 @@ pub fn create_hourly_geo_ds<T,P,U,F> (
     if time_steps.is_empty() { return Ok( Vec::with_capacity(0)) }
     let basedate = time_steps[0]; // TODO - is this always true or should we pass this in?
 
-    let raster_driver = get_driver_for_extension(file_ext).ok_or( op_failed!("unsupported raster driver"))?;
-
     let [west,south,east,north] = bbox.to_wsen_degrees();
 
     let x_size = ((east - west) / x_res) as usize;
     let y_size = ((north - south) / y_res) as usize;
+    let grid = GeoGrid::north_up( west, north, (east - west) / x_size as f64, (north - south) / y_size as f64, x_size, y_size, Crs::WGS84);
 
     let x_coords: Vec<f64> = data.iter().map( |d| d.meta_data.longitude as f64).collect();
     let y_coords: Vec<f64> = data.iter().map( |d| d.meta_data.latitude as f64).collect();
@@ -219,63 +229,40 @@ pub fn create_hourly_geo_ds<T,P,U,F> (
             .push_str( region).push_hmz_dtg( &basedate).push_hours_duration( step).push_str( model_name).push_str( dataset_name)
             .finish( file_ext);
         let path = tgt_dir.as_ref().to_path_buf().join( fname);
-        let create_opts = if is_gtiff_driver(&raster_driver) {
-            RasterCreationOptions::from_iter( ["COMPRESS=DEFLATE", "PREDICTOR=2"])
-        } else {
-            RasterCreationOptions::new()
-        };
 
-        let mut ds = create_grid_ds_from_scatter::<U,_>(
-            &raster_driver, &path,
-            4326, west, east, south, north,
-            x_size, y_size,
-            &x_coords, &y_coords,
-            &tgt_vs,
-            alg,
-            &create_opts
-        )?;
+        let mut raster: Raster<U> = grid_scatter( &grid, &x_coords, &y_coords, &tgt_vs, alg)?;
+        raster.set_metadata_item( FORECAST_EPOCH, &date.timestamp().to_string());
+        raster.set_metadata_item( FORECAST_STEP, &ts.to_string());
 
-        // GDAL automatically sets the filename as the description metainfo
-        // we do add the forecast date here
-        //ds.set_description( &path);
-        ds.set_metadata_item( FORECAST_EPOCH, &date.timestamp().to_string(), "");
-        ds.set_metadata_item( FORECAST_STEP, &ts.to_string(), "");
-
-        result.push(ds);
+        result.push( HourlyRaster { path, date: *date, raster });
         ts += 1;
     }
 
     Ok( result )
 }
 
-/// create a GDAL dataset with stacked hourly bands from an `Array2<HourlyLocationData<T>>` grid using the supplied band value extractor function
-pub fn create_stacked_hourly_utm_ds<T,P,U,F> (
-    path: P,
-    copts: &RasterCreationOptions,
+/// the UTM grid of a utm_rect with the given resolution (utm_rect is the outer boundary of all grid cells, i.e. pixel (0,0) is cell (0,0))
+fn utm_grid (utm_rect: &UtmRect, nx: usize, ny: usize, x_res: f64, y_res: f64)->GeoGrid {
+    GeoGrid::north_up( utm_rect.west, utm_rect.north, x_res, y_res, nx, ny, Crs::Epsg( utm_rect.utm_zone.epsg()))
+}
+
+/// create a raster with stacked hourly bands from an `Array2<HourlyLocationData<T>>` grid using the supplied band value extractor function
+pub fn create_stacked_hourly_utm_raster<T,U,F> (
     utm_rect: &UtmRect,
     x_res: f64,
     y_res: f64,
     time_interval: Range<usize>,
-    nodata_value: U,
     grid_data: &Array2<Option<T>>,
     mut push_timestep_vals: F
-) -> Result<GdalDataset>
+) -> Result<Raster<U>>
     where
         T: DataSet + VecDataSet,
-        P: AsRef<Path>,
-        U: GdalType + NumericType,
+        U: Pixel,
         F: FnMut(&Option<T>,usize, &mut Vec<U>)
 {
     let (ny, nx) = grid_data.dim(); // ndarray is row-major
     let dlen = nx * ny;
     if dlen == 0 { return Err( op_failed!("no grid data") ) }
-
-    let utm_zone = utm_rect.utm_zone;
-
-    let driver = get_gtiff_driver();
-    let epsg = utm_zone.epsg();
-    let x_min = utm_rect.west;  // utm_rect is the outer boundary of all grid cells, i.e. pixel (0,0) is cell (0,0)
-    let y_max = utm_rect.north;
 
     let n_steps = time_interval.end - time_interval.start;
 
@@ -286,7 +273,7 @@ pub fn create_stacked_hourly_utm_ds<T,P,U,F> (
         vss.push( vs);
     }
 
-    Ok( create_grid_ds_from_raster::<U,_>( &driver, path, epsg, x_min, y_max, nx, ny, x_res, y_res, vss, &copts)? )
+    Ok( Raster::from_bands( utm_grid( utm_rect, nx, ny, x_res, y_res), vss, None)? )
 }
 
 pub const NODATA: f64 = -9999.00;
@@ -300,7 +287,7 @@ pub fn wn_utm_grid_to_hrrr<P,T> (region: &str, model_name: &str, utm_grid: &UtmG
 
     let (ny,nx) = utm_grid.dim();
     let dlen = nx*ny;
-    let copts = if dlen > 1000 { RasterCreationOptions::from_iter(["COMPRESS=DEFLATE", "PREDICTOR=2"]) } else { RasterCreationOptions::new() };
+    let opts = if dlen > 1000 { WriteOptions::gtiff().with_predictor() } else { WriteOptions::new( odin_gdal::RasterFormat::GTiff) };
     let nodata: f32 = -9999.00;
     let n_bands = 4;
     let tstep = utm_grid.time_step_index( start).ok_or( op_failed!("no such time step {}", start))?;
@@ -311,8 +298,9 @@ pub fn wn_utm_grid_to_hrrr<P,T> (region: &str, model_name: &str, utm_grid: &UtmG
         let fname = FilenameBuilder::new().push_str( region).push_hmz_dtg( &date).push_str( model_name).finish( "tif");
         let path = tgt_dir.as_ref().to_path_buf().join( fname);
 
-        let mut ds = create_utm_ds( &path, &copts, utm_rect, x_res, y_res, tstep + i, nodata, &utm_grid.data, n_bands, push_hrrr_timestep)?;
-        set_hrrr_metadata( &mut ds, n_bands, &date.timestamp().to_string())?;
+        let mut raster = create_utm_raster( utm_rect, x_res, y_res, tstep + i, nodata, &utm_grid.data, n_bands, push_hrrr_timestep)?;
+        set_hrrr_metadata( &mut raster, &date.timestamp().to_string())?;
+        write_raster( &path, &raster, &opts)?;
 
         paths.push( path);
     }
@@ -320,11 +308,9 @@ pub fn wn_utm_grid_to_hrrr<P,T> (region: &str, model_name: &str, utm_grid: &UtmG
     Ok( paths )
 }
 
-/// convert a time step from a UtmGrid with wx forecasts into a single timestep tif with selected/translated bands
-/// this does not have to grid the input
-pub fn create_utm_ds<T,P,U,F> (
-    path: P,
-    copts: &RasterCreationOptions,
+/// convert a time step from a UtmGrid with wx forecasts into a single timestep raster with selected/translated bands.
+/// This does not have to grid the input. Cells without data get `nodata_value` (which is not declared as band nodata)
+pub fn create_utm_raster<T,U,F> (
     utm_rect: &UtmRect,
     x_res: f64,
     y_res: f64,
@@ -333,23 +319,15 @@ pub fn create_utm_ds<T,P,U,F> (
     grid_data: &Array2<Option<T>>,
     n_bands: usize,
     mut push_timestep_vals: F
-) -> Result<GdalDataset>
+) -> Result<Raster<U>>
     where
         T: DataSet + VecDataSet,
-        P: AsRef<Path>,
-        U: GdalType + NumericType,
+        U: Pixel,
         F: FnMut(&T,usize,&mut Vec<Vec<U>>)
 {
     let (ny, nx) = grid_data.dim(); // ndarray is row-major
     let dlen = nx * ny;
     if dlen == 0 { return Err( op_failed!("no grid data") ) }
-
-    let utm_zone = utm_rect.utm_zone;
-
-    let driver = get_gtiff_driver();
-    let epsg = utm_zone.epsg();
-    let x_min = utm_rect.west;  // utm_rect is the outer boundary of all grid cells, i.e. pixel (0,0) is cell (0,0)
-    let y_max = utm_rect.north;
 
     let mut vss: Vec<Vec<U>> = vec![ Vec::with_capacity(dlen); n_bands];
 
@@ -363,5 +341,5 @@ pub fn create_utm_ds<T,P,U,F> (
         }
     }
 
-    Ok( create_grid_ds_from_raster::<U,_>( &driver, path, epsg, x_min, y_max, nx, ny, x_res, y_res, vss, &copts)? )
+    Ok( Raster::from_bands( utm_grid( utm_rect, nx, ny, x_res, y_res), vss, None)? )
 }

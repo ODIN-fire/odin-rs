@@ -37,13 +37,8 @@ use odin_common::{
     utm::{GeoRectMapping, UtmRect},
 };
 use odin_gdal::{
-    gdal::spatial_ref::SpatialRef,
-    errors::OdinGdalError,
     geods::GeoDs,
-    CslStringList, get_driver_by_name, get_gtiff_create_opts, get_mem_driver, get_rasterband_as_vec, no_create_opts,
-    open_dataset, set_rasterband_from_vec,
-    grid::create_grid_ds_from_array2,
-    warp::{ResampleAlg, SimpleWarpBuilder},
+    Crs, GeoGrid, Raster, RasterFormat, Resampling, WarpTarget, WriteOptions, read_raster, warp_raster, write_raster,
 };
 use odin_openmeteo::{
     MAX_POINTS, OpenMeteoConfig,
@@ -327,33 +322,27 @@ fn create_wgs84_ds (
     vals: Vec<Array2<f32>>
 ) -> Result<()>
 {
-    let n_bands = vals.len();
-
-    // the intermediate UTM dataset is only kept in memory
-    let mem_driver = get_mem_driver();
-    let utm_ds = create_grid_ds_from_array2::<f32,_>( &mem_driver, "", epsg, x_min, y_max, nx, ny, x_res, y_res, vals, &no_create_opts())?;
-
-    let tgt_srs = SpatialRef::from_epsg(4326).map_err( OdinGdalError::from)?;
-    let create_opts = get_gtiff_create_opts();
-    let nodatas = vec![ NODATA as f64; n_bands];
+    // the intermediate UTM raster is only kept in memory
+    let grid = GeoGrid::north_up( x_min, y_max, x_res, y_res, nx, ny, Crs::Epsg(epsg));
+    let bands: Vec<Vec<f32>> = vals.into_iter().map( |arr2| arr2.into_raw_vec_and_offset().0).collect();
+    let utm = Raster::from_bands( grid, bands, None)?;
 
     // we have to set the target size explicitly - otherwise GDAL keeps its own pixel size and rounds the number of
     // pixels, i.e. the target extent would not exactly match geo_rect
     let (tgt_width, tgt_height) = get_wgs84_size( geo_rect, pixel_res, pixel_res);
+    let nodata = NODATA as f64;
 
-    let mut warper = SimpleWarpBuilder::new( &utm_ds, path)?;
-    warper.set_tgt_srs( &tgt_srs);
-    warper.set_tgt_extent_from_rect( geo_rect);         // the result covers exactly the requested rect
-    warper.set_tgt_size( tgt_width, tgt_height);
-    // CubicSpline (B-spline) gives a more continuous look than the coarse grid cells. Note it smooths (does not interpolate)
-    // grid point values but does not overshoot. Nodata source pixels are excluded via set_src_nodatas()
-    warper.set_resample_alg( ResampleAlg::CubicSpline);
-    warper.set_src_nodatas( nodatas.clone());
-    warper.set_tgt_nodatas( nodatas);
-    warper.set_tgt_format( "GTiff")?;
-    warper.set_create_options( &create_opts);
-    warper.exec()?;
+    let tgt = WarpTarget::new( Crs::WGS84)
+        .with_bounds( geo_rect.west().degrees(), geo_rect.south().degrees(), geo_rect.east().degrees(), geo_rect.north().degrees()) // exactly the requested rect
+        .with_size( tgt_width as usize, tgt_height as usize)
+        // CubicSpline (B-spline) gives a more continuous look than the coarse grid cells. Note it smooths (does not interpolate)
+        // grid point values but does not overshoot. Nodata source pixels are excluded via src_nodata
+        .with_resampling( Resampling::CubicSpline)
+        .with_src_nodata( nodata)
+        .with_nodata( nodata);
+    let wgs84 = warp_raster( &utm, &tgt)?;
 
+    write_raster( path, &wgs84, &WriteOptions::gtiff().with_predictor())?;
     Ok(())
 }
 
@@ -397,7 +386,7 @@ pub fn create_interpolated_field_pngs<P: AsRef<Path>, U: AsRef<Path>> (tif_path:
 }
 
 /// (value,rgba) pairs at the class centers of the field color map, sorted by value
-fn get_color_anchors (field: NfdrsField)->Vec<(f32,u32)> {
+pub fn get_color_anchors (field: NfdrsField)->Vec<(f32,u32)> {
     let ts = field.thresholds();
     let cmap = field.color_map();
     let n = ts.len(); // number of thresholds, cmap.len() == n+1
@@ -417,7 +406,7 @@ fn get_color_anchors (field: NfdrsField)->Vec<(f32,u32)> {
 }
 
 /// linear interpolation of RGBA colors between the anchors that enclose v (clamped to first/last anchor color)
-fn interpolate_rgba (v: f32, anchors: &[(f32,u32)])->u32 {
+pub fn interpolate_rgba (v: f32, anchors: &[(f32,u32)])->u32 {
     let (v0, c0) = anchors[0];
     if v <= v0 { return c0 }
 
@@ -442,16 +431,12 @@ fn interpolate_rgba (v: f32, anchors: &[(f32,u32)])->u32 {
 fn create_pngs<P,U,F> (tif_path: P, field: NfdrsField, dir: U, rgba_of: F)->Result<Vec<PathBuf>>
     where P: AsRef<Path>, U: AsRef<Path>, F: Fn(f32)->u32
 {
-    let ds = open_dataset( tif_path)?;
-    let (w,h) = ds.raster_size();
-    let n_bands = ds.raster_count() as usize;
+    let raster: Raster<f32> = read_raster( tif_path, &[])?;
+    let grid = GeoGrid::new( raster.width(), raster.height(), [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], None); // plain image
+    let png_opts = WriteOptions::new( RasterFormat::Png);
 
-    let mem_driver = get_mem_driver();
-    let png_driver = get_driver_by_name("PNG").ok_or( op_failed!("no PNG driver"))?;
-
-    let mut paths: Vec<PathBuf> = Vec::with_capacity( n_bands);
-    for b in 0..n_bands {
-        let vals: Vec<f32> = get_rasterband_as_vec( &ds, b+1)?;
+    let mut paths: Vec<PathBuf> = Vec::with_capacity( raster.n_bands());
+    for (b, vals) in raster.bands.iter().enumerate() {
         let len = vals.len();
         let mut rs: Vec<u8> = vec![0; len];
         let mut gs: Vec<u8> = vec![0; len];
@@ -468,15 +453,9 @@ fn create_pngs<P,U,F> (tif_path: P, field: NfdrsField, dir: U, rgba_of: F)->Resu
             }
         }
 
-        // PNG only supports create_copy so we have to create the image in memory first
-        let mut img_ds = mem_driver.create_with_band_type::<u8,_>( "", w, h, 4).map_err( OdinGdalError::from)?;
-        set_rasterband_from_vec( &mut img_ds, 1, rs)?;
-        set_rasterband_from_vec( &mut img_ds, 2, gs)?;
-        set_rasterband_from_vec( &mut img_ds, 3, bs)?;
-        set_rasterband_from_vec( &mut img_ds, 4, als)?;
-
+        let img = Raster::from_bands( grid.clone(), vec![rs, gs, bs, als], None)?;
         let path = dir.as_ref().join( png_file_name( field, b));
-        img_ds.create_copy( &png_driver, &path, &CslStringList::new()).map_err( OdinGdalError::from)?;
+        write_raster( &path, &img, &png_opts)?;
         paths.push( path);
     }
 
@@ -662,35 +641,3 @@ pub async fn compute_nfdrs_output<P: AsRef<Path>> (
 }
 
 /* #endregion requests and runs */
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-
-    #[test]
-    fn test_color_interpolation () {
-        let field = NfdrsField::Erc; // thresholds 10,20,..70
-        let anchors = get_color_anchors( field);
-        let cmap = field.color_map();
-        assert_eq!( anchors.len(), cmap.len());
-        assert_eq!( anchors[0].0, 5.0);
-        assert_eq!( anchors[1].0, 15.0);
-        assert_eq!( anchors[7].0, 75.0);
-
-        // class centers have exact class colors, values beyond first/last anchors are clamped
-        for (i,(v,_)) in anchors.iter().enumerate() {
-            assert_eq!( interpolate_rgba( *v, &anchors), cmap[i].rgba);
-        }
-        assert_eq!( interpolate_rgba( -100.0, &anchors), cmap[0].rgba);
-        assert_eq!( interpolate_rgba( 1000.0, &anchors), cmap[7].rgba);
-
-        // threshold value is the midpoint between the two adjacent class colors
-        let c = interpolate_rgba( 10.0, &anchors);
-        let (c0, c1) = (cmap[0].rgba, cmap[1].rgba);
-        for shift in [24u32, 16, 8, 0] {
-            let (a, b, m) = ((c0 >> shift) & 0xff, (c1 >> shift) & 0xff, (c >> shift) & 0xff);
-            assert!( m.abs_diff( (a + b + 1) / 2) <= 1, "channel {shift}: {a} {b} -> {m}");
-        }
-    }
-}

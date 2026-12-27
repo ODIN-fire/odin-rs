@@ -1,6 +1,6 @@
 [package]
 name = "odin_hrrr"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 build = "../build_resources.rs"
 
@@ -18,11 +18,11 @@ tempfile = { workspace = true }
 
 # workspace dependencies
 odin_common = { workspace = true }
+odin_gdal = { workspace = true }
 odin_actor = { workspace = true }
 odin_action = { workspace = true }
 odin_build = { workspace = true }
 odin_wx = { workspace = true }
-gdal = { workspace = true }
 
 futures = { workspace = true }
 tokio = { workspace = true }

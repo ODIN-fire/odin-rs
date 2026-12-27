@@ -58,7 +58,6 @@ use odin_common::{
     utm::{UtmPoint, UtmRect, geo_to_utm, geo_to_utm_zone, get_xy_vecs}
 };
 use odin_server::{errors::op_failed, spa::SpaService, ws_service::ws_msg_from_json};
-use odin_gdal::{get_driver_by_name, get_gtiff_driver, grid::{self,GdalGridAlgorithmOptions}, gdal::raster::RasterCreationOptions};
 
 pub mod errors;
 use errors::{OdinFemsError,op_failed};

@@ -21,7 +21,6 @@ use odin_job;
 use reqwest;
 use serde_json;
 use ron;
-use gdal;
 use chrono;
 
 pub type Result<T> = std::result::Result<T,OdinOpenMeteoError>;
@@ -67,8 +66,6 @@ pub enum OdinOpenMeteoError {
     #[error("KD-Tree construction error {0}")]
     KdTreeConstructionError( #[from] kiddo::kd_tree::ConstructionError),
 
-    #[error("GDAL error {0}")]
-    GdalError( #[from] gdal::errors::GdalError),
 
     #[error("ODIN gdal error {0}")]
     OdinGdalError( #[from] odin_gdal::errors::OdinGdalError),

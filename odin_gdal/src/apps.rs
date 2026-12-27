@@ -27,7 +27,7 @@ use gdal_sys::{
     GDALTileIndex, GDALTileIndexOptionsNew, GDALTileIndexOptionsFree,
     GDALRasterize, GDALRasterizeOptionsNew, GDALRasterizeOptionsFree
 };
-use crate::errors::{Result, OdinGdalError, last_gdal_error, misc_error, reset_last_gdal_error};
+use crate::{Pixel, Raster, read_raster_window_from_ds, errors::{Result, OdinGdalError, last_gdal_error, misc_error, reset_last_gdal_error}};
 
 /// make sure GDAL drivers are registered. This normally happens implicitly when the gdal crate opens the first
 /// dataset, but the utility functions might be called before (e.g. `tile_index`), in which case they fail silently
@@ -126,4 +126,50 @@ pub fn rasterize (src: &Dataset, dst: impl AsRef<Path>, args: &[&str])->Result<D
         GDALRasterizeOptionsFree( opts);
         check_result( "gdal_rasterize", h_ds, usage_error)
     }
+}
+
+//--- path based variants (no GDAL types in the interface). Sources are file names or GDAL paths (e.g. `/vsis3/..`)
+
+fn open_src (src: &str)->Result<Dataset> {
+    Dataset::open( src).map_err( |e| misc_error( format!("failed to open {src}: {e}")))
+}
+
+/// `gdal_translate` of the raster file `src` into `dst` (closed when the function returns)
+pub fn translate_file (src: &str, dst: impl AsRef<Path>, args: &[&str])->Result<()> {
+    let src_ds = open_src( src)?;
+    translate( &src_ds, dst, args)?;
+    Ok(())
+}
+
+/// `gdalwarp` of the raster files `srcs` into `dst` (closed when the function returns)
+pub fn warp_files (srcs: &[&str], dst: impl AsRef<Path>, args: &[&str])->Result<()> {
+    let src_dss = srcs.iter().map( |s| open_src( s)).collect::<Result<Vec<_>>>()?;
+    let src_refs: Vec<&Dataset> = src_dss.iter().collect();
+    warp( &src_refs, dst, args)?;
+    Ok(())
+}
+
+/// `gdalwarp` of the raster files `srcs` into an in-memory raster with all bands converted to `T`. `args` must not
+/// contain an output format (`-of`)
+pub fn warp_files_to_raster<T: Pixel> (srcs: &[&str], args: &[&str])->Result<Raster<T>> {
+    let src_dss = srcs.iter().map( |s| open_src( s)).collect::<Result<Vec<_>>>()?;
+    let src_refs: Vec<&Dataset> = src_dss.iter().collect();
+    let mut mem_args: Vec<&str> = vec!["-of", "MEM"];
+    mem_args.extend_from_slice( args);
+    let ds = warp( &src_refs, "", &mem_args)?;
+    let (w, h) = ds.raster_size();
+    read_raster_window_from_ds( &ds, &[], 0, 0, w, h)
+}
+
+/// `gdal_rasterize` of the vector file `src` into the raster file `dst` (closed when the function returns)
+pub fn rasterize_file (src: &str, dst: impl AsRef<Path>, args: &[&str])->Result<()> {
+    let src_ds = open_src( src)?;
+    rasterize( &src_ds, dst, args)?;
+    Ok(())
+}
+
+/// `gdaltindex` of the raster files `srcs` into the tile index `dst` (closed when the function returns)
+pub fn tile_index_file (dst: impl AsRef<Path>, srcs: &[&str], args: &[&str])->Result<()> {
+    tile_index( dst, srcs, args)?;
+    Ok(())
 }

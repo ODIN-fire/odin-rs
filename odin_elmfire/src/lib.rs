@@ -46,7 +46,6 @@ use uom::si::{
 };
 use askama::Template;
 use csv;
-use gdal::Dataset;
 
 use odin_build::{define_load_asset, define_load_config, pkg_cache_dir, pkg_data_dir};
 use odin_macro::public_struct;
@@ -60,12 +59,10 @@ use odin_common::{
     utm::{UtmPoint, UtmRect, geo_to_utm, try_geo_to_utm_zone},
 };
 use odin_gdal::{
-    colorize::to_cmap,
-    copy_mem_dataset, crop_dataset, crop_mem_dataset,
+    Crs, Raster, RasterFormat, WarpTarget, WriteOptions, read_raster, warp_raster, write_raster,
+    colorize::cmap_raster,
     geods::GeoDs,
-    get_band_value_range, get_exterior_data_bounds, get_geo_rect, get_gtiff_create_opts, get_gtiff_driver, get_mem_driver,
-    get_raster_info, get_rasterband_as_vec, get_resolution, open_dataset, read_rasterband_into_slice, replace_rasterband_value,
-    warp::{ResampleAlg, SimpleWarpBuilder, warp_to_res_mem, warp_to_res_tif, warp_to_wgs84_mem, warp_to_wgs84_tif}
+    warp::ResampleAlg,
 };
 use odin_openmeteo::get_fc_days;
 use odin_landfire::{evt_cats::{EVT_CATEGORIES, EvtCategories}, get_evt_values_at_utm_points};
@@ -369,6 +366,8 @@ pub struct Ignition {
 }
 
 impl Ignition {
+    pub fn date (&self)->DateTime<Utc> { self.date }
+
     pub fn new_point (id: usize, date: DateTime<Utc>, p: GeoPoint)->Self {
         Ignition { id, ignition_type: "point".to_string(), date, value: IgnitionValue::Point(p) }
     }
@@ -379,7 +378,7 @@ impl Ignition {
 }
 
 /// create the NML source for a list of ignitions. Note that the elmfire.data NML format according
-/// to https://elmfire.io/ELMFIRE_Guide.pdf only supports point and line ignitions. The format is
+/// to <https://elmfire.io/ELMFIRE_Guide.pdf> only supports point and line ignitions. The format is
 ///
 /// ```text
 /// NUM_IGNITIONS = <number of point ignitions>
@@ -398,7 +397,7 @@ impl Ignition {
 /// into separate lines that all have the same T_LINE_IGN value.
 /// All ignition points are converted into the UTM zone of `geo_center` (the center of the simulation grid), even if
 /// they are located in a neighboring zone. Ignition points that cannot be converted cause an error
-fn ignitions_to_nml (base_date: DateTime<Utc>, geo_center: &GeoPoint, ignitions: &[Ignition])->Result<String> {
+pub fn ignitions_to_nml (base_date: DateTime<Utc>, geo_center: &GeoPoint, ignitions: &[Ignition])->Result<String> {
     let utm_zone = geo_to_utm( geo_center).ok_or( op_failed!("invalid simulation center {geo_center}"))?.utm_zone;
     let utm = |p: &GeoPoint| try_geo_to_utm_zone( p, utm_zone);
 
@@ -715,7 +714,7 @@ impl ElmFire {
         self.create_datafile(config)
     }
 
-    fn create_datafile (&self, config: &ElmfireConfig)->Result<PathBuf> {
+    pub fn create_datafile (&self, config: &ElmfireConfig)->Result<PathBuf> {
         let input_dir = self.dir.join("inputs");
         let output_dir = self.get_output_dir();
         let scratch_dir = self.dir.join("scratch");
@@ -785,12 +784,12 @@ impl ElmFire {
 
         let raster_products = process_ef_raster_output(config, &dir)?;
 
-        let ds = open_dataset( &dir.join("toa_wgs84.tif"))?;
-        process_toa_contours( &ds, &dir.join("toa.geojson"), &dir.join("toa_poly.geojson"), config.small_fire_cells, self.t_start(), self.n_hours)?;
+        let toa = read_raster::<f32>( &dir.join("toa_wgs84.tif"), &[1])?;
+        process_toa_contours( &toa, &dir.join("toa.geojson"), &dir.join("toa_poly.geojson"), config.small_fire_cells, self.t_start(), self.n_hours)?;
 
-        let flin_range = get_band_value_range( &open_dataset( &dir.join("flin_wgs84.tif"))?, 1)?;
-        let vs_range = get_band_value_range( &open_dataset( &dir.join("vs_wgs84.tif"))?, 1)?;
-        let fl_range = get_band_value_range( &open_dataset( &dir.join("fl_wgs84.tif"))?, 1)?;
+        let flin_range = value_range( &dir.join("flin_wgs84.tif"))?;
+        let vs_range = value_range( &dir.join("vs_wgs84.tif"))?;
+        let fl_range = value_range( &dir.join("fl_wgs84.tif"))?;
 
         let cell_size = Area::new::<square_meter>( (config.lf_res_m as f64).powi(2));
         let timesteps = compute_timesteps_from_toa( &dir.join("toa.tif"), &self.start_date, &contour_levels(self.t_start(), self.n_hours), cell_size)?;
@@ -828,20 +827,26 @@ impl ElmFire {
     }
 }
 
-fn get_ds (output_dir: &PathBuf, regex: &Regex)->Result<Dataset> {
+/// the first band of the Elmfire output raster in output_dir that matches regex
+fn get_ds (output_dir: &PathBuf, regex: &Regex)->Result<Raster<f32>> {
     let path = find_first_match_in_dir( output_dir, regex).ok_or( op_failed!("no '{}' output", regex.to_string()))?;
-    Ok( open_dataset( &path)? )
+    Ok( read_raster( &path, &[1])? )
+}
+
+/// (min..max) range of the valid values of the first band of the raster file at path (0..0 if it has none)
+fn value_range (path: &Path)->Result<Range<f64>> {
+    Ok( read_raster::<f32>( path, &[1])?.value_range( 0).unwrap_or( 0.0..0.0) )
 }
 
 pub fn process_ef_raster_output (config: &ElmfireConfig, dir: &PathBuf)->Result<Vec<(String,GeoRect)>> {
     let mut raster_products = Vec::with_capacity(5);
 
     let toa_ds = get_ds( &dir, &TOA_RE)?;
-    let (n_cols, n_rows) = toa_ds.raster_size();
-    let idx_bounds = get_exterior_data_bounds( &toa_ds, 1)?.apply_margin( 10, n_cols, n_rows);
+    let (n_cols, n_rows) = (toa_ds.width(), toa_ds.height());
+    let idx_bounds = toa_ds.exterior_data_bounds( 0).apply_margin( 10, n_cols, n_rows);
 
     // create cropped UTM (metric) toa dataset as basis for area computation
-    crop_dataset( &toa_ds, &get_gtiff_driver(), &dir.join("toa.tif"), Some(get_gtiff_create_opts()), &idx_bounds)?;
+    write_raster( &dir.join("toa.tif"), &toa_ds.crop( &idx_bounds)?, &WriteOptions::gtiff().with_predictor())?;
 
     // note we neither scale (up-sample) nor apply an outlier filter to PNG colorization. Both would not work
     // well with nodata boundaries and we actually might want to give a visual feedback regarding the computational grid/precision
@@ -852,7 +857,7 @@ pub fn process_ef_raster_output (config: &ElmfireConfig, dir: &PathBuf)->Result<
 
     let ds = process_raster_file( toa_ds, &dir.join("toa_wgs84.tif"), &dir.join("toa.png"),
                                     &idx_bounds, &scale_factor, alg, &config.toa_colors, None)?; // no outliers here
-    let geo_rect = get_geo_rect(&ds)?; // they are all the same so we have to get this just once
+    let geo_rect = ds.grid.geo_rect()?; // they are all the same so we have to get this just once
     raster_products.push( ("toa.png".into(), geo_rect.clone()));
 
     process_raster_file( get_ds( &dir, &FLIN_RE)?, &dir.join("flin_wgs84.tif"), &dir.join("flin.png"),
@@ -875,7 +880,7 @@ pub fn process_ef_raster_output (config: &ElmfireConfig, dir: &PathBuf)->Result<
 }
 
 pub fn process_raster_file<P: AsRef<Path>> (
-    ef_ds: Dataset,
+    ef_ds: Raster<f32>,
     wgs84_path: P,
     png_path: P,
     idx_bounds: &IndexBounds2D,
@@ -883,25 +888,27 @@ pub fn process_raster_file<P: AsRef<Path>> (
     alg: ResampleAlg,
     cmap: &[u32],
     pct_range:Option<Range<f64>>
-)->Result<Dataset>
+)->Result<Raster<f32>>
 {
     if wgs84_path.as_ref().is_file() { remove_file( &wgs84_path)? }
     if png_path.as_ref().is_file() { remove_file( &png_path)?; }
 
-    let ds = crop_mem_dataset( &ef_ds, idx_bounds)?;
-    let nodatas = vec![-9999.0; ds.raster_count()]; // one per band
-    let mut ds = warp_to_wgs84_tif( &ds, &wgs84_path, nodatas)?;
+    let ds = ef_ds.crop( idx_bounds)?;
+    let mut ds = warp_raster( &ds, &WarpTarget::new( Crs::WGS84).with_nodata( -9999.0))?;
 
     // up-sampling does not easily work with nodata boundaries. For interpolating resampling algorithms we would have to use
     // an approach like for contour generation, i.e. fill nodata regions with a value that pushes the interpolation into
     // a range we could easily identify during subsequent to_cmap translation
 
     if let Some(sf) = scale_factor {
-        let (x_res, y_res) = get_resolution( &ds)?;
-        ds = warp_to_res_tif( &ds, &wgs84_path, x_res / *sf, y_res / *sf, alg)?;
+        let gt = ds.grid.geo_transform;
+        let tgt = WarpTarget::new( Crs::WGS84).with_resolution( gt[1].abs() / *sf, gt[5].abs() / *sf).with_resampling( alg.into());
+        ds = warp_raster( &ds, &tgt)?;
     }
+    write_raster( &wgs84_path, &ds, &WriteOptions::gtiff().with_predictor())?;
 
-    to_cmap( png_path, &ds, 1, pct_range, &cmap)?;
+    let rgba = cmap_raster( &ds, 1, pct_range, &cmap)?;
+    write_raster( &png_path, &rgba, &WriteOptions::new( RasterFormat::Png).with_world_file())?;
     Ok(ds)
 }
 
@@ -923,8 +930,7 @@ pub fn point_ignition_src (igns: &[(GeoPoint,i64)])->Result<String> {
 /// we compute this ourselves so that we could extend it to get additional information such as growth per 30min interval
 /// we can also control how holes are counted (e.g. water or developed)
 pub fn compute_timesteps_from_toa<P: AsRef<Path>> (path: P, start: &DateTime<Utc>, levels: &[f64], cell_size: Area)->Result<Vec<Timestep>> {
-    let ds = open_dataset(path)?;
-    let mut vs: Vec<f32> = get_rasterband_as_vec( &ds, 1)?;
+    let vs: Vec<f32> = read_raster::<f32>( path, &[1])?.bands.swap_remove(0);
     let nodata: f32 = -9999.0;
 
     fn count_cells (vs: &[f32], level: f32, nodata: f32)->usize {
@@ -1239,166 +1245,3 @@ pub fn remove_contents<P: AsRef<Path>> (dir: P, name: &str)->Result<()> {
 }
 
 /* #endregion stored namelist support */
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_ignitions_to_nml () {
-        let base_date: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-10-09T00:00:00Z").unwrap().to_utc();
-        let ms = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis(); // dates are sent as epoch millis
-        let json = format!( r#"[
-            {{"id":1, "ignitionType":"point", "date":{}, "value":{{"lon":-121.9021,"lat":37.1682}}}},
-            {{"id":2, "ignitionType":"line", "date":{},
-             "value":{{"points":[{{"lon":-121.95,"lat":37.15}},{{"lon":-121.93,"lat":37.16}},{{"lon":-121.91,"lat":37.16}}]}}}},
-            {{"id":3, "ignitionType":"point", "date":{}, "value":{{"lon":-121.88,"lat":37.18}}}}
-        ]"#, ms("2026-10-09T00:52:00Z"), ms("2026-10-09T01:30:00Z"), ms("2026-10-09T02:00:00Z"));
-        let ignitions: Vec<Ignition> = serde_json::from_str( &json).unwrap();
-
-        let geo_center = GeoPoint::from_lon_lat_degrees( -121.9021, 37.1682);
-        let nml = ignitions_to_nml( base_date, &geo_center, &ignitions).unwrap();
-        println!("{nml}");
-
-        assert!( nml.starts_with("NUM_IGNITIONS = 2\n")); // only point ignitions
-        assert!( nml.contains("T_IGN(1) = 3120\n"));     // 52min
-        assert!( nml.contains("X_IGN(1) = 597473\n"));
-        assert!( nml.contains("Y_IGN(1) = 4114096\n"));
-        assert!( nml.contains("T_IGN(2) = 7200\n"));
-
-        // 3 point line string -> 2 line ignitions with the same time
-        assert!( nml.contains("T_LINE_IGN(1) = 5400\n"));
-        assert!( nml.contains("T_LINE_IGN(2) = 5400\n"));
-        assert!( !nml.contains("T_LINE_IGN(3)"));
-
-        // legs are connected: end of leg 1 is start of leg 2
-        let value = |key: &str| nml.lines().find( |l| l.starts_with(key)).unwrap().split('=').nth(1).unwrap().trim().to_string();
-        assert_eq!( value("X_LINE_IGN_END(1)"), value("X_LINE_IGN_START(2)"));
-        assert_eq!( value("Y_LINE_IGN_END(1)"), value("Y_LINE_IGN_START(2)"));
-
-        // JsonWritable and serde (de)serialization use the same date format (epoch millis)
-        let mut w = JsonWriter::new();
-        ignitions[0].write_json_to( &mut w);
-        let ign: Ignition = serde_json::from_str( w.as_str()).unwrap();
-        assert_eq!( ign.date, ignitions[0].date);
-        let ign: Ignition = serde_json::from_str( &serde_json::to_string( &ignitions[0]).unwrap()).unwrap();
-        assert_eq!( ign.date, ignitions[0].date);
-    }
-
-    #[test]
-    fn test_ignition_zone () {
-        // -119.99 is in UTM zone 11 but the simulation center (-120.05) is in zone 10 - the ignition has to be in zone 10
-        let base_date: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-10-09T00:00:00Z").unwrap().to_utc();
-        let date = base_date.timestamp_millis() + 600_000;
-        let ignitions: Vec<Ignition> = serde_json::from_str( &format!(
-            r#"[{{"id":1, "ignitionType":"point", "date":{date}, "value":{{"lon":-119.99,"lat":37.5}}}}]"#)).unwrap();
-
-        let geo_center = GeoPoint::from_lon_lat_degrees( -120.05, 37.5);
-        let nml = ignitions_to_nml( base_date, &geo_center, &ignitions).unwrap();
-        println!("{nml}");
-
-        let center = geo_to_utm( &geo_center).unwrap();
-        let x: f64 = nml.lines().find( |l| l.starts_with("X_IGN(1)")).unwrap().split('=').nth(1).unwrap().trim().parse().unwrap();
-        assert!( (x - center.easting).abs() < 10_000.0); // ~5km east of center in the same zone (not ~500km off)
-    }
-
-    #[test]
-    fn test_datafile_ignitions () {
-        let date: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-10-09T00:52:00Z").unwrap().to_utc();
-        let mut ef = ElmFire::from_point_ignition( "ignitionTest".to_string(), date, GeoPoint::from_lon_lat_degrees( -121.9021, 37.1682),
-                                                  Length::new::<kilometer>(24.0), 4, false, None, None, Vec::new()).unwrap();
-        let ls = GeoLineString::from_geo_points( vec![ GeoPoint::from_lon_lat_degrees(-121.95,37.15), GeoPoint::from_lon_lat_degrees(-121.93,37.16), GeoPoint::from_lon_lat_degrees(-121.91,37.16) ]);
-        ef.ignitions.push( Ignition::new_line_string( 2, date + minutes(38), ls));
-
-        let dir = std::env::temp_dir().join("odin_elmfire_datafile_test");
-        let _ = std::fs::remove_dir_all( &dir);
-        std::fs::create_dir_all( dir.join("inputs")).unwrap();
-        ef.dir = dir.clone();
-
-        let config: ElmfireConfig = load_config("elmfire.ron").unwrap();
-        let path = ef.create_datafile( &config).unwrap();
-        let data = std::fs::read_to_string( &path).unwrap();
-        let _ = std::fs::remove_dir_all( &dir);
-
-        let ign_section: Vec<&str> = data.lines().filter( |l| l.contains("IGN")).collect();
-        println!("{}", ign_section.join("\n"));
-
-        assert!( data.contains("NUM_IGNITIONS = 1\n"));
-        assert!( data.contains("T_IGN(1) = 3120\n"));   // 52min after base date
-        assert!( data.contains("X_IGN(1) = 597473\n"));
-        assert!( data.contains("Y_IGN(1) = 4114096\n"));
-        assert!( data.contains("T_LINE_IGN(1) = 5400\n")); // 52+38min
-        assert!( data.contains("T_LINE_IGN(2) = 5400\n"));
-
-        // client JSON contains the ignitions as Ignition objects
-        let run = ElmfireRun{ fire: Arc::new(ef), result: None };
-        let mut w = JsonWriter::new();
-        run.write_json_to( &mut w);
-        let json: serde_json::Value = serde_json::from_str( w.as_str()).unwrap();
-        let igns = json["ignitions"].as_array().unwrap();
-        assert_eq!( igns.len(), 2);
-        assert_eq!( igns[0]["ignitionType"], "point");
-        assert_eq!( igns[1]["value"]["points"].as_array().unwrap().len(), 3);
-
-        // and they deserialize back into Ignitions (as sent by the client in ElmfireRequests)
-        let igns1: Vec<Ignition> = serde_json::from_value( json["ignitions"].clone()).unwrap();
-        assert_eq!( igns1.len(), 2);
-    }
-
-    #[test]
-    fn test_wui () {
-        // as sent by odin_elmfire.js getWui() (fractions already converted from percent)
-        let json = r#"{"bldgArea":20, "bldgSep":10, "bldgNoBurn":0.3, "bldgFootprint":0.3, "bldgFuelModel":2,
-                       "spreadModel":2, "interfaceModel":1, "hardeningFactor":1, "criticalHf":0, "bandThickness":5, "auto":true}"#;
-        let wui: Wui = serde_json::from_str( json).unwrap();
-        assert!( wui.check().is_ok());
-        assert!( wui.auto);
-
-        let bad: Wui = serde_json::from_str( &json.replace( r#""bldgFootprint":0.3"#, r#""bldgFootprint":30"#)).unwrap(); // unconverted percent
-        assert!( bad.check().is_err());
-
-        let date: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-10-09T00:52:00Z").unwrap().to_utc();
-        let mut ef = ElmFire::from_point_ignition( "wuiTest".to_string(), date, GeoPoint::from_lon_lat_degrees( -121.9021, 37.1682),
-                                                  Length::new::<kilometer>(24.0), 4, false, None, None, Vec::new()).unwrap();
-        let dir = std::env::temp_dir().join("odin_elmfire_wui_test");
-        let _ = std::fs::remove_dir_all( &dir);
-        std::fs::create_dir_all( dir.join("inputs")).unwrap();
-        ef.dir = dir.clone();
-        let config: ElmfireConfig = load_config("elmfire.ron").unwrap();
-
-        // no &WUI group without Wui input
-        let data = std::fs::read_to_string( ef.create_datafile( &config).unwrap()).unwrap();
-        assert!( !data.contains("&WUI"));
-
-        ef.wui = Some(wui);
-        let data = std::fs::read_to_string( ef.create_datafile( &config).unwrap()).unwrap();
-        let _ = std::fs::remove_dir_all( &dir);
-        let wui_section: Vec<&str> = data.lines().skip_while( |l| *l != "&WUI").take_while( |l| *l != "/").collect();
-        println!("{}", wui_section.join("\n"));
-
-        assert!( data.contains("USE_BLDG_SPREAD_MODEL                 = .TRUE.\n"));
-        assert!( data.contains("USE_CONSTANT_BLDG_SPREAD_MODEL_PARAMS = .TRUE.\n")); // auto is not yet supported
-        assert!( data.contains("BLDG_SPREAD_MODEL_TYPE                = 2\n"));
-        assert!( data.contains("BLDG_NONBURNABLE_FRAC_CONSTANT        = 0.300\n"));
-        assert!( data.contains("BLDG_FUEL_MODEL_CONSTANT              = 2\n"));
-        assert!( data.contains("CRITICL_HF_WUI                        = 0.00\n"));
-        assert!( data.contains("HRR_ELLIPSE_ADJ                       = 0.50\n"));
-
-        // client JSON round trip
-        let run = ElmfireRun{ fire: Arc::new(ef), result: None };
-        let mut w = JsonWriter::new();
-        run.write_json_to( &mut w);
-        let json: serde_json::Value = serde_json::from_str( w.as_str()).unwrap();
-        let wui1: Wui = serde_json::from_value( json["wui"].clone()).unwrap();
-        assert_eq!( wui1.bldg_no_burn, 0.3);
-        assert_eq!( wui1.spread_model, 2);
-
-        // stored runs from before WUI support (no wui field) still deserialize
-        let mut ef0 = run.fire.as_ref().clone();
-        ef0.wui = None;
-        let ron = ron::ser::to_string( &ElmfireRun{ fire: Arc::new(ef0), result: None }).unwrap().replace( ",wui:None", "");
-        assert!( !ron.contains("wui:"));
-        let run1: ElmfireRun = ron::de::from_str( &ron).unwrap();
-        assert!( run1.fire.wui.is_none());
-    }
-}

@@ -291,10 +291,10 @@ fn test_compute_products () {
     assert_eq!( entries.len(), 2);
 
     for e in &entries {
-        let ds = gdal::Dataset::open( &e.path).unwrap();
-        let (w, h) = ds.raster_size();
-        let gt = ds.geo_transform().unwrap();
-        assert_eq!( ds.spatial_ref().unwrap().auth_code().unwrap(), 4326);
+        let info = odin_gdal::read_raster_info( &e.path).unwrap();
+        let (w, h) = (info.grid.width, info.grid.height);
+        let gt = info.grid.geo_transform;
+        assert_eq!( info.grid.crs, Some(odin_gdal::Crs::WGS84));
         let (res_lon, res_lat) = cell_size_deg( 37.155, 250.0); // site latitude of the volume might differ slightly
         assert!( (gt[1] - res_lon).abs() < 1e-6 && (gt[5] + res_lat).abs() < 1e-6, "cell size {},{}", gt[1], gt[5]);
         // grid is centered on KMUX (37.155,-121.898) and covers ~460km
@@ -302,16 +302,16 @@ fn test_compute_products () {
         assert!( (lon_c + 121.898).abs() < 0.05 && (lat_c - 37.155).abs() < 0.05, "center {lat_c},{lon_c}");
         assert!( h as f64 * res_lat > 8.0);
 
-        let band = ds.rasterband(1).unwrap();
-        assert!( band.overview_count().unwrap() >= 3);
-        let codes = band.read_as::<u8>( (0,0), (w,h), (w,h), None).unwrap();
-        let n_valid = codes.data().iter().filter( |c| **c >= 2).count();
+        assert!( info.band_info[0].n_overviews >= 3);
+        assert!( info.band_info[0].palette.as_ref().is_some_and( |p| p.len() >= 2));
+        let codes = odin_gdal::read_raster::<u8>( &e.path, &[1]).unwrap().bands.swap_remove(0);
+        let n_valid = codes.iter().filter( |c| **c >= 2).count();
         println!("{}: {w}x{h}, {n_valid} valid cells, {} bytes", e.layer_name(), std::fs::metadata( &e.path).unwrap().len());
         assert!( n_valid > 1000);
     }
 
     // composite >= base everywhere (base is one of the composite sweeps)
-    let read = |e: &NexradEntry| { let ds = gdal::Dataset::open( &e.path).unwrap(); let (w,h) = ds.raster_size(); ds.rasterband(1).unwrap().read_as::<u8>( (0,0), (w,h), (w,h), None).unwrap().data().to_vec() };
+    let read = |e: &NexradEntry| odin_gdal::read_raster::<u8>( &e.path, &[1]).unwrap().bands.swap_remove(0);
     let (base, comp) = (read( &entries[0]), read( &entries[1]));
     if base.len() == comp.len() {
         assert!( base.iter().zip( comp.iter()).all( |(b,c)| *b < 2 || *c >= *b));

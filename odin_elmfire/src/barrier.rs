@@ -28,10 +28,8 @@ use serde::Deserialize;
 use uom::si::length::meter;
 
 use odin_gdal::{
-    GdalDataType, copy_proj, create_dataset, get_gtiff_create_opts, get_gtiff_driver, open_dataset, open_dataset_for_update,
-    get_rasterband_as_vec, set_rasterband_from_vec,
+    GeoGrid, Raster, WriteOptions, read_raster, read_raster_info, write_raster,
     draw::{draw_geo_line_string_buffer, fill_geo_line_string_buffer, geo_ellipse_coverage, geo_line_string_coverage},
-    errors::OdinGdalError,
     warp::ResampleAlg,
 };
 
@@ -136,23 +134,21 @@ pub fn create_fuel_break_input (ef: &ElmFire, config: &ElmfireConfig)->Result<()
     // min width of sqrt(2) cells to avoid diagonal-only connections between cells (the level set front could pass through)
     let wide: Vec<&Barrier> = ef.barriers.iter().filter( |b| !b.is_air_drop() && !is_narrow_fuel_break( b, config)).collect();
     if !wide.is_empty() {
-        let mut ds = open_dataset_for_update( dir.join("fbfm40.tif"))?;
+        let path = dir.join("fbfm40.tif");
+        let mut fbfm: Raster<i16> = read_raster( &path, &[])?;
         for b in wide {
             let width = b.width.get::<meter>().max( lf_res * std::f64::consts::SQRT_2);
-            fill_geo_line_string_buffer( &mut ds, &b.geo_points(), width, config.fuel_break_fbfm40 as f64)?;
+            fill_geo_line_string_buffer( &mut fbfm, &b.geo_points(), width, config.fuel_break_fbfm40 as f64)?;
         }
+        write_raster( &path, &fbfm, &WriteOptions::gtiff().with_predictor())?;
     }
 
     //--- narrow fuel breaks: barriers.tif with the barrier width [m] (ELMFIRE breach threshold) for all cells that are
     // touched by the fuel break. This is gap free, i.e. the front can't pass through diagonal-only cell connections
     let mut narrow: Vec<&Barrier> = ef.barriers.iter().filter( |b| is_narrow_fuel_break( b, config)).collect();
     if !narrow.is_empty() {
-        let fbfm_ds = open_dataset( dir.join("fbfm40.tif"))?;
-        let (w,h) = fbfm_ds.raster_size();
-
-        let mut ds = create_dataset( &get_gtiff_driver(), dir.join("barriers.tif"), w, h, 1, GdalDataType::Float32, Some(get_gtiff_create_opts()))?;
-        copy_proj( &fbfm_ds, &mut ds)?; // same bbox, SRS and pixel resolution
-        ds.rasterband(1).and_then( |mut band| band.fill(0.0, None)).map_err( OdinGdalError::from)?; // cells without barriers
+        let grid: GeoGrid = read_raster_info( dir.join("fbfm40.tif"))?.grid; // same bbox, SRS and pixel resolution
+        let mut ds: Raster<f32> = Raster::filled( grid, 1, 0.0, None); // 0: cells without barriers
 
         // crossing fuel breaks should use the max width. Since the rasterizer replaces cell values we draw them in
         // ascending width order, i.e. the widest one is drawn last
@@ -161,7 +157,8 @@ pub fn create_fuel_break_input (ef: &ElmFire, config: &ElmfireConfig)->Result<()
             let width = b.width.get::<meter>();
             draw_geo_line_string_buffer( &mut ds, &b.geo_points(), width, width)?;
         }
-    } // ds is written when it goes out of scope
+        write_raster( dir.join("barriers.tif"), &ds, &WriteOptions::gtiff().with_predictor())?;
+    }
 
     Ok(())
 }
@@ -207,29 +204,30 @@ pub fn apply_air_drops (ef: &ElmFire, config: &ElmfireConfig)->Result<()> {
 }
 
 /// the per cell coverage of a drop footprint - bucket drops are ellipses, other drops are lines with a width
-fn drop_coverage (ds: &odin_gdal::Dataset, drop: &Barrier)->Result<Vec<(usize,usize,f64)>> {
+fn drop_coverage (grid: &GeoGrid, drop: &Barrier)->Result<Vec<(usize,usize,f64)>> {
     match &drop.value {
-        BarrierValue::GeoEllipse(ellipse) => Ok( geo_ellipse_coverage( ds, ellipse)?),
-        _ => Ok( geo_line_string_coverage( ds, &drop.geo_points(), drop.width.get::<meter>())?)
+        BarrierValue::GeoEllipse(ellipse) => Ok( geo_ellipse_coverage( grid, ellipse)?),
+        _ => Ok( geo_line_string_coverage( grid, &drop.geo_points(), drop.width.get::<meter>())?)
     }
 }
 
 fn apply_moisture_modifications (path: &Path, mods: &[(&Barrier, &MoistureModification)], config: &ElmfireConfig)->Result<()> {
-    let mut ds = open_dataset_for_update( path)?;
-    let n_bands = ds.raster_count();
-    let (n_cols, _) = ds.raster_size();
+    let mut ds: Raster<f32> = read_raster( path, &[])?;
+    let n_bands = ds.n_bands();
+    let n_cols = ds.width();
 
     // the per cell coverage of each drop (computed once)
     let mut coverages: Vec<Vec<(usize,usize,f64)>> = Vec::with_capacity( mods.len());
     for (drop, _) in mods {
-        coverages.push( drop_coverage( &ds, drop)?);
+        coverages.push( drop_coverage( &ds.grid, drop)?);
     }
 
+    let mut modified = false;
     for band in 1..=n_bands {
         let step = (band - 1) as u32; // band 1 is the full hour before the first ignition
         if !mods.iter().any( |(drop,_)| drop.step <= step) { continue }
 
-        let mut vs: Vec<f32> = get_rasterband_as_vec( &ds, band)?;
+        let vs = &mut ds.bands[band-1];
         let mut incs: HashMap<usize,f64> = HashMap::new(); // max increase per cell index
 
         for ((drop, m), coverage) in mods.iter().zip( coverages.iter()) {
@@ -250,9 +248,11 @@ fn apply_moisture_modifications (path: &Path, mods: &[(&Barrier, &MoistureModifi
         for (idx, inc) in incs {
             vs[idx] = (vs[idx] as f64 + inc) as f32;
         }
-        set_rasterband_from_vec( &mut ds, band, vs)?;
+        modified = true;
     }
 
+    // resampled moisture inputs use float predictor compression and tiles (see input::resample_to_lf_grid)
+    if modified { write_raster( path, &ds, &WriteOptions::gtiff().with_predictor_value(3).with_tiles(256))? }
     Ok(())
 }
 

@@ -313,3 +313,149 @@ pub fn to_fixed_level_geo_json<P: AsRef<Path>> (ds: &Dataset, band: usize, level
 
     Ok(())
 }
+
+/* #region contour polygons (value based) *************************************************************************/
+
+/// a polygon as a list of closed rings (the first one is the outer ring, the others are holes) of `[x,y]` points
+pub type Polygon = Vec<Vec<[f64;2]>>;
+
+/// the polygons of a contour band `lo <= v < hi` (`hi` is `None` for the band above the highest level)
+#[derive(Debug,Clone)]
+pub struct ContourPolygons {
+    pub lo: f64,
+    pub hi: Option<f64>,
+    pub polygons: Vec<Polygon>,
+}
+
+/// contour the row-major `values` of `grid` into polygons for the bands between the (ascending) `levels`, i.e. for
+/// `levels[i] <= v < levels[i+1]` and `v >= levels[last]`. The area below `levels[0]` is not returned. NaN values are
+/// treated as missing data. Polygons are simplified with `simplify_tolerance` (in CRS units, 0 for no simplification)
+/// and rings (outer rings or holes) with an area smaller than `min_ring_area` (in CRS units²) are dropped.
+/// Coordinates of the result are in the `Crs` of the grid. Bands without polygons are not included
+pub fn contour_polygons (values: &[f32], grid: &crate::GeoGrid, levels: &[f64], simplify_tolerance: f64, min_ring_area: f64)->Result<Vec<ContourPolygons>> {
+    use gdal::{DriverManager, raster::Buffer, vector::{LayerAccess, LayerOptions, OGRFieldType, geometry_type_flatten}};
+
+    if values.len() != grid.len() { return Err( misc_error( format!("contour value count {} does not match grid size {}", values.len(), grid.len()))) }
+    if levels.is_empty() { return Ok( Vec::new()) }
+
+    let ds = grid.create_mem_ds::<f32>( 1)?;
+    let mut band = ds.rasterband(1)?;
+    band.write( (0,0), (grid.width, grid.height), &mut Buffer::new( (grid.width, grid.height), values.to_vec()))?;
+
+    let srs = grid.crs.as_ref().map( |crs| crs.to_spatial_ref()).transpose()?;
+    let mut vds = DriverManager::get_driver_by_name("MEM")?.create_vector_only( "")?;
+    let mut layer = vds.create_layer( LayerOptions { name: "contour", srs: srs.as_ref(), ty: OGRwkbGeometryType::wkbMultiPolygon, options: None })?;
+    layer.create_defn_fields( &[ ("lo", OGRFieldType::OFTReal), ("hi", OGRFieldType::OFTReal) ])?;
+
+    // GDAL does not create the polygons above the highest level, hence we add one above the max value
+    let highest = *levels.last().unwrap();
+    let top = (values.iter().cloned().filter( |v| !v.is_nan()).fold( f32::MIN, f32::max) as f64).max( highest) + 1.0;
+    let level_list: Vec<String> = levels.iter().chain( std::iter::once( &top)).map( |l| l.to_string()).collect();
+    let mut opts = CslStringList::new();
+    opts.add_string( &format!("FIXED_LEVELS={}", level_list.join(",")))?;
+    opts.add_string( "POLYGONIZE=YES")?;
+    opts.add_string( "ELEV_FIELD_MIN=0")?;
+    opts.add_string( "ELEV_FIELD_MAX=1")?;
+
+    reset_last_gdal_error();
+    let err = unsafe { GDALContourGenerateEx( band.c_rasterband(), layer.c_layer() as *mut _, opts.as_ptr(), None, null_mut()) };
+    if err != gdal_sys::CPLErr::CE_None { return Err( last_gdal_error()) }
+
+    let eps = 1e-6 * (1.0 + highest.abs());
+    let mut bands = Vec::new();
+    for f in layer.features() {
+        let lo = f.field_as_double(0)?.unwrap_or( f64::MIN);
+        if lo < levels[0] - eps { continue } // the area below the lowest level
+        let hi = f.field_as_double(1)?.filter( |v| *v <= highest + eps && *v > lo); // top band has no upper limit
+        let Some(geom) = f.geometry() else { continue };
+
+        let geom = if simplify_tolerance > 0.0 { geom.simplify_preserve_topology( simplify_tolerance)? } else { geom.clone() };
+        let mut polygons = Vec::new();
+        collect_polygons( &geom, min_ring_area, &mut polygons);
+        if !polygons.is_empty() { bands.push( ContourPolygons { lo, hi, polygons }) }
+    }
+    bands.sort_by( |a,b| a.lo.total_cmp( &b.lo));
+    return Ok(bands);
+
+    fn collect_polygons (geom: &gdal::vector::Geometry, min_ring_area: f64, polygons: &mut Vec<Polygon>) {
+        match geometry_type_flatten( geom.geometry_type()) {
+            OGRwkbGeometryType::wkbPolygon => {
+                let mut rings = Vec::new();
+                for i in 0..geom.geometry_count() {
+                    let mut pts = Vec::new();
+                    geom.get_geometry(i).get_points( &mut pts);
+                    let ring: Vec<[f64;2]> = pts.iter().map( |p| [p.0, p.1]).collect();
+                    if ring.len() < 4 || ring_area( &ring) < min_ring_area {
+                        if i == 0 { return } else { continue } // drop small polygon (outer ring) or hole
+                    }
+                    rings.push( ring);
+                }
+                if !rings.is_empty() { polygons.push( rings) }
+            }
+            OGRwkbGeometryType::wkbMultiPolygon | OGRwkbGeometryType::wkbGeometryCollection => {
+                for i in 0..geom.geometry_count() { collect_polygons( &geom.get_geometry(i), min_ring_area, polygons) }
+            }
+            _ => {}
+        }
+    }
+
+    /// area of a closed ring (shoelace)
+    fn ring_area (ring: &[[f64;2]])->f64 {
+        let mut a = 0.0;
+        for w in ring.windows(2) { a += w[0][0] * w[1][1] - w[1][0] * w[0][1] }
+        (a / 2.0).abs()
+    }
+}
+
+/* #endregion contour polygons */
+
+/* #region contour polygon files ****************************************************************************************/
+
+/// write contour polygons of band number `band` (1-based) of `raster` for value ranges of `interval` width to a vector
+/// file (format by file extension, e.g. GeoJSON for "*.json"). Each feature is a (Multi)Polygon for a `[min,max]` value
+/// range with `attr_min`/`attr_max` attributes. Adjacent ranges share edges, i.e. there are no gaps or overlaps
+pub fn write_contour_polygons<T: crate::Pixel> (raster: &crate::Raster<T>, band: usize, interval: f64,
+                                               attr_min: &str, attr_max: &str, path: impl AsRef<Path>)->Result<()> {
+    let ds = raster.to_mem_ds()?;
+    let mut contourer = ContourBuilder::new( &ds, path)?;
+    contourer
+        .set_band( band as i32)
+        .set_interval( interval)
+        .set_poly()
+        .set_attr_min_name( attr_min)?
+        .set_attr_max_name( attr_max)?
+        .set_quiet()
+        .exec()
+}
+
+/// write contour lines of band number `band` (1-based) of `raster` for the given (ascending) `levels` to a vector file
+/// (format by file extension, e.g. GeoJSON). Each feature is a LineString with the level as `attr` attribute
+pub fn write_fixed_level_contour_lines<T: crate::Pixel> (raster: &crate::Raster<T>, band: usize, levels: &[f64], attr: &str,
+                                                        path: impl AsRef<Path>)->Result<()> {
+    let ds = raster.to_mem_ds()?;
+    let mut contourer = ContourBuilder::new( &ds, path)?;
+    contourer
+        .set_band( band as i32)
+        .set_attr_name( attr)?
+        .set_fixed_levels( levels)
+        .set_quiet()
+        .exec()
+}
+
+/// write contour polygons of band number `band` (1-based) of `raster` for the value ranges between the given (ascending)
+/// `levels` to a vector file. Each feature is a (Multi)Polygon with `attr_min`/`attr_max` attributes for its range
+pub fn write_fixed_level_contour_polygons<T: crate::Pixel> (raster: &crate::Raster<T>, band: usize, levels: &[f64],
+                                                           attr_min: &str, attr_max: &str, path: impl AsRef<Path>)->Result<()> {
+    let ds = raster.to_mem_ds()?;
+    let mut contourer = ContourBuilder::new( &ds, path)?;
+    contourer
+        .set_band( band as i32)
+        .set_attr_min_name( attr_min)?
+        .set_attr_max_name( attr_max)?
+        .set_fixed_levels( levels)
+        .set_poly()
+        .set_quiet()
+        .exec()
+}
+
+/* #endregion contour polygon files */

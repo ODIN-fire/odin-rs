@@ -15,24 +15,14 @@
  */
 
 use std::path::{Path, PathBuf};
-use odin_gdal::{gdal::raster::ResampleAlg, Buffer, Dataset, DriverManager, SpatialRef};
+use odin_build::TestDir;
+use odin_gdal::{Crs, GeoGrid, Raster, RasterFormat, RasterReader, Resampling, WriteOptions, write_raster};
 use odin_dem::{raycast::NO_DATA_HEIGHT, build_dem_vrt, encode_dem_file, encoding::{DemSourceInfo, F32_NODATA}, DemBlockCache, DemEncoding, EncodeOptions};
 
 const N: usize = 1200;          // pixels per source tile
 const RES: f64 = 1.0 / 1200.0;  // 3 arcsec
 const SRC_NODATA: f32 = -999999.0;
 
-struct TestDir(PathBuf);
-impl TestDir {
-    fn new (name: &str)->Self {
-        let path = std::env::temp_dir().join( format!("odin_dem_test_{name}_{}", std::process::id()));
-        std::fs::create_dir_all( &path).unwrap();
-        TestDir(path)
-    }
-}
-impl Drop for TestDir {
-    fn drop (&mut self) { let _ = std::fs::remove_dir_all( &self.0); }
-}
 
 /// synthetic Float32 source height at (lon,lat), None for NoData
 fn height (lon: f64, lat: f64)->Option<f64> {
@@ -42,10 +32,6 @@ fn height (lon: f64, lat: f64)->Option<f64> {
 
 /// create a 1x1 deg source tile in the original 3DEP format (Float32, NoData -999999, strips) with SW corner at (lon0,lat0)
 fn create_source (path: &Path, lon0: f64, lat0: f64) {
-    let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
-    let mut ds = driver.create_with_band_type::<f32,_>( path, N, N, 1).unwrap();
-    ds.set_geo_transform( &[lon0, RES, 0.0, lat0 + 1.0, 0.0, -RES]).unwrap();
-    ds.set_spatial_ref( &SpatialRef::from_epsg(4269).unwrap()).unwrap();
     let mut data = Vec::with_capacity( N*N);
     for iy in 0..N {
         for ix in 0..N {
@@ -53,9 +39,9 @@ fn create_source (path: &Path, lon0: f64, lat0: f64) {
             data.push( height( lon, lat).map( |h| h as f32).unwrap_or( SRC_NODATA));
         }
     }
-    let mut band = ds.rasterband(1).unwrap();
-    band.set_no_data_value( Some( SRC_NODATA as f64)).unwrap();
-    band.write( (0,0), (N,N), &mut Buffer::new( (N,N), data)).unwrap();
+    let grid = GeoGrid::north_up( lon0, lat0 + 1.0, RES, RES, N, N, Crs::Epsg(4269));
+    let raster = Raster::from_bands( grid, vec![data], Some( SRC_NODATA as f64)).unwrap();
+    write_raster( path, &raster, &WriteOptions::new( RasterFormat::GTiff)).unwrap(); // uncompressed strips
 }
 
 fn create_sources (dir: &Path)->Vec<PathBuf> {
@@ -70,8 +56,8 @@ fn create_sources (dir: &Path)->Vec<PathBuf> {
 
 fn check_encoding (enc: DemEncoding) {
     let td = TestDir::new( &format!("enc_{enc}"));
-    let sources = create_sources( &td.0);
-    let out_dir = td.0.join( enc.to_string());
+    let sources = create_sources( td.path());
+    let out_dir = td.join( enc.to_string());
     std::fs::create_dir_all( &out_dir).unwrap();
 
     let opts = EncodeOptions::default();
@@ -116,13 +102,11 @@ fn check_encoding (enc: DemEncoding) {
     }
 
     // resampled read of the whole VRT (uses source overviews)
-    let ds = Dataset::open( &vrt_path).unwrap();
-    let band = ds.rasterband(1).unwrap();
+    let reader = RasterReader::open( &vrt_path).unwrap();
     let t0 = std::time::Instant::now();
-    let buf: Buffer<f64> = band.read_as( (0,0), (2*N, 2*N), (75,75), Some(ResampleAlg::Bilinear)).unwrap();
+    let data = reader.read_window_resampled::<f64>( 1, 0, 0, 2*N, 2*N, 75, 75, Resampling::Bilinear).unwrap();
     println!("  resampled 75x75 read: {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
-    let nodata = band.no_data_value().unwrap();
-    let data = buf.data();
+    let nodata = reader.nodata(1).unwrap();
     let n_nodata = data.iter().filter( |v| **v == nodata).count();
     assert!( n_nodata > 0 && n_nodata < data.len() / 10, "{n_nodata} nodata pixels");
     for v in data.iter().filter( |v| **v != nodata) {
@@ -143,27 +127,23 @@ fn test_f32 () { check_encoding( DemEncoding::F32); }
 #[test]
 fn test_clamping_and_errors () {
     let td = TestDir::new("enc_errors");
-    let src = td.0.join("high.tif");
-    let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
-    let mut ds = driver.create_with_band_type::<f32,_>( &src, 64, 64, 1).unwrap();
-    ds.set_geo_transform( &[-122.0, RES, 0.0, 38.0, 0.0, -RES]).unwrap();
-    ds.set_spatial_ref( &SpatialRef::from_epsg(4269).unwrap()).unwrap();
+    let src = td.join("high.tif");
     let data: Vec<f32> = (0..64*64).map( |i| if i < 10 { 7000.0 } else if i < 15 { -600.0 } else { 100.0 }).collect();
-    ds.rasterband(1).unwrap().write( (0,0), (64,64), &mut Buffer::new( (64,64), data)).unwrap();
-    drop(ds);
+    let grid = GeoGrid::north_up( -122.0, 38.0, RES, RES, 64, 64, Crs::Epsg(4269));
+    write_raster( &src, &Raster::from_bands( grid, vec![data], None).unwrap(), &WriteOptions::new( RasterFormat::GTiff)).unwrap();
 
-    let dst = td.0.join("high_u16.tif");
+    let dst = td.join("high_u16.tif");
     let stats = encode_dem_file( &src, &dst, DemEncoding::U16, &EncodeOptions::default()).unwrap();
     assert_eq!( stats.n_clamped, 15); // above 6053.5m and below -499.9m
     assert_eq!( stats.n_nodata, 0);
 
     // encoding mismatch
-    assert!( build_dem_vrt( &[dst.clone()], td.0.join("x.vrt"), DemEncoding::F32).is_err());
-    assert!( build_dem_vrt( &[src.clone()], td.0.join("x.vrt"), DemEncoding::U16).is_err());
-    assert!( build_dem_vrt( &[], td.0.join("x.vrt"), DemEncoding::U16).is_err());
+    assert!( build_dem_vrt( &[dst.clone()], td.join("x.vrt"), DemEncoding::F32).is_err());
+    assert!( build_dem_vrt( &[src.clone()], td.join("x.vrt"), DemEncoding::U16).is_err());
+    assert!( build_dem_vrt( &[], td.join("x.vrt"), DemEncoding::U16).is_err());
 
     // F32 VRT of a source without overviews works but warns
-    let stats = build_dem_vrt( &[src], td.0.join("f32.vrt"), DemEncoding::F32).unwrap();
+    let stats = build_dem_vrt( &[src], td.join("f32.vrt"), DemEncoding::F32).unwrap();
     println!("warnings: {:?}", stats.warnings);
     assert!( stats.warnings.len() == 1 && stats.warnings[0].contains("no overviews"));
 }

@@ -17,11 +17,10 @@
 #![allow(unused)]
 
 use std::{path::Path,fs::File,io::Write};
-use gdal::Dataset;
 use clap;
 use anyhow::{Result, anyhow};
 use odin_common::define_cli;
-use odin_gdal::{RasterAttributeTable};
+use odin_gdal::read_attribute_table;
 
 /// this tool is used to create ODIN or gdal color maps from partial landfire.gov
 /// downloads which contain color maps encoded as raster attribute tables (RAT) inside
@@ -35,19 +34,17 @@ define_cli! { ARGS [about="create color table from landfire.gov EVT dataset"] =
 
 fn main()->Result<()> {
     let src_path = Path::new(ARGS.src_path.as_str());
-    let ds = Dataset::open(src_path)?;
-
-    if let Some(rat) = RasterAttributeTable::from_dataset( &ds, 1) {
+    if let Some(rat) = read_attribute_table( src_path, 1)? {
         if ARGS.format == "odin" {
             let mut file = File::create( &ARGS.tgt_path)?;
             writeln!( file, "[");
 
-            for row in 0..rat.n_rows {
-                if let Some(v) = rat.get_i64_rat_field( row, 0)
-                && let Some(name) = rat.get_string_rat_field( row, 2)
-                && let Some(r) = rat.get_i64_rat_field( row, 14)
-                && let Some(g) = rat.get_i64_rat_field( row, 15)
-                && let Some(b) = rat.get_i64_rat_field( row, 16) {
+            for row in 0..rat.n_rows() {
+                if let Some(v) = rat.get_i64( row, 0)
+                && let Some(name) = rat.get_str( row, 2)
+                && let Some(r) = rat.get_i64( row, 14)
+                && let Some(g) = rat.get_i64( row, 15)
+                && let Some(b) = rat.get_i64( row, 16) {
                     let clr = format!("{:02x}{:02x}{:02x}", r, g, b);
                     //let a = if &name == "Fill-NoData" { 0 } else { 255 };
                     if row > 0 {
@@ -64,12 +61,12 @@ fn main()->Result<()> {
         } else if ARGS.format == "gdal" {
             let mut file = File::create( &ARGS.tgt_path)?;
 
-            for row in 0..rat.n_rows {
-                if let Some(v) = rat.get_i64_rat_field( row, 0)
-                && let Some(name) = rat.get_string_rat_field( row, 2)
-                && let Some(r) = rat.get_i64_rat_field( row, 14)
-                && let Some(g) = rat.get_i64_rat_field( row, 15)
-                && let Some(b) = rat.get_i64_rat_field( row, 16) {
+            for row in 0..rat.n_rows() {
+                if let Some(v) = rat.get_i64( row, 0)
+                && let Some(name) = rat.get_str( row, 2)
+                && let Some(r) = rat.get_i64( row, 14)
+                && let Some(g) = rat.get_i64( row, 15)
+                && let Some(b) = rat.get_i64( row, 16) {
                     //let a = if &name == "Fill-NoData" { 0 } else { 255 };
                     writeln!(file, "{:5} {:3} {:3} {:3}", v, r, g, b );
                 }

@@ -18,10 +18,7 @@ use axum::{http::{header::CONTENT_TYPE, HeaderMap, HeaderValue}, response::IntoR
 use errors::{invalid_filename, op_failed};
 use serde::{Deserialize, Serialize};
 use tokio::io;
-use odin_gdal::{
-    create_wh_image_from_ds, csl_string_list, get_driver_name_for_extension, CslStringList, Dataset, Driver, SpatialRef,
-    warp::SimpleWarpBuilder, geods::fname_decimals,
-};
+use odin_gdal::{Crs, RasterFormat, WarpTarget, WriteOptions, get_driver_name_for_extension, warp_file, geods::fname_decimals};
 pub use odin_gdal::warp::ResampleAlg; // so that clients don't need to depend on odin_gdal
 use odin_common::{fname::FilenameBuilder, fs::{self,EnvPathBuf}, net::{download_url, mime_type_for_extension, api_key_headers, post_json_query_with_key, ApiKey, NO_HEADERS}, BoundingBox};
 use odin_build::define_load_config;
@@ -95,11 +92,11 @@ impl DemImgType {
         }
     }
 
-    // unfortunately we can't do this as a static ref since CslStringList has mutable fields
-    pub fn gdal_create_options(&self) -> Option<CslStringList> {
+    /// format and creation options of DEM image files (DEFLATE compressed GeoTIFFs with predictor)
+    pub fn write_options(&self) -> WriteOptions {
         match *self {
-            DemImgType::PNG => None,
-            DemImgType::TIF => Some( csl_string_list!("COMPRESS=DEFLATE", "PREDICTOR=2").unwrap() ) // Ok to panic since this is static
+            DemImgType::PNG => WriteOptions::new( RasterFormat::Png),
+            DemImgType::TIF => WriteOptions::gtiff().with_predictor()
         }
     }
 
@@ -198,8 +195,6 @@ pub fn dem_cache_dir()->PathBuf {
 
 //--- main lib entry
 
-const DEM_OPTS: &[&'static str] = &[ "COMPRESS=DEFLATE", "PREDICTOR=2"];
-
 pub fn get_local_res_file_path<P> ( vrt_file: &P, bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: f64, alg: ResampleAlg,
                                     img_type: DemImgType, cache_dir: &PathBuf) -> Result<PathBuf>
     where P: AsRef<Path>
@@ -228,8 +223,8 @@ pub fn get_wh_dem<P> (bbox: &BoundingBox<f64>, srs: DemSRS, width: u32, height: 
     vrt_path.try_exists()?;
 
     if !file_path.exists() {
-        let create_opts = img_type.gdal_create_options();
-        odin_gdal::create_wh_image_from_ds( bbox, srs.epsg(), width, height, img_type.file_extension(), &create_opts, &vrt_path, &file_path)?;
+        let tgt = WarpTarget::new( Crs::Epsg( srs.epsg())).with_bounds( bbox.west, bbox.south, bbox.east, bbox.north).with_size( width as usize, height as usize);
+        warp_file( vrt_path, file_path, &tgt, &img_type.write_options())?; // written atomically
     } else {
         fs::set_accessed(&file_path)?; // update atime so that we could use it for LRU cache bounds
     }
@@ -249,25 +244,12 @@ pub fn get_res_dem<P> (bbox: &BoundingBox<f64>, srs: DemSRS, res_x: f64, res_y: 
     vrt_path.try_exists()?;
 
     if !file_path.exists() {
-        let create_opts = img_type.gdal_create_options();
-        let img_extension = img_type.file_extension();
-        let driver_name = get_driver_name_for_extension( img_extension).ok_or(OdinDemError::OpFailedError(format!("unsupported image type {}", img_extension)))?;
-        let src_ds = Dataset::open(&vrt_path)?;
-        let tgt_srs = SpatialRef::from_epsg( srs.epsg())?;
-
-        let mut warp = SimpleWarpBuilder::new( &src_ds, file_path)?;
-
-        warp.set_tgt_srs( &tgt_srs);
-        warp.set_tgt_extent_from_bbox( bbox);
-        warp.set_tgt_resolution( res_x, res_y);
-        warp.set_resample_alg( alg);
-        warp.set_tgt_format( driver_name)?;
+        let tgt = WarpTarget::new( Crs::Epsg( srs.epsg())).with_bounds( bbox.west, bbox.south, bbox.east, bbox.north)
+            .with_resolution( res_x, res_y).with_resampling( alg.into());
 
         // source nodata is mapped to the target nodata, which defaults to the source nodata. Clients that cannot handle
         // nodata (e.g. WindNinja) have to replace it with regular values (see odin_gdal::replace_nodata_in_file())
-
-        if let Some(opts) = &create_opts { warp.set_create_options( opts); }
-        warp.exec()?;
+        warp_file( vrt_path, file_path, &tgt, &img_type.write_options())?; // written atomically
 
     } else {
         fs::set_accessed( &file_path)?; // update atime so that we could use it for LRU cache bounds

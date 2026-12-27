@@ -35,7 +35,7 @@ use odin_common::{
     cartesian3::Cartesian3, cartographic::Cartographic, geo::GeoPoint,
     utm::{UtmPoint, UtmZone, geo_to_utm_zone, naive_utm_zone, utm_to_geo}
 };
-use odin_gdal::{Buffer, Dataset, apps::{translate, warp}};
+use odin_gdal::{RasterFormat, WriteOptions, apps::warp_files_to_raster, write_raster};
 use crate::{
     Overpass,
     copernicus::{TileKdTree, get_swath_tiles_with_margin},
@@ -236,35 +236,25 @@ pub async fn get_overpass_tone (client: &Client, l1c: &Arc<dyn L1cSource>, kdtre
 pub fn render_snapshot (l1c: &Arc<dyn L1cSource>, tiles: &[L1cTile], grid: &SnapshotGrid, tone: Option<&ToneCorrection>, quality: u8, img_path: &Path)->Result<()> {
     if tiles.is_empty() { return Err( op_failed!("no tiles")) }
 
-    let srcs: Vec<Dataset> = tiles.iter().map( |t| {
-        let path = l1c.band_path( t, band::TCI);
-        Dataset::open( &path).map_err( |e| op_failed!("failed to open {path}: {e}"))
-    }).collect::<Result<Vec<_>>>()?;
-    let src_refs: Vec<&Dataset> = srcs.iter().collect();
+    let srcs: Vec<String> = tiles.iter().map( |t| l1c.band_path( t, band::TCI)).collect();
+    let src_refs: Vec<&str> = srcs.iter().map( |s| s.as_str()).collect();
 
     let t_srs = format!("EPSG:{}", grid.epsg());
     let te: Vec<String> = [grid.west, grid.south(), grid.east(), grid.north].iter().map( |v| format!("{v}")).collect();
     let (ts_w, ts_h) = (grid.width.to_string(), grid.height.to_string());
-    let ds = warp( &src_refs, "snapshot", &[
-        "-of", "MEM", "-t_srs", &t_srs, "-te", &te[0], &te[1], &te[2], &te[3], "-ts", &ts_w, &ts_h,
+    let mut raster = warp_files_to_raster::<u8>( &src_refs, &[
+        "-t_srs", &t_srs, "-te", &te[0], &te[1], &te[2], &te[3], "-ts", &ts_w, &ts_h,
         "-r", "near", "-srcnodata", "0", "-wo", "INIT_DEST=0", "-multi", "-wo", "NUM_THREADS=ALL_CPUS"
     ])?;
 
     if let Some(tone) = tone {
-        let size = (grid.width, grid.height);
         for c in 0..3 {
             let lut = tone.lut(c);
-            let mut band = ds.rasterband( c+1)?;
-            let buf = band.read_as::<u8>( (0,0), size, size, None)?;
-            let (_, mut data) = buf.into_shape_and_vec();
-            for v in data.iter_mut() { *v = lut[*v as usize] }
-            let mut buf = Buffer::new( size, data);
-            band.write( (0,0), size, &mut buf)?;
+            for v in raster.bands[c].iter_mut() { *v = lut[*v as usize] }
         }
     }
 
-    let q = format!("QUALITY={}", quality.clamp(1,100));
-    translate( &ds, img_path, &["-of", "JPEG", "-co", &q])?;
+    write_raster( img_path, &raster, &WriteOptions::new( RasterFormat::Jpeg).with_quality( quality))?;
 
     let aux = PathBuf::from( format!("{}.aux.xml", img_path.display())); // geo-referencing is in our metadata
     if aux.is_file() { let _ = std::fs::remove_file( aux); }

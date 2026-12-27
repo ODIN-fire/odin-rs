@@ -27,7 +27,7 @@
 
 use std::path::Path;
 use chrono::{DateTime, Utc};
-use gdal::{Dataset, Metadata, spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef}};
+use odin_gdal::{Crs, CrsTransform, GeoGrid, Raster, read_raster};
 
 use odin_wx::profile::{
     ProfileLevel, ProfilePoint, WindProfiles, WindSample, hypsometric_thickness, isa_temperature_at, rh_from_dew_point
@@ -63,27 +63,25 @@ struct Band {
 /// The sample points are the native grid cell centers
 pub fn read_wind_profile_file<P: AsRef<Path>>(path: P) -> Result<WindProfiles> {
     let path = path.as_ref();
-    let ds = Dataset::open(path).map_err(|e| op_failed(format!("failed to open {path:?}: {e}")))?;
-    let (nx, ny) = ds.raster_size();
+    let raster: Raster<f32> = read_raster(path, &[]).map_err(|e| op_failed(e))?;
+    let (nx, ny) = (raster.width(), raster.height());
     let np = nx * ny;
 
     //--- read all bands we know
-    let mut bands: Vec<Band> = Vec::with_capacity(ds.raster_count());
+    let mut bands: Vec<Band> = Vec::with_capacity(raster.n_bands());
     let mut valid_time: Option<i64> = None;
 
-    for bi in 1..=ds.raster_count() {
-        let band = ds.rasterband(bi).map_err(|e| op_failed(e))?;
-        let element = band.metadata_item("GRIB_ELEMENT", "").unwrap_or_default();
-        let Some(level) = band.metadata_item("GRIB_SHORT_NAME", "").and_then(|s| parse_grib_level(&s)) else { continue };
+    let Raster { grid, bands: values, band_info, .. } = raster;
+    for (mut data, info) in values.into_iter().zip(band_info.iter()) {
+        let element = info.metadata_item("GRIB_ELEMENT").unwrap_or_default().to_string();
+        let Some(level) = info.metadata_item("GRIB_SHORT_NAME").and_then(|s| parse_grib_level(s)) else { continue };
         if !matches!(element.as_str(), "UGRD" | "VGRD" | "HGT" | "TMP" | "DPT") { continue }
 
-        if let Some(t) = band.metadata_item("GRIB_VALID_TIME", "").and_then(|s| s.trim().parse::<i64>().ok()) {
+        if let Some(t) = info.metadata_item("GRIB_VALID_TIME").and_then(|s| s.trim().parse::<i64>().ok()) {
             if *valid_time.get_or_insert(t) != t { return Err(op_failed(format!("multiple valid times in {path:?}"))) }
         }
 
-        let nodata = band.no_data_value();
-        let mut data: Vec<f32> = band.read_band_as::<f32>().map_err(|e| op_failed(e))?.into_shape_and_vec().1;
-        if let Some(nd) = nodata {
+        if let Some(nd) = info.nodata {
             data.iter_mut().for_each(|x| if *x as f64 == nd { *x = f32::NAN });
         }
         if data.len() != np { return Err(op_failed(format!("unexpected band size in {path:?}"))) }
@@ -108,7 +106,7 @@ pub fn read_wind_profile_file<P: AsRef<Path>>(path: P) -> Result<WindProfiles> {
     if levels.is_empty() { return Err(op_failed(format!("no wind levels in {path:?}"))) }
 
     //--- grid geometry: cell center lon/lat and grid-to-earth rotation angles
-    let (points, angles) = grid_geometry(&ds, nx, ny)?;
+    let (points, angles) = grid_geometry(&grid)?;
     let sfc_hgt = find("HGT", GribLevel::Surface);
     let points: Vec<ProfilePoint> = points.into_iter().enumerate()
         .map(|(i, (lon, lat))| ProfilePoint::new(lon, lat, sfc_hgt.map(|h| h[i]).unwrap_or(f32::NAN)))
@@ -199,13 +197,11 @@ fn fill_isobaric_heights(prof: &mut [WindSample], isobaric: &[(usize, f32)]) {
 }
 
 /// compute cell center lon/lat and (sin,cos) of the angle between grid x-axis and true east for each grid cell
-fn grid_geometry(ds: &Dataset, nx: usize, ny: usize) -> Result<(Vec<(f64, f64)>, Vec<(f32, f32)>)> {
-    let gt = ds.geo_transform().map_err(|e| op_failed(e))?;
-    let mut src_srs = ds.spatial_ref().map_err(|e| op_failed(e))?;
-    src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
-    let mut tgt_srs = SpatialRef::from_epsg(4326).map_err(|e| op_failed(e))?;
-    tgt_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
-    let ct = CoordTransform::new(&src_srs, &tgt_srs).map_err(|e| op_failed(e))?;
+fn grid_geometry(grid: &GeoGrid) -> Result<(Vec<(f64, f64)>, Vec<(f32, f32)>)> {
+    let (nx, ny) = (grid.width, grid.height);
+    let gt = grid.geo_transform;
+    let crs = grid.crs.as_ref().ok_or_else(|| op_failed("no spatial reference system in grid"))?;
+    let ct = CrsTransform::new(crs, &Crs::WGS84).map_err(|e| op_failed(e))?;
 
     let np = nx * ny;
     let dx = gt[1] * 0.1; // small step along grid x-axis to determine local orientation
@@ -219,7 +215,7 @@ fn grid_geometry(ds: &Dataset, nx: usize, ny: usize) -> Result<(Vec<(f64, f64)>,
             xs.push(x + dx); ys.push(y);
         }
     }
-    ct.transform_coords(&mut xs, &mut ys, &mut []).map_err(|e| op_failed(e))?;
+    ct.transform_points(&mut xs, &mut ys).map_err(|e| op_failed(e))?;
 
     let mut points = Vec::with_capacity(np);
     let mut angles = Vec::with_capacity(np);

@@ -47,12 +47,7 @@ use odin_common::if_let;
 use odin_common::s3::{S3Client, S3Object, create_s3_client, download_s3_object, get_s3_objects};
 use odin_common::{datetime::full_hour, ranges::LinearRange};
 use odin_dem::DemSource;
-use odin_gdal::gdal::{DatasetOptions, GdalOpenFlags};
-use odin_gdal::{Dataset, GdalValueType, Metadata, MetadataEntry}; // gdal re-exports
-use odin_gdal::{
-    GridPoint, find_grid_points_in_slice, get_grid_point_values, get_linear_range, nc_dataset,
-    quiet_nc_dataset,
-};
+use odin_gdal::{GridPoint, Pixel, RasterReader};
 
 mod errors;
 pub use errors::*;
@@ -526,22 +521,48 @@ fn find_fire_pixels_in_slice(i1: usize, row: &[u16], grid_points: &mut Vec<GridP
     }
 }
 
+/// the stored values of `var` at the grid points `pts`, with nodata (and unreadable) values replaced by `sub_nodata`
+fn grid_point_values<T: Pixel + Into<f64>, U> (path: &Path, var: &str, sub_nodata: T, pts: &[GridPoint<U>]) -> Result<Vec<T>> {
+    let reader = RasterReader::open_nc_var(path, var)?;
+    let nodata = reader.nodata(1);
+    Ok(pts.iter().map(|p| {
+        let v = reader.read_value::<T>(1, p.i0, p.i1).unwrap_or(sub_nodata);
+        if nodata.is_some_and(|nd| v.into() == nd) { sub_nodata } else { v }
+    }).collect())
+}
+
+/// the linear (physical) coordinate range of a 1D (scaled) netCDF coordinate variable
+fn linear_range(path: &Path, var: &str) -> Result<LinearRange<f64>> {
+    let reader = RasterReader::open_nc_var(path, var)?;
+    let n = reader.grid().width;
+    let bi = reader.band_info(1);
+    let scale = bi.and_then(|b| b.scale).unwrap_or(1.0);
+    let offset = bi.and_then(|b| b.offset).unwrap_or(0.0);
+
+    // based on the whole range to minimize truncation errors
+    let first = reader.read_value::<f64>(1, 0, 0)? * scale + offset;
+    let last = reader.read_value::<f64>(1, n - 1, 0)? * scale + offset;
+    let inc = if n > 1 { (last - first) / ((n - 1) as f64) } else { 0.0 }; // n values span n-1 increments
+    Ok(LinearRange::new(first, inc, n))
+}
+
 pub fn read_goesr_data(data: &GoesrData) -> Result<GoesrHotspotSet> {
-    let mask_ds = quiet_nc_dataset(&data.file, "Mask")?;
-    let proj = GoesrProjection::from_dataset(&mask_ds)?;
-    let hs = find_grid_points_in_slice(&mask_ds, 1, find_fire_pixels_in_slice)?;
+    let path = data.file.as_path();
+    let mask = RasterReader::open_nc_var(path, "Mask")?;
+    let proj = GoesrProjection::from_metadata(mask.metadata())?;
+    let mut hs: Vec<GridPoint<u16>> = Vec::new();
+    for i1 in 0..mask.grid().height { // row by row to avoid reading full disk grids at once
+        let row = mask.read_window::<u16>(1, 0, i1, mask.grid().width, 1)?;
+        find_fire_pixels_in_slice(i1, &row, &mut hs);
+    }
 
-    let area: Vec<f32> =
-        get_grid_point_values(&quiet_nc_dataset(&data.file, "Area")?, 1, f32::NAN, &hs)?;
-    let power: Vec<f32> =
-        get_grid_point_values(&quiet_nc_dataset(&data.file, "Power")?, 1, f32::NAN, &hs)?;
-    let temp: Vec<f32> =
-        get_grid_point_values(&quiet_nc_dataset(&data.file, "Temp")?, 1, f32::NAN, &hs)?;
-    let dqf: Vec<u8> =
-        get_grid_point_values(&quiet_nc_dataset(&data.file, "DQF")?, 1, DQF_UNKNOWN, &hs)?;
+    let area: Vec<f32> = grid_point_values(path, "Area", f32::NAN, &hs)?;
+    let power: Vec<f32> = grid_point_values(path, "Power", f32::NAN, &hs)?;
+    let temp: Vec<f32> = grid_point_values(path, "Temp", f32::NAN, &hs)?;
+    let dqf: Vec<u8> = grid_point_values(path, "DQF", DQF_UNKNOWN, &hs)?;
 
-    let x_range = get_linear_range::<f64>(&nc_dataset(&data.file, "x")?, 1)?;
-    let y_range = get_linear_range::<f64>(&nc_dataset(&data.file, "y")?, 1)?;
+    let x_range = linear_range(path, "x")?;
+    let y_range = linear_range(path, "y")?;
 
     let mut hotspots: Vec<GoesrHotspot> = Vec::with_capacity(hs.len());
     for (i, p) in hs.iter().enumerate() {

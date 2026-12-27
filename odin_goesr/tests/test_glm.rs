@@ -196,14 +196,14 @@ fn test_fed_png () {
     let mut grid = FedGrid::new( &bbox, DEFAULT_FED_CELL_DEG);
     process_glm_bytes( "glm_test3.nc", bytes, &bbox, true, GLM_NADIR_PIXEL_KM, &mut grid).unwrap();
 
-    let path = std::env::temp_dir().join( format!("odin_glm_test_fed_{}.png", std::process::id()));
+    let tmp = odin_build::TestDir::new( "glm_fed_png");
+    let path = tmp.join( "fed.png");
     save_u8_png( &path, grid.width, grid.height, grid.to_smoothed_sqrt_u8( DEFAULT_FED_SMOOTH_KM)).unwrap();
-    let ds = odin_gdal::gdal::Dataset::open( &path).unwrap();
-    assert_eq!( ds.raster_size(), (grid.width, grid.height));
+    let info = odin_gdal::read_raster_info( &path).unwrap();
+    assert_eq!( (info.grid.width, info.grid.height), (grid.width, grid.height));
     let size = std::fs::metadata( &path).unwrap().len();
     println!("FED PNG size: {size} bytes");
     assert!( size < 100_000);
-    let _ = std::fs::remove_file( &path);
 }
 
 #[test]

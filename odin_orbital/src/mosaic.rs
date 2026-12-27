@@ -35,7 +35,7 @@ use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet};
 use odin_common::net::download_url;
-use odin_gdal::{Dataset, apps::{tile_index, translate, warp}};
+use odin_gdal::{GeoGrid, read_raster_info, apps::{tile_index_file, translate_file, warp_files}};
 use crate::errors::{Result, OdinOrbitalError, op_failed};
 
 /// file name of the GDAL Raster Tile Index of a mosaic version
@@ -116,14 +116,15 @@ impl ToneCorrection {
         lut
     }
 
-    /// a VRT for the RGB raster `src_ds` (at `src_path`) that applies this correction
-    pub fn vrt_xml (&self, src_ds: &Dataset, src_path: &Path)->Result<String> {
-        let (w, h) = src_ds.raster_size();
-        let gt = src_ds.geo_transform()?;
+    /// a VRT for the RGB raster with grid `src_grid` at `src_path` that applies this correction
+    pub fn vrt_xml (&self, src_grid: &GeoGrid, src_path: &Path)->Result<String> {
+        let (w, h) = (src_grid.width, src_grid.height);
+        let gt = src_grid.geo_transform;
+        let srs = match &src_grid.crs { Some(crs) => crs.to_wkt()?, None => String::new() };
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
         let src = esc( &src_path.display().to_string());
         let mut xml = format!("<VRTDataset rasterXSize=\"{w}\" rasterYSize=\"{h}\">\n  <SRS>{}</SRS>\n  <GeoTransform>{}, {}, {}, {}, {}, {}</GeoTransform>\n",
-                              esc( &src_ds.projection()), gt[0], gt[1], gt[2], gt[3], gt[4], gt[5]);
+                              esc( &srs), gt[0], gt[1], gt[2], gt[3], gt[4], gt[5]);
         for (c, ci) in ["Red", "Green", "Blue"].iter().enumerate() {
             let lut: Vec<String> = self.lut(c).iter().enumerate().map( |(i,v)| format!("{i}:{v}")).collect();
             xml.push_str( &format!("  <VRTRasterBand dataType=\"Byte\" band=\"{}\">\n    <NoDataValue>0</NoDataValue>\n    <ColorInterp>{ci}</ColorInterp>\n    <ComplexSource>\n      <SourceFilename relativeToVRT=\"0\">{src}</SourceFilename>\n      <SourceBand>{}</SourceBand>\n      <NODATA>0</NODATA>\n      <LUT>{}</LUT>\n    </ComplexSource>\n  </VRTRasterBand>\n",
@@ -231,23 +232,25 @@ pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, o
 /// optional tone correction. The alpha band is derived from the nodata value, which is then removed. This is a
 /// blocking function
 pub fn convert_rgb_tile (src: &Path, dst: &Path, quality: u8, threads: usize, tone: Option<&ToneCorrection>)->Result<()> {
-    let mut src_ds = Dataset::open( src)?;
+    let src_str = src.to_str().ok_or_else( || op_failed!("invalid tile path {}", src.display()))?;
     let vrt_path = src.with_extension("vrt");
-    if let Some(tone) = tone {
-        fs::write( &vrt_path, tone.vrt_xml( &src_ds, src)?)?;
-        src_ds = Dataset::open( &vrt_path)?;
-    }
-    let res = translate_rgba( &src_ds, dst, quality, threads);
-    drop( src_ds);
+    let res = if let Some(tone) = tone {
+        let info = read_raster_info( src)?;
+        fs::write( &vrt_path, tone.vrt_xml( &info.grid, src)?)?;
+        let vrt_str = vrt_path.to_str().ok_or_else( || op_failed!("invalid VRT path {}", vrt_path.display()))?;
+        translate_rgba( vrt_str, dst, quality, threads)
+    } else {
+        translate_rgba( src_str, dst, quality, threads)
+    };
     if tone.is_some() { let _ = fs::remove_file( &vrt_path); }
     res
 }
 
-fn translate_rgba (src_ds: &Dataset, dst: &Path, quality: u8, threads: usize)->Result<()> {
+fn translate_rgba (src: &str, dst: &Path, quality: u8, threads: usize)->Result<()> {
     let quality = format!("QUALITY={}", quality.clamp(1,100));
     let threads = format!("NUM_THREADS={}", threads.max(1));
 
-    translate( src_ds, dst, &[
+    translate_file( src, dst, &[
         "-of", "COG", "-co", "COMPRESS=WEBP", "-co", &quality, "-co", &threads, "-co", "OVERVIEW_RESAMPLING=AVERAGE",
         "-b", "1", "-b", "2", "-b", "3", "-b", "mask", "-colorinterp", "red,green,blue,alpha", "-a_nodata", "none"
     ])?;
@@ -277,15 +280,16 @@ pub fn build_mosaic (dir: &Path, tiles: &[PathBuf], res: (f64,f64), quality: u8,
     // (2) overview mosaic computed from GTI tile overviews
     let _ = fs::remove_file( &ovr_path);
     let n_ovr = {
-        let gti_ds = Dataset::open( &gti_path)?;
-        let (w, h) = gti_ds.raster_size();
+        let gti_info = read_raster_info( &gti_path)?;
+        let (w, h) = (gti_info.grid.width, gti_info.grid.height);
         let (w, h) = (w.div_ceil( OVERVIEW_FACTOR).to_string(), h.div_ceil( OVERVIEW_FACTOR).to_string());
         let quality = format!("QUALITY={}", quality.clamp(1,100));
-        let ovr_ds = warp( &[&gti_ds], &ovr_path, &[
+        let gti_str = gti_path.to_str().ok_or_else( || op_failed!("invalid GTI path {}", gti_path.display()))?;
+        warp_files( &[gti_str], &ovr_path, &[
             "-of", "COG", "-ts", &w, &h, "-r", "average", "-ovr", "AUTO", "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
             "-co", "COMPRESS=WEBP", "-co", &quality, "-co", "NUM_THREADS=ALL_CPUS", "-co", "OVERVIEW_RESAMPLING=AVERAGE"
         ])?;
-        ovr_ds.rasterband(1)?.overview_count()?.max(0) as usize
+        read_raster_info( &ovr_path)?.band_info[0].n_overviews
     };
 
     // (3) GTI with tile overviews and overview mosaic levels
@@ -312,7 +316,7 @@ fn create_gti (gti_path: &Path, tile_names: &[&str], res: (f64,f64), meta: &[Str
     ];
     for m in meta { args.push( "-mo"); args.push( m.as_str()); }
 
-    tile_index( gti_path, tile_names, &args)?;
+    tile_index_file( gti_path, tile_names, &args)?;
     Ok(())
 }
 

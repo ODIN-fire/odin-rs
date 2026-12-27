@@ -110,7 +110,6 @@ tower-http = { version = "0.7", features = ["full"] }
 rusqlite = { version = "0.43", features = ["bundled"] } # has to match the rusqlite version of tokio-rusqlite (single libsqlite3-sys link)
 tokio-rusqlite = { version = "0.10", features = ["bundled"] }
 http = { version = "1.5" }
-headers = { version = "0.4" }
 url = { version = "2.5" }
 bytes = { version = "1.11" }
 futures = { version = "0.3" }
@@ -157,7 +156,6 @@ gdal-sys = { git = "https://github.com/georust/gdal.git", rev = "c0a6266", featu
 geo = { version = "0.33" }
 geo-types = { version = "0.7" }
 geojson = { version = "1.0", features = ["geo-types"] }
-wkt = { version = "0.14", features = ["serde"] }
 nalgebra = { version = "0.35"}
 lazy_static = { version = "1.5" }
 paste = { version ="1.0" }
@@ -178,7 +176,6 @@ dashmap = { version = "6.2" }
 trait-set = { version = "0.3" } # remove when trait aliases become stabilized
 tracing-subscriber = { version = "0.3", features = ["env-filter"]}
 tracing = { version = "0.1"}
-glob = { version = "0.3" }
 globset = { version = "0.4" }
 rand = { version = "0.10" }
 zip = { version = "8.6"}

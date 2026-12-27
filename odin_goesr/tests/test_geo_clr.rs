@@ -202,17 +202,14 @@ fn test_cached_geoclr_store () {
 /// round trip of the interleaved RGBA strip writer (dataset level RasterIO with a version dependent GDAL byte type)
 #[test]
 fn test_write_geotiff_strips () {
-    use odin_gdal::gdal::{Dataset, spatial_ref::SpatialRef};
-
-    let dir = std::env::temp_dir().join( format!("odin_test_geoclr_{}", std::process::id()));
-    std::fs::create_dir_all( &dir).unwrap();
-    let path = dir.join( "rgba.tif");
+    let tmp = odin_build::TestDir::new( "geoclr_strips");
+    let path = tmp.join( "rgba.tif");
 
     let (width, height) = (300, STRIP_ROWS + 88); // two strips, the second one partial
     let target = GeoClrTarget {
         width, height,
         geo_transform: [-120.0, 0.01, 0.0, 40.0, 0.0, -0.01],
-        srs_wkt: SpatialRef::from_epsg( 4326).unwrap().to_wkt().unwrap()
+        crs: odin_gdal::Crs::WGS84
     };
     let px = |x: usize, y: usize| -> [u8;4] { [(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255] };
 
@@ -220,16 +217,16 @@ fn test_write_geotiff_strips () {
         for x in 0..width { row[x*4..x*4+4].copy_from_slice( &px(x, y)) }
     }).unwrap();
 
-    let ds = Dataset::open( &path).unwrap();
-    assert_eq!( ds.raster_size(), (width, height));
-    assert_eq!( ds.raster_count(), 4);
-    for b in 1..=4 {
-        let buf = ds.rasterband( b).unwrap().read_band_as::<u8>().unwrap();
-        let data = buf.data();
+    let raster = odin_gdal::read_raster::<u8>( &path, &[]).unwrap();
+    assert_eq!( (raster.grid.width, raster.grid.height), (width, height));
+    assert_eq!( raster.grid.crs, Some(odin_gdal::Crs::WGS84));
+    assert_eq!( raster.n_bands(), 4);
+    for b in 0..4 {
+        let data = &raster.bands[b];
         for (x, y) in [(0, 0), (299, 0), (17, 511), (17, 512), (250, height-1)] {
-            assert_eq!( data[y * width + x], px(x, y)[b-1], "band {b} at {x},{y}");
+            assert_eq!( data[y * width + x], px(x, y)[b], "band {} at {x},{y}", b+1);
         }
     }
-    drop(ds);
-    std::fs::remove_dir_all( &dir).unwrap();
+    let info = odin_gdal::read_raster_info( &path).unwrap();
+    assert_eq!( info.band_info[0].n_overviews, 6); // explicit levels 2..64
 }

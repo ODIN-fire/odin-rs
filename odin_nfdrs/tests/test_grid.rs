@@ -16,7 +16,7 @@
 
 use chrono::{TimeZone, Utc};
 use odin_common::{BoundingBox, fname::FilenameParser};
-use odin_nfdrs::grid::NfdrsRequest;
+use odin_nfdrs::grid::{NfdrsField, NfdrsRequest, get_color_anchors, interpolate_rgba};
 
 #[test]
 fn test_request_id () {
@@ -35,4 +35,30 @@ fn test_request_id () {
     assert!( NfdrsRequest::get_id( "  //  ", &bbox, &date, 6, 3000.0).starts_with( "area__"));
     assert!( NfdrsRequest::get_id( " () ", &bbox, &date, 6, 3000.0).starts_with( "area__"));
     assert!( NfdrsRequest::get_id( "Chimney Fire 2026.10", &bbox, &date, 6, 3000.0).starts_with( "Chimney_Fire_2026.10__"));
+}
+
+#[test]
+fn test_color_interpolation () {
+    let field = NfdrsField::Erc; // thresholds 10,20,..70
+    let anchors = get_color_anchors( field);
+    let cmap = field.color_map();
+    assert_eq!( anchors.len(), cmap.len());
+    assert_eq!( anchors[0].0, 5.0);
+    assert_eq!( anchors[1].0, 15.0);
+    assert_eq!( anchors[7].0, 75.0);
+
+    // class centers have exact class colors, values beyond first/last anchors are clamped
+    for (i,(v,_)) in anchors.iter().enumerate() {
+        assert_eq!( interpolate_rgba( *v, &anchors), cmap[i].rgba);
+    }
+    assert_eq!( interpolate_rgba( -100.0, &anchors), cmap[0].rgba);
+    assert_eq!( interpolate_rgba( 1000.0, &anchors), cmap[7].rgba);
+
+    // threshold value is the midpoint between the two adjacent class colors
+    let c = interpolate_rgba( 10.0, &anchors);
+    let (c0, c1) = (cmap[0].rgba, cmap[1].rgba);
+    for shift in [24u32, 16, 8, 0] {
+        let (a, b, m) = ((c0 >> shift) & 0xff, (c1 >> shift) & 0xff, (c >> shift) & 0xff);
+        assert!( m.abs_diff( (a + b + 1) / 2) <= 1, "channel {shift}: {a} {b} -> {m}");
+    }
 }

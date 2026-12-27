@@ -26,7 +26,6 @@ use std::{
 use chrono::{DateTime,Utc,Datelike,Timelike,NaiveDate,NaiveTime, NaiveDateTime};
 use serde::{Deserialize,Serialize, de::{Deserialize as DeserializeTrait, DeserializeOwned}};
 use serde_json;
-use gdal::{Metadata, raster::{GdalType, RasterCreationOptions}};
 use lazy_static::lazy_static;
 use regex::Regex;
 use uom::si::length::{meter};
@@ -45,10 +44,6 @@ use odin_common::{
     net::{get_deserialized_json_response,get_deserialized_cached_json_response},
     num_type::{NumericType,average}, sliced,
     utm::{self, UtmRect}
-};
-use odin_gdal::{
-    Dataset as GdalDataset, get_driver_for_extension, is_gtiff_driver, set_band_meta,
-    grid::{self as gdal_grid, GdalGridAlgorithmOptions, create_grid_ds_from_scatter}
 };
 use odin_wx::{WxService,WxDataSetRequest,WxFileAvailable,AddDataSet,RemoveDataSet};
 

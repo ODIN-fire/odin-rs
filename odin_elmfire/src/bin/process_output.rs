@@ -18,7 +18,7 @@
 use std::{path::{Path,PathBuf}, fs::remove_file};
 use anyhow::{anyhow,Result};
 
-use odin_gdal::{gdal::Dataset, get_exterior_data_bounds, warp::warp_to_wgs84_tif, crop_mem_dataset, open_dataset};
+use odin_gdal::read_raster;
 use odin_common::define_cli;
 use odin_elmfire::{
     ElmfireRun, contour_levels, load_config, process_toa_contours, process_ef_raster_output, compute_timesteps_from_toa,
@@ -45,8 +45,8 @@ fn main () -> Result<()> {
 
     let line_path = dir.join("toa.geojson");
     let poly_path = dir.join("toa_poly.geojson");
-    let ds = open_dataset( &dir.join("toa_wgs84.tif"))?;
-    process_toa_contours( &ds, &line_path, &poly_path, config.small_fire_cells, ARGS.t_start, ARGS.n_hours)?;
+    let toa = read_raster::<f32>( &dir.join("toa_wgs84.tif"), &[1])?;
+    process_toa_contours( &toa, &line_path, &poly_path, config.small_fire_cells, ARGS.t_start, ARGS.n_hours)?;
 
     println!("generated contour files {:?} and {:?}", line_path, poly_path);
 

@@ -14,7 +14,6 @@
 
 use odin_actor::OdinActionFailure;
 use thiserror::Error;
-use odin_gdal::gdal::errors::GdalError;
 use crate::AddWindClient;
 
 pub type Result<T> = std::result::Result<T, OdinWindError>;
@@ -48,9 +47,6 @@ pub enum OdinWindError {
 
     #[error("Odin wx error {0}")]
     OdinWxError( #[from] odin_wx::errors::OdinWxError),
-
-    #[error("gdal error {0}")]
-    GdalError( #[from] GdalError),
 
     #[error("IO error {0}")]
     IOError( #[from] std::io::Error),

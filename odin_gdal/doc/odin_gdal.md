@@ -119,7 +119,90 @@ To get out of this situation we follow a three step strategy:
 3. once this is achieved we will explore pure Rust alternatives for GDAL (e.g. the [terrio](https://crates.io/crates/terrio)
    crate) to implement the `odin_gdal` interface, with the goal of 
    
-Until step 2 is done, version-dependent GDAL constructs belong in `odin_gdal`, never in client crates. Do not use
+Version-dependent GDAL constructs belong in `odin_gdal`, never in client crates. Do not use
 `gdal_sys` constants that differ between GDAL versions (such as `GDALDataType::GDT_Byte` / `GDT_UInt8`). Use the
 version-independent `gdal` crate abstractions instead (e.g. `<u8 as GdalType>::gdal_ordinal()`), since the `gdal`
 crate selects the right constant at build time.
+
+#### `odin_gdal` abstraction layer (step 2)
+
+The public `odin_gdal` API must not expose `gdal` or `gdal_sys` types. Its abstractions (defined in `odin_gdal/src/lib.rs`)
+follow what ODIN crates actually do with GDAL, not the GDAL object model, so that they can later be implemented with
+a different backend (step 3):
+
+- **values instead of handles**: most clients open a raster, read whole bands into typed buffers, compute, and
+  create/write a raster with geotransform, CRS and nodata. This is represented by owned values
+  - `Crs` - coordinate reference system definition (EPSG code, WKT or PROJ string)
+  - `GeoGrid` - raster size, geotransform and `Crs`
+  - typed band data with per band nodata values, and a `PixelType` enum for the stored type
+- **typed options instead of GDAL strings**: output format, compression, tiling, overviews, quality and resampling
+  are ODIN enums/structs, i.e. clients don't use driver names, `CslStringList`s or GDAL creation option strings
+- **streaming writer** for large rasters that are written in strips (e.g. `odin_goesr` GeoColor mosaics)
+- **operations as functions** on values or paths: warp, translate, rasterize, contour (e.g. `contour_polygons()`),
+  viewshed, gridding and nodata filling, with results as ODIN values (e.g. polygons as `[x,y]` point rings) or files
+- **coordinate transformation** between `Crs`s (`CrsTransform`)
+- **netCDF/HDF5 reader** for groups, variables and attributes of files or in-memory data (GOES-R, Sentinel-3)
+- **error type** without wrapped GDAL errors
+
+The raster value API currently consists of:
+
+- `PixelType` (`U8`..`F64`) and the `Pixel` trait for the corresponding Rust types (with `from_f64`/`to_f64` conversions)
+- `GeoGrid` - `width`, `height`, `geo_transform` and an optional `Crs` (`None` for plain images), with `north_up(..)`,
+  `bounds()`, `geo_rect()` (for geographic grids) and `window(..)` helpers
+- `BandInfo` - per band nodata, description, scale/offset, metadata (default domain `(key,value)` pairs such as
+  `GRIB_ELEMENT`) and RGBA color palette. Band infos read from files also have the stored pixel type, block size and
+  number of overviews
+- `RasterInfo` - grid, driver name (`format`, e.g. `"GTiff"` or `"GRIB"`), pixel type, `BandInfo`s and dataset metadata
+  of a file, read with `read_raster_info(path)`. Bands can be looked up by metadata with `find_band(&[(key,value)])`
+- `Raster<T>` - grid, row-major values, `BandInfo` per band and dataset metadata. Read with `read_raster(path, bands)` or
+  `read_raster_window(path, bands, x0, y0, width, height)` (band numbers are 1-based, an empty slice selects all bands,
+  values are converted to `T`) and written with `write_raster(path, &raster, &opts)`. Rasters provide value
+  operations such as `value_range(..)`, `percentile_range(..)`, `exterior_data_bounds(..)` (cell bounds of the
+  valid values), `crop(..)` and `replace_value(..)`
+- `WriteOptions` - `RasterFormat` (`GTiff`, `Cog`, `Png`, `Jpeg`, `Webp`), `Compression`, quality (100 is lossless for
+  WEBP images), tile size, overview `Resampling` and explicit overview levels, predictor, threads and world files
+  (`.wld` + `.prj` for image formats). `WriteOptions::for_path(..)` picks the format from the file extension
+- `RasterWriter<T>` - incremental GeoTIFF writer for rasters computed in row strips (`write_band_rows(..)` or pixel
+  interleaved `write_interleaved_rows(..)`), finished with `finish()`
+
+- `RasterReader` - open raster for repeated windowed (optionally resampled) reads of rasters that don't fit into
+  memory, e.g. DEM VRTs. Readers are `Send` but not `Sync` (use a reader per thread or a pool)
+- `WarpTarget` and `warp_raster(&raster, &target)` - reprojection/resampling of in-memory rasters to a target `Crs`,
+  bounds, size or resolution with `Resampling` and nodata settings. `warp_file(src, dst, &target, &opts)` warps
+  files (or VRTs) into files (`dst` can be `src`), optionally copying band metadata
+- `MemFile` - in-memory (`/vsimem/`) file for data that is read with GDAL drivers (e.g. downloaded JPEG2000 tiles),
+  removed when dropped
+- `apps::{translate_file, warp_files, warp_files_to_raster, rasterize_file, tile_index_file}` - path based wrappers
+  of the GDAL utilities (`gdal_translate`, `gdalwarp`, `gdal_rasterize`, `gdaltindex`) that take the utility command
+  line arguments
+- `fill_nodata_raster(&mut raster, max_dist, smoothing, alg)` - interpolation of nodata cells
+- `grid::grid_scatter(&grid, xs, ys, values, &alg)` - interpolation of scattered points into a `Raster<T>`
+- `contour::write_contour_polygons(&raster, band, interval, ..)`, `write_fixed_level_contour_lines(..)` and
+  `write_fixed_level_contour_polygons(..)` - contour files for a raster band
+- `colorize::cmap_raster(&raster, band, pct_range, colors)` - RGBA raster of a band colorized with a color map
+- `draw::{draw_.., fill_..}(&mut raster, primitive, value)` - draw (rasterize) `odin_common::geo` primitives into all
+  (or selected) bands of a raster, and `geo_line_string_coverage(&grid, ..)`/`geo_ellipse_coverage(&grid, ..)` for the
+  per cell coverage of buffered lines and ellipses
+- `AttributeTable` and `read_attribute_table(path, band)` - raster attribute tables (e.g. Landfire class colors)
+- `CrsTransform` - point and bounds transformation between two `Crs`s (always in x=east/lon, y=north/lat order)
+- `NcFile` - netCDF/HDF5 reader for files (`open(path)`) or in-memory data (`from_bytes(name,data)`, e.g. downloaded
+  from S3). It provides global and variable attributes, variable shapes, raw values (`read_var::<T>`) and physical
+  values with CF `scale_factor`/`add_offset` applied (`read_var_scaled`). It also applies the temporary HDF5 silencing workaround
+  (`silence_hdf5_current_thread()`, for bogus HDF5-DIAG messages of in-memory reads), i.e. clients don't have to
+- `OdinGdalError` - errors of the GDAL backend are reported as text (`OdinGdalError::Gdal`), i.e. the error type does
+  not contain `gdal` crate types
+
+Rasters are written to a temporary file in the target directory that is renamed when complete, i.e. readers never see
+partial files and failed or dropped writes leave nothing behind. GeoTIFF/COG store a single nodata value for all bands,
+which is why writing rasters with different per band nodata values in these formats is an error.
+
+All client crates are migrated, i.e. no crate outside of `odin_gdal` uses `gdal` types or `odin_gdal` functions that
+take or return them. `odin_gdal` does not re-export `gdal` types anymore, which means the compiler enforces this
+boundary (only `odin_gdal` itself, including its binaries and tests, can use the `gdal` crate).
+
+Lazy, windowed access to large (tiled, overview based or mosaic) datasets stays internal to `odin_gdal` modules
+(`wms_srv`, `geods`, `dem`). These have the highest backend specific risk and are not part of the client API.
+
+The remaining public `odin_gdal` functions that take `gdal` types (e.g. `Dataset` based helpers in `lib.rs`, `warp`,
+`geods`, `dem`) are internal building blocks of the value API. They cannot be used by other crates (which don't
+depend on `gdal`) and will be removed or made crate private when `odin_gdal` gets a different backend (step 3).

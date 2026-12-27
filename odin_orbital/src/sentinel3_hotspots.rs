@@ -41,9 +41,7 @@ use odin_common::{
     angle::{Angle180, Latitude, Longitude}, cartesian3::Cartesian3, cartographic::Cartographic,
     datetime::{self, deserialize_duration}, geo::{GeoPoint, GeoRect}
 };
-use odin_gdal::gdal::{
-    cpl::CslStringList, raster::{Group, MDArray}, vsi::{create_mem_file, unlink_mem_file}, Dataset, DatasetOptions, GdalOpenFlags
-};
+use odin_gdal::NcFile;
 use crate::{
     set_hotspot_heights, compute_footprint, CompletedOverpass, Hotspot, HotspotConfidence, HotspotImporter, HotspotList, OrbitalSatelliteInfo,
     cdse::{CdseClient, CdseProduct},
@@ -155,37 +153,34 @@ pub struct FrpPixel {
 /// read the fire pixels of a SLSTR FRP netCDF file (e.g. `FRP_MWIR1km_standard.nc`)
 pub fn read_frp_file (path: impl AsRef<Path>, detection: FrpDetection)->Result<Vec<FrpPixel>> {
     let path = path.as_ref();
-    let opts = DatasetOptions { open_flags: GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER, ..Default::default() };
-    let ds = Dataset::open_ex( path, opts)?;
-    let root = ds.root_group()?;
-    let res = match detection {
-        FrpDetection::Mwir1km => read_mwir( &root),
-        FrpDetection::Swir500m => read_swir( &root),
-    };
-    res.map_err( |e| op_failed!("failed to read SLSTR FRP file {path:?}: {e}"))
+    let nc = NcFile::open( path)?;
+    read_frp_nc( &nc, detection).map_err( |e| op_failed!("failed to read SLSTR FRP file {path:?}: {e}"))
 }
 
-/// read the fire pixels of SLSTR FRP netCDF data in memory. `name` is only used for a unique GDAL memory file name
+/// read the fire pixels of SLSTR FRP netCDF data in memory. `name` is only used for diagnostics (e.g. the object name)
 pub fn read_frp_bytes (name: &str, data: Vec<u8>, detection: FrpDetection)->Result<Vec<FrpPixel>> {
-    odin_gdal::silence_hdf5_current_thread(); // TODO - remove hack when GDAL NetCDF driver is updated
-    let mem_path = format!("/vsimem/{name}");
-    create_mem_file( &mem_path, data)?;
-    let res = read_frp_file( &mem_path, detection);
-    let _ = unlink_mem_file( &mem_path);
-    res
+    let nc = NcFile::from_bytes( name, data)?;
+    read_frp_nc( &nc, detection).map_err( |e| op_failed!("failed to read SLSTR FRP data {name}: {e}"))
 }
 
-fn read_mwir (root: &Group)->Result<Vec<FrpPixel>> {
-    let lat = read_f64( root, "latitude")?;
+fn read_frp_nc (nc: &NcFile, detection: FrpDetection)->Result<Vec<FrpPixel>> {
+    match detection {
+        FrpDetection::Mwir1km => read_mwir( nc),
+        FrpDetection::Swir500m => read_swir( nc),
+    }
+}
+
+fn read_mwir (nc: &NcFile)->Result<Vec<FrpPixel>> {
+    let lat = read_f64( nc, "latitude")?;
     let n = lat.len();
-    let lon = read_n( root, "longitude", n)?;
-    let time = read_n( root, "time", n)?;
-    let frp = read_n( root, "FRP_MWIR", n)?;
-    let conf = read_n( root, "confidence_class_MWIR", n)?;
-    let bt = read_n( root, "MWIR_Fire_pixel_BT", n)?;
-    let class = read_n( root, "classification", n)?;
-    let scan = read_n( root, "eff_across_track_pixel_size", n)?;
-    let track = read_n( root, "eff_along_track_pixel_size", n)?;
+    let lon = read_n( nc, "longitude", n)?;
+    let time = read_n( nc, "time", n)?;
+    let frp = read_n( nc, "FRP_MWIR", n)?;
+    let conf = read_n( nc, "confidence_class_MWIR", n)?;
+    let bt = read_n( nc, "MWIR_Fire_pixel_BT", n)?;
+    let class = read_n( nc, "classification", n)?;
+    let scan = read_n( nc, "eff_across_track_pixel_size", n)?;
+    let track = read_n( nc, "eff_along_track_pixel_size", n)?;
 
     (0..n).map( |i| Ok( FrpPixel {
         detection: FrpDetection::Mwir1km,
@@ -195,15 +190,15 @@ fn read_mwir (root: &Group)->Result<Vec<FrpPixel>> {
     })).collect()
 }
 
-fn read_swir (root: &Group)->Result<Vec<FrpPixel>> {
-    let lat = read_f64( root, "latitude_SWIR_500m")?;
+fn read_swir (nc: &NcFile)->Result<Vec<FrpPixel>> {
+    let lat = read_f64( nc, "latitude_SWIR_500m")?;
     let n = lat.len();
-    let lon = read_n( root, "longitude_SWIR_500m", n)?;
-    let time = read_n( root, "time_SWIR_500m", n)?;
-    let frp = read_n( root, "FRP_SWIR_500m", n)?;
-    let saa = read_n( root, "confidence_SWIR_SAA_500m", n)?;
-    let scan = read_n( root, "eff_across_track_pixel_size_SWIR_500m", n)?;
-    let track = read_n( root, "eff_along_track_pixel_size_SWIR_500m", n)?;
+    let lon = read_n( nc, "longitude_SWIR_500m", n)?;
+    let time = read_n( nc, "time_SWIR_500m", n)?;
+    let frp = read_n( nc, "FRP_SWIR_500m", n)?;
+    let saa = read_n( nc, "confidence_SWIR_SAA_500m", n)?;
+    let scan = read_n( nc, "eff_across_track_pixel_size_SWIR_500m", n)?;
+    let track = read_n( nc, "eff_along_track_pixel_size_SWIR_500m", n)?;
 
     (0..n).map( |i| Ok( FrpPixel {
         detection: FrpDetection::Swir500m,
@@ -218,25 +213,14 @@ fn frp_time (us: f64)->Result<DateTime<Utc>> {
     base.checked_add_signed( TimeDelta::microseconds( us as i64)).ok_or_else( || op_failed!("invalid FRP time {us}"))
 }
 
-fn open_array<'a> (root: &'a Group, name: &str)->Result<MDArray<'a>> {
-    Ok( root.open_md_array( name, CslStringList::new())? )
-}
-
 /// read the physical values (with `scale_factor` and `add_offset` applied) of a 1-dim array
-fn read_f64 (root: &Group, name: &str)->Result<Vec<f64>> {
-    let a = open_array( root, name)?;
-    let n = a.num_elements() as usize;
-    if n == 0 { return Ok( Vec::new()) }
-    let scale = a.attribute("scale_factor").map( |a| a.read_as_f64()).unwrap_or(1.0);
-    let offset = a.attribute("add_offset").map( |a| a.read_as_f64()).unwrap_or(0.0);
-    let mut v: Vec<f64> = a.read_as::<f64>( vec![0], vec![n])?;
-    if scale != 1.0 || offset != 0.0 { for x in v.iter_mut() { *x = *x * scale + offset } }
-    Ok(v)
+fn read_f64 (nc: &NcFile, name: &str)->Result<Vec<f64>> {
+    Ok( nc.read_var_scaled( name)? )
 }
 
 /// read a 1-dim array that has to have `n` elements
-fn read_n (root: &Group, name: &str, n: usize)->Result<Vec<f64>> {
-    let v = read_f64( root, name)?;
+fn read_n (nc: &NcFile, name: &str, n: usize)->Result<Vec<f64>> {
+    let v = read_f64( nc, name)?;
     if v.len() != n { return Err( op_failed!("{name} has {} instead of {n} values", v.len())) }
     Ok(v)
 }

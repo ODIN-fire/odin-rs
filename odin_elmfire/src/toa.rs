@@ -17,13 +17,11 @@
 //! time-of-arrival (toa) post processing, i.e. generation of isochrone line contours and cumulative burn area polygons
 
 use std::{fs::{File, remove_file}, io::BufReader, path::{Path, PathBuf}};
-use gdal::Dataset;
 use serde_json::{Value, json};
 
 use odin_gdal::{
-    contour::{ContourBuilder, to_fixed_level_geo_json},
-    copy_mem_dataset, get_rasterband_as_vec, get_resolution, replace_rasterband_value,
-    warp::{ResampleAlg, warp_to_res_mem}
+    Raster, Resampling, WarpTarget, warp_raster,
+    contour::{write_fixed_level_contour_lines, write_fixed_level_contour_polygons},
 };
 use crate::errors::{OdinElmfireError, Result, op_failed};
 
@@ -45,40 +43,41 @@ pub fn contour_levels (start_secs: i64, n_hours: u32)->Vec<f64> {
     levels
 }
 
-/// create a MEM copy of the (already cropped) toa dataset that is suitable for contour generation: nodata cells are
+/// create a copy of the (already cropped) toa raster that is suitable for contour generation: nodata cells are
 /// replaced with a toa value that is beyond our last level, and small fires (less than cell_threshold burned cells)
 /// get up-sampled to obtain smoother contours.
 /// Note that we have to count burned cells - the raster size is not a valid measure since spot fires can spread a small
 /// number of burned cells over a large (cropped) area. Nodata has to be replaced before we up-sample so that nodata
 /// positions are preserved
-pub fn prepare_toa_contour_ds (ds: &Dataset, cell_threshold: usize, n_hours: u32)->Result<Dataset> {
-    let n_burned = count_burned_cells( ds)?;
-    let mut ds = copy_mem_dataset(ds)?;
+pub fn prepare_toa_contour_raster (toa: &Raster<f32>, cell_threshold: usize, n_hours: u32)->Result<Raster<f32>> {
+    let n_burned = count_burned_cells( toa);
+    let mut ds = toa.clone();
 
     let max_toa = ((n_hours + 1) * 3600) as f32;
-    replace_rasterband_value( &mut ds, 1, TOA_NODATA, max_toa)?;
+    ds.replace_value( 0, TOA_NODATA, max_toa);
 
     if n_burned < cell_threshold {
-        let (x_res, y_res) = get_resolution(&ds)?;
-        ds = warp_to_res_mem( &ds, x_res / 2.0, y_res / 2.0, ResampleAlg::CubicSpline)?;
+        let gt = ds.grid.geo_transform;
+        let crs = ds.grid.crs.clone().ok_or( op_failed!("toa raster has no CRS"))?;
+        let tgt = WarpTarget::new( crs).with_resolution( gt[1].abs() / 2.0, gt[5].abs() / 2.0).with_resampling( Resampling::CubicSpline);
+        ds = warp_raster( &ds, &tgt)?;
     }
 
     Ok(ds)
 }
 
 /// number of cells with a valid (non-nodata) time of arrival
-pub fn count_burned_cells (ds: &Dataset)->Result<usize> {
-    let vs: Vec<f32> = get_rasterband_as_vec( ds, 1)?;
-    Ok( vs.iter().filter( |v| **v != TOA_NODATA && !v.is_nan()).count() )
+pub fn count_burned_cells (toa: &Raster<f32>)->usize {
+    toa.bands[0].iter().filter( |v| **v != TOA_NODATA && !v.is_nan()).count()
 }
 
 /// generate both the isochrone line contours (line_path) and the cumulative burn area polygons (poly_path) from
-/// a (cropped) WGS84 toa dataset
-pub fn process_toa_contours<P: AsRef<Path>> (ds: &Dataset, line_path: P, poly_path: P, cell_threshold: usize, start_secs: i64, n_hours: u32)->Result<()> {
-    let ds = prepare_toa_contour_ds( ds, cell_threshold, n_hours)?;
+/// a (cropped) WGS84 toa raster
+pub fn process_toa_contours<P: AsRef<Path>> (toa: &Raster<f32>, line_path: P, poly_path: P, cell_threshold: usize, start_secs: i64, n_hours: u32)->Result<()> {
+    let ds = prepare_toa_contour_raster( toa, cell_threshold, n_hours)?;
     let levels = contour_levels( start_secs, n_hours);
 
-    to_fixed_level_geo_json( &ds, 1, &levels, line_path)?;
+    write_fixed_level_contour_lines( &ds, 1, &levels, "level", line_path)?;
     to_cumulative_poly_geo_json( &ds, &levels, poly_path)?;
 
     Ok(())
@@ -90,7 +89,7 @@ pub fn process_toa_contours<P: AsRef<Path>> (ds: &Dataset, line_path: P, poly_pa
 /// The polygonizing GDAL contour generator creates polygons for the bands *between* levels so we run it for each level
 /// separately with a [lower-bound, level] pair and keep the feature for the lower band (amax == level). We cannot
 /// compute all bands at once and merge them since that would require a polygon union to eliminate shared edges
-pub fn to_cumulative_poly_geo_json<P: AsRef<Path>> (ds: &Dataset, levels: &[f64], path: P)->Result<()> {
+pub fn to_cumulative_poly_geo_json<P: AsRef<Path>> (ds: &Raster<f32>, levels: &[f64], path: P)->Result<()> {
     let path = path.as_ref();
     let tmp_path = tmp_path_for( path);
     let mut features: Vec<Value> = Vec::with_capacity( levels.len());
@@ -98,16 +97,8 @@ pub fn to_cumulative_poly_geo_json<P: AsRef<Path>> (ds: &Dataset, levels: &[f64]
     for level in levels {
         if tmp_path.is_file() { remove_file( &tmp_path)?; }
 
-        let mut contourer = ContourBuilder::new( ds, &tmp_path)?;
-        contourer
-            .set_band( 1)
-            .set_attr_min_name( "amin")?
-            .set_attr_max_name( "amax")?
-            .set_fixed_levels( &[0.0, *level]) // toa values are seconds since base date and hence >= 0
-            .set_poly()
-            .set_quiet();
-        contourer.exec()?;
-        drop(contourer); // make sure the target is closed before we read it
+        // toa values are seconds since base date and hence >= 0
+        write_fixed_level_contour_polygons( ds, 1, &[0.0, *level], "amin", "amax", &tmp_path)?;
 
         let polys = read_band_polygons( &tmp_path, *level)?;
         if !polys.is_empty() {

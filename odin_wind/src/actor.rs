@@ -33,16 +33,12 @@ use odin_common::{
 use odin_wx::{WxService, WxServiceList, AddDataSet, RemoveDataSet, WxDataSetRequest, WxFileAvailable};
 use odin_actor::prelude::*;
 use odin_server::prelude::*;
-use odin_gdal::{
-    gdal::Dataset, GdalType, RasterInfo, FillNoDataAlg,
-    copy_full_rasterband, compute_rasterband_lines, get_raster_info, rasterband_index_for, replace_nodata_in_file,
-    warp::{warp_to_raster_info, warp_to_rect, ResampleAlg}
-};
+use odin_gdal::replace_nodata_in_file;
 use crate::{
     errors::{OdinWindError,Result}, op_failed, get_tmp_path, run_wn, get_wn_out_basename,
     wx_10_contour_suffix, wx_10_grid_suffix, wx_10_vector_suffix, wx_80_contour_suffix, wx_80_grid_suffix,
     wx_80_vector_suffix, wx_wgs84_suffix, huvw_contour_suffix, huvw_grid_suffix, huvw_vector_suffix, huvw_wgs84_suffix,
-    create_grid_csv, create_vector_csv, create_contour_json,
+    create_grid_csv, create_vector_csv, create_contour_json, huvw_wgs84_raster, wx_wgs84_raster,
     purge_old_forecasts, service::{self, WindService},
     write_huvw_csv_cell_vectors, write_huvw_csv_grid, write_windspeed_contour,
     AddWindClient, AddWindClientResponse, ExecSnapshotAction, Forecast, ForecastRegion, ForecastStore, RemoveWindClient,
@@ -295,8 +291,11 @@ impl <S,U> WindActor<S,U> where S: DataAction<SubscribeResponse>, U: DataRefActi
     async fn process_forecast (&mut self, forecast: Forecast)->Result<()> {
         info!("creating derived products for forecast {} date {} step {}", forecast.region, forecast.date, forecast.step);
 
+        // translate the UTM WindNinja output back into WGS84 (epsg 4326) - this is the basis for derived data
+        let huvw_wn_path = forecast.get_wn_output_path(); // the WindNinja huvw output filename (in UTM)
         let huvw_wgs84_path = forecast.get_wn_path( huvw_wgs84_suffix());
-        let huvw_ds = self.get_huvw_wgs84_ds( &forecast, &huvw_wgs84_path, false)?; // this is the basis for derived data
+        info!("projecting UTM huvw WindNinja output: {:?} to WGS84 grid: {:?}", huvw_wn_path, huvw_wgs84_path);
+        let huvw_ds = huvw_wgs84_raster( &huvw_wn_path, &huvw_wgs84_path)?;
         let huvw_bands: &[usize] = &[1, 2, 3, 4]; // GDAL band numbers are 1-based - this is our file so we can rely band numbers
         let s_band = 5; // the windspeed band
 
@@ -305,9 +304,8 @@ impl <S,U> WindActor<S,U> where S: DataAction<SubscribeResponse>, U: DataRefActi
         create_contour_json( &forecast.get_wn_path( huvw_contour_suffix()), &huvw_ds, s_band)?;
 
         // compute the HRRR based data products (directly from HRRR forecasts)
-        let wx_ds = Dataset::open( forecast.wx_path.as_ref())?;
         let wx_wgs84_path = forecast.get_wn_path( wx_wgs84_suffix());
-        let mut wx_ds = self.get_wx_wgs84_ds( &wx_ds, &huvw_ds, &wx_wgs84_path)?; // this creates a {u10,v10, u80,v80, s10, s80, h} dataset
+        let wx_ds = wx_wgs84_raster( forecast.wx_path.as_ref(), &huvw_ds, &wx_wgs84_path)?; // this creates a {u10,v10, u80,v80, s10, s80, h} raster
 
         // Ok to rely on explicit wx_ds band numbers as this is a Dataset we create (re-sampled to WindNinja
         // resolution and with regular lon,lat grid)
@@ -335,118 +333,6 @@ impl <S,U> WindActor<S,U> where S: DataAction<SubscribeResponse>, U: DataRefActi
                 self.update_action.execute( fc).await.map_err(|e| OdinWindError::ActionFailure(e.to_string()))?;
             }
         }
-        Ok(())
-    }
-
-    /// translate UTM forecast grid back into WGS84 (epsg 4326) and crop to account for noData values caused by the translation
-    /// (UTM is cartesian, WGS84 is ellipsoid)
-    fn get_huvw_wgs84_ds <P> (&self, forecast: &Forecast, path: P, keep_utm: bool) -> Result<Dataset>
-        where P: AsRef<Path>
-    {
-        let huvw_wn_path = forecast.get_wn_output_path(); // the WindNinja huvw output filename (in UTM)
-        info!("projecting UTM huvw WindNinja output: {:?} to WGS84 grid: {:?}", huvw_wn_path, path.as_ref());
-
-        let wn_ds = Dataset::open( &huvw_wn_path)?;
-        let nodatas = vec![-9999.0; wn_ds.raster_count()]; // one per band
-        let mut huvw_ds = odin_gdal::warp::warp_to_wgs84_tif( &wn_ds, path, nodatas)?; // note - this has NODATA values around edges
-        odin_gdal::fill_nodata( &mut huvw_ds, 50, 3, FillNoDataAlg::InverseDistance)?; // fill NODATA values
-
-        //if !keep_utm { std::fs::remove_file( &huvw_wn_path)? }
-
-        Ok(huvw_ds)
-    }
-
-    /// warp the HRRR dataset into the same WGS84 grid as the WindNinja huvw output and compute the windspeed bands for 10m and 80m
-    /// since we need them for respective contours
-    /// this will produce a [u10, v10, u80, v80, s10, s80, h] dataset
-    fn get_wx_wgs84_ds<P> ( &self, wx_ds: &Dataset, huvw_ds: &Dataset, tgt_path: P) -> Result<Dataset>
-        where P: AsRef<Path>
-    {
-        // since the wx data set can contain extra fields we have to query/check the band numbers
-        // NOTE this assumes HRRR compliant grib2 band metadata
-        if let Some(id_u10) = rasterband_index_for!( wx_ds, ("", "GRIB_ELEMENT", Some("UGRD")), ("", "GRIB_SHORT_NAME", Some("10-HTGL")))
-        && let Some(id_v10) = rasterband_index_for!( wx_ds, ("", "GRIB_ELEMENT", Some("VGRD")), ("", "GRIB_SHORT_NAME", Some("10-HTGL")))
-        && let Some(id_u80) = rasterband_index_for!( wx_ds, ("", "GRIB_ELEMENT", Some("UGRD")), ("", "GRIB_SHORT_NAME", Some("80-HTGL")))
-        && let Some(id_v80) = rasterband_index_for!( wx_ds, ("", "GRIB_ELEMENT", Some("VGRD")), ("", "GRIB_SHORT_NAME", Some("80-HTGL"))) {
-            let tgt_ri = get_raster_info( huvw_ds)?;
-            let src_bands = vec![ id_u10, id_v10, id_u80, id_v80 ];
-
-            // we add tgt bands for height (which we copy from the wn_output) and for the wind speeds at 10m, 80m (which we compute)
-            let mut tgt_ds = warp_to_raster_info( &wx_ds, tgt_path, 4326, &tgt_ri, ResampleAlg::CubicSpline,
-                                     Some(src_bands), Some(3), Some(odin_gdal::GdalDataType::Float32))?;
-
-            // HRRR GRIB wind components are relative to the Lambert conformal grid axes - rotate to east/north
-            if Self::has_grid_relative_winds( wx_ds) {
-                Self::rotate_wx_winds( wx_ds, &mut tgt_ds, &[(1,2), (3,4)])?;
-            }
-
-            // compute the wind speed bands
-            Self::set_wx_wind_spd_band::<f32>( &mut tgt_ds, 1, 2, 5)?; // 10m
-            Self::set_wx_wind_spd_band::<f32>( &mut tgt_ds, 3, 4, 6)?; // 80m
-
-            // copy the height band from huvw_ds
-            let h_src_band = huvw_ds.rasterband(1)?;
-            let mut h_tgt_band = tgt_ds.rasterband(7)?;
-            copy_full_rasterband( &h_src_band, &mut h_tgt_band)?;
-
-            Ok(tgt_ds)
-        } else {
-            Err( OdinWindError::OpFailedError("invalid wx dataset".into()))
-        }
-    }
-
-    /// GRIB2 datasets on projected grids (HRRR: Lambert conformal) have grid-relative UGRD/VGRD components.
-    /// Datasets we create ourselves from other sources (e.g. Open-Meteo GeoTIFFs in EPSG:4326 or UTM) are earth-relative
-    fn has_grid_relative_winds (wx_ds: &Dataset) -> bool {
-        wx_ds.driver().short_name() == "GRIB" && wx_ds.spatial_ref().map( |srs| srs.is_projected()).unwrap_or(false)
-    }
-
-    /// rotate the grid-relative (u,v) band pairs of the (already warped) EPSG:4326 `tgt_ds` into earth-relative
-    /// components, using the grid orientation of the `wx_ds` source projection at each target pixel center
-    fn rotate_wx_winds (wx_ds: &Dataset, tgt_ds: &mut Dataset, uv_bands: &[(usize,usize)]) -> Result<()> {
-        let src_srs = wx_ds.spatial_ref()?;
-        let dx = wx_ds.geo_transform()?[1] * 0.1; // small step along the source grid x-axis
-        let gt = tgt_ds.geo_transform()?;
-        let (nx, ny) = tgt_ds.raster_size();
-
-        let mut lonlats = Vec::with_capacity( nx * ny);
-        for row in 0..ny {
-            for col in 0..nx {
-                let (c, r) = (col as f64 + 0.5, row as f64 + 0.5);
-                lonlats.push( (gt[0] + c*gt[1] + r*gt[2], gt[3] + c*gt[4] + r*gt[5]) );
-            }
-        }
-        let angles = odin_hrrr::grid_rotation_at( &src_srs, &lonlats, dx)
-            .map_err( |e| op_failed!("failed to compute HRRR grid rotation: {e}"))?;
-
-        for &(ub, vb) in uv_bands {
-            let mut u_buf = tgt_ds.rasterband(ub)?.read_band_as::<f32>()?;
-            let mut v_buf = tgt_ds.rasterband(vb)?.read_band_as::<f32>()?;
-            {
-                let us = u_buf.data_mut();
-                let vs = v_buf.data_mut();
-                for i in 0..us.len() {
-                    let (sin_a, cos_a) = angles[i];
-                    (us[i], vs[i]) = odin_hrrr::rotate_to_earth_relative( us[i], vs[i], sin_a, cos_a);
-                }
-            }
-            tgt_ds.rasterband(ub)?.write( (0,0), (nx,ny), &mut u_buf)?;
-            tgt_ds.rasterband(vb)?.write( (0,0), (nx,ny), &mut v_buf)?;
-        }
-        Ok(())
-    }
-
-    /// we need  wind speed bands for computing contours
-    fn set_wx_wind_spd_band<T> ( ds: &mut Dataset, u_band_nr: usize, v_band_nr: usize, s_band_nr: usize) -> Result<()> where T: Copy + GdalType {
-        let u_band = ds.rasterband(u_band_nr)?;
-        let v_band = ds.rasterband(v_band_nr)?;
-        let mut s_band = ds.rasterband(s_band_nr)?;
-
-        compute_rasterband_lines( &[&u_band, &v_band], &mut s_band, 0.0f32, |inputs,output| {
-            for i in 0..output.len() {
-                output[i] = (inputs[0][i].powi(2) + inputs[1][i].powi(2)).sqrt();
-            }
-        });
         Ok(())
     }
 

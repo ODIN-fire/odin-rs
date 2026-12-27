@@ -13,7 +13,7 @@
  */
 
 use odin_common::{geo::{GeoPoint, GeoPoint3}, ranges::LinearRange, *};
-use odin_gdal::{Dataset, GdalValueType, GridPoint, Metadata, MetadataEntry}; // gdal re-exports
+use odin_gdal::GridPoint;
 use serde::Serialize;
 
 use crate::{OdinGoesrError,Result};
@@ -28,9 +28,7 @@ pub struct GoesrBoundingBox {
     pub se: GeoPoint
 }
 
-pub fn get_bounds<T> (proj: &GoesrProjection, x_range: &LinearRange<f64>, y_range: &LinearRange<f64>, p: &GridPoint<T>)->GoesrBoundingBox 
-    where T: GdalValueType
-{
+pub fn get_bounds<T> (proj: &GoesrProjection, x_range: &LinearRange<f64>, y_range: &LinearRange<f64>, p: &GridPoint<T>)->GoesrBoundingBox {
     let x_inc = x_range.inc() / 2.0;
     let y_inc = y_range.inc() / 2.0;
 
@@ -65,15 +63,15 @@ pub struct GoesrProjection {
 }
 
 impl GoesrProjection {
-    pub fn from_dataset (ds: &Dataset)->Result<Self> {
-        // the values we get from the dataset metadata
+    /// projection from the `goes_imager_projection` attributes in the (GDAL netCDF) metadata of a GOES-R variable
+    pub fn from_metadata (metadata: &[(String,String)])->Result<Self> {
         let mut f_inv: f64 = 298.257222096;
         let mut lon0: f64 = f64::NAN;
         let mut pph: f64 = f64::NAN;
         let mut r_eq: f64 = 6378137.0;
         let mut r_pol: f64 = 6356752.31414;
 
-        for MetadataEntry { domain:_, key, value } in ds.metadata() {
+        for (key, value) in metadata {
             if key.ends_with("#inverse_flattening") { f_inv = value.parse()? }
             else if key.ends_with("#longitude_of_projection_origin") { lon0 = value.parse::<f64>()?.to_radians() } // stored as degrees
             else if key.ends_with("#perspective_point_height") { pph = value.parse()? }

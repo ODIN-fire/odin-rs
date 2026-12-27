@@ -33,7 +33,7 @@ use clap::ValueEnum;
 use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
 use odin_common::define_cli;
 use odin_lookout::overlay::read_image_overlay;
-use odin_gdal::{Buffer, DriverManager, RasterCreationOptions, get_mem_driver};
+use odin_gdal::{GeoGrid, Raster, RasterFormat, WriteOptions, write_raster};
 use odin_image::ocr::{OcrEngine, create_default_ocr_engine};
 
 /// default quality of re-encoded images
@@ -192,20 +192,10 @@ fn save_webp (img: DynamicImage, out_path: &Path, quality: u8)->Result<()> {
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let raw = rgb.into_raw(); // interleaved RGB
 
-    let mem_ds = get_mem_driver().create_with_band_type::<u8,_>( "", w, h, 3)?;
-    for b in 0..3 {
-        let data: Vec<u8> = raw.iter().skip(b).step_by(3).copied().collect();
-        let mut buf = Buffer::new( (w,h), data);
-        mem_ds.rasterband( b+1)?.write( (0,0), (w,h), &mut buf)?;
-    }
-
-    let opts = if quality >= 100 {
-        RasterCreationOptions::from_iter( ["LOSSLESS=YES".to_string()])
-    } else {
-        RasterCreationOptions::from_iter( [format!("QUALITY={quality}")])
-    };
-    let webp_driver = DriverManager::get_driver_by_name( "WEBP")?;
-    mem_ds.create_copy( &webp_driver, out_path, &opts)?;
+    let grid = GeoGrid::new( w, h, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], None); // plain image without georeference
+    let bands: Vec<Vec<u8>> = (0..3).map( |b| raw.iter().skip(b).step_by(3).copied().collect()).collect();
+    let opts = WriteOptions::new( RasterFormat::Webp).with_quality( quality); // quality 100 is lossless
+    write_raster( out_path, &Raster::from_bands( grid, bands, None)?, &opts)?;
 
     // GDAL might add a PAM sidecar file (*.aux.xml) - we don't need it for plain images
     let _ = fs::remove_file( format!("{}.aux.xml", out_path.display()));

@@ -15,11 +15,10 @@ use std::{ffi::CStr, str::Utf8Error, path::Path};
 use std::ptr::null;
 use thiserror::Error;
 use crate::pc_char_to_string;
+use gdal::errors::GdalError;
 use gdal_sys::{CPLErr::CE_None, CPLErr};
 
 pub type Result<T> = std::result::Result<T, OdinGdalError>;
-
-pub type GdalError = gdal::errors::GdalError;
 
 #[derive(Error,Debug)]
 pub enum OdinGdalError {
@@ -53,15 +52,19 @@ pub enum OdinGdalError {
     #[error("OdinImageError {0}")]
     OdinImageError( #[from] odin_image::OdinImageError),
 
-    // pass through for errors in gdal crate
+    /// errors reported by the GDAL backend (as text, so that the backend type is not part of the API)
     #[error("gdal error {0}")]
-    Error( #[from] gdal::errors::GdalError),
+    Gdal(String),
 
     #[error("gdal error {0}")]
     MiscError(String),
 
     #[error("last gdal error {0}")]
     LastGdalError(String)
+}
+
+impl From<gdal::errors::GdalError> for OdinGdalError {
+    fn from (e: gdal::errors::GdalError)->Self { OdinGdalError::Gdal( e.to_string()) }
 }
 
 pub fn reset_last_gdal_error() {
@@ -91,19 +94,19 @@ pub fn last_gdal_err_description() -> Option<String> {
     }
 }
 
-pub fn gdal_error(e: GdalError) -> OdinGdalError {
-    OdinGdalError::Error(e)
+pub(crate) fn gdal_error(e: GdalError) -> OdinGdalError {
+    OdinGdalError::from(e)
 }
 
-pub fn map_gdal_error <T> (res: std::result::Result<T,GdalError>) -> Result<T> {
-    res.map_err(|e| OdinGdalError::Error(e))
+pub(crate) fn map_gdal_error <T> (res: std::result::Result<T,GdalError>) -> Result<T> {
+    res.map_err( OdinGdalError::from)
 }
 
 pub fn last_gdal_error() -> OdinGdalError {
     OdinGdalError::LastGdalError(last_gdal_err_description().unwrap_or_else(|| "none".to_string()))
 }
 
-pub fn last_cpl_err(cpl_err_class: CPLErr::Type) -> GdalError {
+pub(crate) fn last_cpl_err(cpl_err_class: CPLErr::Type) -> GdalError {
     let last_err_no = unsafe { gdal_sys::CPLGetLastErrorNo() };
     let last_err_msg = pc_char_to_string(unsafe { gdal_sys::CPLGetLastErrorMsg() });
     unsafe { gdal_sys::CPLErrorReset() };

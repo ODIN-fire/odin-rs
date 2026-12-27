@@ -21,7 +21,7 @@
 
 use std::{path::{Path,PathBuf}, thread, sync::atomic::{AtomicU8, Ordering}};
 use chrono::{DateTime, Utc};
-use gdal::{Dataset, DriverManager, raster::{Buffer, ColorEntry, ColorTable, PaletteInterpretation, RasterCreationOptions}, spatial_ref::SpatialRef};
+use odin_gdal::{BandInfo, Crs, GeoGrid, Raster, Resampling, WriteOptions, write_raster};
 use nexrad::{
     model::{data::{GateStatus, Product, Scan, SweepField}, geo::{GeoExtent, GeoPoint, PolarPoint, RadarCoordinateSystem}, meta::Site},
     render::default_scale
@@ -37,7 +37,7 @@ use crate::{
 pub const MAX_RANGE_KM: f64 = 460.0;
 
 /// overview levels of product GeoTIFFs
-const OVERVIEWS: [i32;4] = [2, 4, 8, 16];
+const OVERVIEWS: [usize;4] = [2, 4, 8, 16];
 
 /// max elevation difference \[deg\] of sweeps that are considered to be at the lowest elevation
 const BASE_ELEVATION_TOLERANCE: f32 = 0.25;
@@ -289,30 +289,9 @@ pub fn compute_products (scan: &Scan, station: &Station, products: &[NexradProdu
 pub fn write_product_geotiff (path: &Path, codes: &[u8], grid: &ProductGrid, palette: &[[u8;4]])->Result<()> {
     if codes.len() != grid.width * grid.height { return Err( op_failed!("grid size mismatch")) }
     if let Some(dir) = path.parent() { std::fs::create_dir_all( dir)?; }
-    let tmp_path = path.with_extension("tmp");
 
-    let res = (|| -> Result<()> {
-        let driver = DriverManager::get_driver_by_name("GTiff")?;
-        let opts = RasterCreationOptions::from_iter( ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=DEFLATE"]);
-        let mut ds = driver.create_with_band_type_with_options::<u8,_>( &tmp_path, grid.width, grid.height, 1, &opts)?;
-        ds.set_geo_transform( &grid.geotransform())?;
-        ds.set_spatial_ref( &SpatialRef::from_epsg(4326)?)?;
-        {
-            let mut band = ds.rasterband(1)?;
-            let mut ct = ColorTable::new( PaletteInterpretation::Rgba);
-            for (i, c) in palette.iter().enumerate() {
-                ct.set_color_entry( i as u16, &ColorEntry::rgba( c[0] as i16, c[1] as i16, c[2] as i16, c[3] as i16));
-            }
-            band.set_color_table( &ct);
-            band.write( (0,0), (grid.width, grid.height), &mut Buffer::new( (grid.width, grid.height), codes.to_vec()))?;
-        }
-        ds.build_overviews( "NEAREST", &OVERVIEWS, &[])?; // codes can't be interpolated
-        ds.close()?;
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => { std::fs::rename( &tmp_path, path)?; Ok(()) }
-        Err(e) => { let _ = std::fs::remove_file( &tmp_path); Err(e) }
-    }
+    let geo_grid = GeoGrid::new( grid.width, grid.height, grid.geotransform(), Some(Crs::WGS84));
+    let raster = Raster { grid: geo_grid, bands: vec![ codes.to_vec()], band_info: vec![ BandInfo::new(None).with_palette( palette)], metadata: Vec::new() };
+    let opts = WriteOptions::gtiff().with_tiles(256).with_overview_levels( Resampling::Nearest, &OVERVIEWS); // codes can't be interpolated
+    Ok( write_raster( path, &raster, &opts)? )
 }

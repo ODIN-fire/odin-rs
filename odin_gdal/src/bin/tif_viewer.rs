@@ -20,8 +20,7 @@
 //! TODO - add lower/upper percentile to handle outliers
 
 use anyhow::{bail, Context, Result, anyhow};
-use gdal::raster::GdalType;
-use gdal::Dataset;
+use gdal::{Dataset, raster::GdalType};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use std::{path::PathBuf};
 

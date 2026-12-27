@@ -1,6 +1,6 @@
 [package]
 name = "odin_fems"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 build = "../build_resources.rs"
 
@@ -38,7 +38,6 @@ odin_build = { workspace = true }
 odin_macro = { workspace = true }
 odin_job = { workspace = true }
 odin_dem = { workspace = true }
-odin_gdal = { workspace = true }
 odin_server = { workspace = true }
 odin_cesium = { workspace = true }
 

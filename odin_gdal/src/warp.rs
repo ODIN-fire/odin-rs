@@ -28,7 +28,7 @@ use regex::Regex;
 use lazy_static::lazy_static;
 use odin_common::{abs,BoundingBox,geo::GeoRect, fs::get_file_basename};
 use crate::{
-    DCAP_CREATE, DCAP_CREATECOPY, EMPTY, GTIFF, MEM, RasterInfo, driver_supports_create, driver_supports_create_copy, get_driver_by_name, get_driver_from_filename, get_extension_for_driver_name, get_gtiff_create_opts, ok_ce_none, ok_mut_non_null, ok_non_null, ok_not_zero
+    DCAP_CREATE, DCAP_CREATECOPY, EMPTY, GTIFF, MEM, RasterExtent, driver_supports_create, driver_supports_create_copy, get_driver_by_name, get_driver_from_filename, get_extension_for_driver_name, get_gtiff_create_opts, ok_ce_none, ok_mut_non_null, ok_non_null, ok_not_zero
 };
 use crate::errors::{OdinGdalError, Result, last_gdal_err_description, last_gdal_error, misc_error, reset_last_gdal_error};
 
@@ -881,7 +881,7 @@ impl <'a> SimpleWarpBuilder<'a> {
 
 //--- high level warpers
 
-pub fn warp_to_raster_info<P> (src_ds: &Dataset, tgt_path: P, epsg: u32, tgt_ri: &RasterInfo, alg: ResampleAlg,
+pub fn warp_to_raster_extent<P> (src_ds: &Dataset, tgt_path: P, epsg: u32, tgt_ri: &RasterExtent, alg: ResampleAlg,
                                src_bands: Option<Vec<u32>>, extra_tgt_bands: Option<usize>, data_type: Option<GdalDataType>) -> Result<Dataset>
     where P: AsRef<Path>
 {

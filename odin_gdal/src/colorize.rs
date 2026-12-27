@@ -256,3 +256,35 @@ pub fn to_cmap<P: AsRef<Path>> (path: P, src_ds: &Dataset, band_no: usize, pct_r
 
     Ok(img_ds)
 }
+
+/// colorize band number `band_no` (1-based) of `src` with the RGBA colors (`0xRRGGBBAA`) of `rgba_clrs`, which are
+/// evenly distributed over the value range (or the `pct_range` quantile range) of the band. Nodata cells become
+/// transparent. The result is a 4 band (RGBA) raster with the grid of `src`, to be written with e.g.
+/// `write_raster( path, &rgba, &WriteOptions::new( RasterFormat::Png).with_world_file())`
+pub fn cmap_raster<T: crate::Pixel> (src: &crate::Raster<T>, band_no: usize, pct_range: Option<Range<f64>>, rgba_clrs: &[u32])->Result<crate::Raster<u8>> {
+    if band_no < 1 || band_no > src.n_bands() { return Err( misc_error( format!("invalid band number {band_no}"))) }
+    if rgba_clrs.is_empty() { return Err( misc_error( "empty color map".into())) }
+    let bi = band_no - 1;
+    let nodata_val = src.nodata( bi);
+
+    let Range{start,end} = src.adjusted_value_range( bi, pct_range).unwrap_or( f64::MAX..f64::MIN); // as GDAL band ranges
+    let dr = (end - start) / rgba_clrs.len() as f64;
+    let max_clr_idx = rgba_clrs.len()-1;
+
+    let len = src.grid.len();
+    let mut rgba: Vec<Vec<u8>> = vec![ vec![0u8; len]; 4];
+    for (i, v) in src.bands[bi].iter().enumerate() {
+        let val = v.to_f64();
+        if nodata_val == Some(val) { continue } // transparent
+
+        let clr_idx = if dr != 0.0 { ((val - start) / dr).floor().clamp( 0.0, max_clr_idx as f64) as usize } else { max_clr_idx };
+        let clr = rgba_clrs[clr_idx];
+        rgba[0][i] = (clr >> 24) as u8;
+        rgba[1][i] = (clr >> 16) as u8;
+        rgba[2][i] = (clr >> 8) as u8;
+        rgba[3][i] = clr as u8;
+    }
+
+    crate::Raster::from_bands( src.grid.clone(), rgba, None)
+}
+

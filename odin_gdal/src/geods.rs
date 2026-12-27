@@ -386,7 +386,7 @@ impl GeoDsSrs {
         }
     }
 
-    pub fn to_spatial_ref (&self)->Result<SpatialRef> {
+    pub(crate) fn to_spatial_ref (&self)->Result<SpatialRef> {
         Ok( SpatialRef::from_epsg( self.epsg())? )
     }
 }

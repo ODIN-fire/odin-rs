@@ -33,6 +33,16 @@ initialization of a configured data source) always have to be printed to the con
 is not acceptable. Report the offending path/value in the message, and check configured resources early (e.g.
 `DemSource::check()` when a client is constructed) instead of only failing on first use.
 
+### GDAL use
+
+`odin_gdal` encapsulates GDAL. Other ODIN crates must not depend on the `gdal` or `gdal-sys` crates (no entries in
+their `Cargo.toml`, no `gdal::`/`gdal_sys::` references, no raw GDAL C calls). They only use the `odin_gdal` value
+API (`Raster`, `GeoGrid`, `Crs`, `RasterReader`, `WriteOptions`, `warp_raster`, `NcFile`, ..., see
+`odin_gdal/doc/odin_gdal.md`). If something is missing, add it to `odin_gdal` (abstractions in `odin_gdal/src/lib.rs`)
+without exposing `gdal` types in its public signatures. This keeps the GDAL 3.12/3.13 differences in one place and
+lets us replace the GDAL backend later (e.g. with a pure Rust crate). Within `odin_gdal`, version dependent GDAL
+constants (e.g. `GDT_Byte`/`GDT_UInt8`) must not be used directly.
+
 ### general
 
 - External dependencies (crates) fall into three tiers (see also `odin_book/src/design_principles.md`):
@@ -91,5 +101,6 @@ Cesium Ion). Never print, log, echo or quote their values, and never commit them
 
 - GDAL netCDF reads of in-memory (`/vsimem/`) or other virtual files print bogus
   `HDF5-DIAG ... H5FD__sec2_open(): unable to open file` messages on threads other than the one that first opened a
-  netCDF file. These are not read or S3 download failures. Call `odin_gdal::silence_hdf5_current_thread()` before such
-  reads (temporary workaround, see the "GDAL NetCDF-HDF5 silencing" region in `odin_gdal/src/lib.rs`).
+  netCDF file. These are not read or S3 download failures. Read netCDF data with `odin_gdal::NcFile`, which calls
+  `odin_gdal::silence_hdf5_current_thread()` before opening (temporary workaround, see the "GDAL NetCDF-HDF5
+  silencing" region in `odin_gdal/src/lib.rs`).

@@ -22,7 +22,6 @@ use chrono::{DateTime, Timelike, Utc};
 use interp::{interp_slice, InterpMode};
 use reqwest::Client;
 use ndarray::Array2;
-use gdal::{Dataset as GdalDataset};
 
 use odin_common::{
     BoundingBox, arc,
@@ -38,21 +37,14 @@ use odin_fems::{self, FemsConfig, FemsStore, FemsStation, FemsStationKdTree};
 use odin_nfdrs::{self, NfdrsConfig, NfdrsLocationClassification, NfdrsRecord, compute_nfdrs_recs, create_nfdrs_inputs, output_path, parse_nfdrs_records, run_nfdrs};
 use odin_landfire::LANDFIRE_PIXEL_RESOLUTION;
 use odin_gdal::{
-    CslStringList, GdalDataType, copy_proj, create_dataset, find_rasterband_index,
-    get_driver_by_name, get_gtiff_create_opts, get_gtiff_driver, get_rasterband_as_vec,
-    open_dataset, read_rasterband_into_slice, set_rasterband_from_vec, get_raster_info, replace_nodata_in_file,
-    draw::{draw_geo_line, draw_geo_line_string},
-    gdal::raster::RasterCreationOptions,
-    errors::OdinGdalError,
+    Crs, GeoGrid, Raster, WarpTarget, WriteOptions, read_raster, read_raster_info, replace_nodata_in_file, warp_file, write_raster,
     geods::{GeoDs, GeoDsImgType, GeoDsSrs},
-    grid::{self, GdalGridAlgorithmOptions, create_grid_ds_from_array2,create_grid_ds_from_raster, create_grid_ds_from_scatter},
-    warp::{ResampleAlg, SimpleWarpBuilder},
+    warp::ResampleAlg,
 };
-use odin_gdal::gdal::spatial_ref::SpatialRef;
 use odin_wind::{WindConfig, WnJob, get_wn_out_basename, run_wn, wn_output_path};
 use odin_openmeteo::{
     HourlyLocationData, MAX_POINTS, OpenMeteoConfig,
-    convert::{create_stacked_hourly_utm_ds, set_hrrr_metadata, wn_utm_grid_to_hrrr},
+    convert::{set_hrrr_metadata, wn_utm_grid_to_hrrr},
     dataset::{Fw21Data, MinimalSfcData}, get_forecast_url, get_time_step_range,
     grid::{GridAlgorithm, UtmGrid}, ids::ModelId, queries::{get_annual_precip, get_fw21_grid}
 };
@@ -128,27 +120,17 @@ pub(crate) fn resample_to_lf_grid (ef: &ElmFire, config: &ElmfireConfig, path: &
     let (xsize, ysize) = lf_grid_size( ef, config);
     let bbox = &ef.utm_rect.bbox;
 
-    let src_ds = open_dataset( path)?;
-    if src_ds.raster_size() == (xsize, ysize) { return Ok(()) }
+    let grid = read_raster_info( path)?.grid;
+    if (grid.width, grid.height) == (xsize, ysize) { return Ok(()) }
 
-    let tmp_path = path.with_extension( "resampled.tif");
-    {
-        let tgt_srs = SpatialRef::from_epsg( ef.utm_rect.epsg()).map_err( OdinGdalError::from)?;
-        let create_opts = RasterCreationOptions::from_iter( ["COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES"]);
+    let tgt = WarpTarget::new( Crs::Epsg( ef.utm_rect.epsg()))
+        .with_bounds( bbox.west, bbox.south, bbox.east, bbox.north)
+        .with_size( xsize, ysize)
+        .with_resampling( alg.into())
+        .with_copy_metadata(); // keep band metadata (e.g. time steps)
+    let opts = WriteOptions::gtiff().with_predictor_value(3).with_tiles(256);
+    warp_file( path, path, &tgt, &opts)?; // written to a temporary file that replaces path
 
-        let mut warp = SimpleWarpBuilder::new( &src_ds, &tmp_path)?;
-        warp.set_tgt_srs( &tgt_srs);
-        warp.set_tgt_extent( bbox.west, bbox.south, bbox.east, bbox.north);
-        warp.set_tgt_size( xsize as i32, ysize as i32);
-        warp.set_resample_alg( alg);
-        warp.set_tgt_format( "GTiff")?;
-        warp.set_create_options( &create_opts);
-        warp.set_copy_meta( true); // keep band metadata (e.g. time steps)
-        warp.exec()?; // the target dataset is closed (written) when it goes out of scope
-    }
-    drop( src_ds);
-
-    std::fs::rename( &tmp_path, path)?;
     Ok(())
 }
 
@@ -161,29 +143,31 @@ pub fn create_internal_input (ef: &ElmFire, config: &ElmfireConfig) -> Result<()
     let bbox = &ef.utm_rect.bbox;
     let (xsize, ysize) = lf_grid_size( ef, config);
 
-    let driver = get_gtiff_driver();
-    let create_opts = get_gtiff_create_opts();
-
     let adj0 = 1.0; // no initial adjustment
     let phi0 = 1.0; // no initial adjustment
 
     //--- set surface spread rate adjustment factors
     let path = dir.join("adj.tif");
     if !path.is_file() {
-        grid::create_const_grid_ds::<f32,_>(
-            &driver, &path, ef.utm_rect.epsg(), bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &[ adj0 ], -9999.0, &create_opts
-        )?;
+        write_const_grid( &path, ef.utm_rect.epsg(), bbox, xsize, ysize, &[ adj0 ])?;
     }
 
     //--- set initial phi - this is only for new ignitions, otherwise we have to compute its pixel values
     // (for ongoing fires: -1.0 for current fire front but burned area has to be used to modify fbfm40 (e.g. bare land) )
     let path = dir.join("phi.tif");
     if !path.is_file() {
-        grid::create_const_grid_ds::<f32,_>(
-            &driver, &path, ef.utm_rect.epsg(), bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &[ phi0 ], -9999.0, &create_opts
-        )?;
+        write_const_grid( &path, ef.utm_rect.epsg(), bbox, xsize, ysize, &[ phi0 ])?;
     }
 
+    Ok(())
+}
+
+/// write a Float32 GeoTIFF (nodata -9999) for the UTM bbox with constant band values
+fn write_const_grid<P: AsRef<Path>> (path: P, epsg: u32, bbox: &BoundingBox<f64>, xsize: usize, ysize: usize, band_vals: &[f64])->Result<()> {
+    let grid = GeoGrid::north_up( bbox.west, bbox.north, (bbox.east - bbox.west) / xsize as f64, (bbox.north - bbox.south) / ysize as f64,
+                                  xsize, ysize, Crs::Epsg(epsg));
+    let bands: Vec<Vec<f32>> = band_vals.iter().map( |v| vec![*v as f32; xsize*ysize]).collect();
+    write_raster( path, &Raster::from_bands( grid, bands, Some(-9999.0))?, &WriteOptions::gtiff().with_predictor())?;
     Ok(())
 }
 
@@ -218,22 +202,15 @@ async fn create_fixed_wind_input (ef: &ElmFire, config: &ElmfireConfig, fixed: &
         let epsg = ef.utm_rect.epsg();
         let n_steps = (ef.n_hours+1) as usize;
 
-        let driver = get_gtiff_driver(); // not Send - has to be obtained after await points
-        let create_opts = get_gtiff_create_opts();
-
         let dpix = config.wx_res_m as f64;
         let xsize = (x_width / dpix).round() as usize;
         let ysize = (y_height / dpix).round() as usize;
 
         let band_vals = FixedInput::hourly_values( &fixed.ws, n_steps, |v| v.get::<mile_per_hour>());
-        grid::create_const_grid_ds::<f32,_>(
-            &driver, &dir.join("ws.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-        )?;
+        write_const_grid( &dir.join("ws.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
         let band_vals = FixedInput::hourly_values( &fixed.wd, n_steps, |v| v.degrees());
-        grid::create_const_grid_ds::<f32,_>(
-            &driver, &dir.join("wd.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-        )?;
+        write_const_grid( &dir.join("wd.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
     }
 
     Ok(())
@@ -247,48 +224,32 @@ fn create_fixed_fuel_moisture_input (ef: &ElmFire, config: &ElmfireConfig, fixed
     let epsg = ef.utm_rect.epsg();
     let n_steps = (ef.n_hours+1) as usize;
 
-    let driver = get_gtiff_driver();
-    let create_opts = get_gtiff_create_opts();
-
     let dpix = config.wx_res_m as f64;
     let xsize = (x_width / dpix).round() as usize;
     let ysize = (y_height / dpix).round() as usize;
 
     let band_vals = FixedInput::hourly_values( &fixed.m1, n_steps, |v| v.get::<percent>());
-    grid::create_const_grid_ds::<f32,_>(
-        &driver, &dir.join("m1.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-    )?;
+    write_const_grid( &dir.join("m1.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
     let band_vals = FixedInput::hourly_values( &fixed.m10, n_steps, |v| v.get::<percent>());
-    grid::create_const_grid_ds::<f32,_>(
-        &driver, &dir.join("m10.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-    )?;
+    write_const_grid( &dir.join("m10.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
     let band_vals = FixedInput::hourly_values( &fixed.m100, n_steps, |v| v.get::<percent>());
-    grid::create_const_grid_ds::<f32,_>(
-        &driver, &dir.join("m100.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-    )?;
+    write_const_grid( &dir.join("m100.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
     let band_vals = FixedInput::hourly_values( &fixed.lh, n_steps, |v| v.get::<percent>());
-    grid::create_const_grid_ds::<f32,_>(
-        &driver, &dir.join("lh.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-    )?;
+    write_const_grid( &dir.join("lh.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
     let band_vals = FixedInput::hourly_values( &fixed.lw, n_steps, |v| v.get::<percent>());
-    grid::create_const_grid_ds::<f32,_>(
-        &driver, &dir.join("lw.tif"), epsg, bbox.west, bbox.east, bbox.south, bbox.north, xsize, ysize, &band_vals, -9999.0, &create_opts
-    )?;
+    write_const_grid( &dir.join("lw.tif"), epsg, bbox, xsize, ysize, &band_vals)?;
 
     Ok(())
 }
 
 /// create HRRR conform WindNinja wx input tifs (one per hour) with const band values from the fixed input values
-/// note this is not async since the driver is not Send. Datasets are dropped (written) before we return
 fn create_fixed_wn_input_steps (ef: &ElmFire, config: &ElmfireConfig, fixed: &FixedInput, wind_dir: &PathBuf)->Result<Vec<PathBuf>> {
     let n_steps = (ef.n_hours+1) as usize;
 
-    let driver = get_gtiff_driver();
-    let create_opts = get_gtiff_create_opts();
     let epsg = ef.utm_rect.epsg();
 
     // pad the bbox by one wx grid cell since WindNinja rejects wx input that does not fully cover the DEM
@@ -317,10 +278,11 @@ fn create_fixed_wn_input_steps (ef: &ElmFire, config: &ElmfireConfig, fixed: &Fi
         let v = -spd * wd.cos();
         let band_vals = [ t2.get::<degree_celsius>(), tcc.get::<percent>(), u, v ];
 
-        let mut ds = grid::create_const_grid_ds::<f32,_>(
-            &driver, &path, epsg, w, e, s, n, xsize, ysize, &band_vals, -9999.0, &create_opts
-        )?;
-        set_hrrr_metadata( &mut ds, band_vals.len(), &date.timestamp().to_string())?;
+        let grid = GeoGrid::north_up( w, n, (e - w) / xsize as f64, (n - s) / ysize as f64, xsize, ysize, Crs::Epsg(epsg));
+        let bands: Vec<Vec<f32>> = band_vals.iter().map( |v| vec![*v as f32; xsize*ysize]).collect();
+        let mut raster = Raster::from_bands( grid, bands, Some(-9999.0))?;
+        set_hrrr_metadata( &mut raster, &date.timestamp().to_string())?;
+        write_raster( &path, &raster, &WriteOptions::gtiff().with_predictor())?;
 
         paths.push( path);
     }
@@ -398,20 +360,21 @@ pub async fn create_wx_based_input (ef: &ElmFire, config: &ElmfireConfig)->Resul
     // if we compute wind the wx-based ws/wd are only kept for reference - ws.tif and wd.tif are created from WindNinja output
     let (ws_fname, wd_fname) = if ef.compute_wind { ("ws_wx.tif", "wd_wx.tif") } else { ("ws.tif", "wd.tif") };
 
-    { // we need to drop drv before any further await point since it is not Send
-        let drv = get_gtiff_driver();
-        let epsg = fw21_grid.utm_rect.epsg();
-        let copts = get_gtiff_create_opts();
+    {
         let bbox = &fw21_grid.utm_rect;
-        let (w,s,e,n) = (bbox.west, bbox.south, bbox.east, bbox.north);
+        let grid = GeoGrid::north_up( bbox.west, bbox.north, wx_res, wx_res, nx, ny, Crs::Epsg( fw21_grid.utm_rect.epsg()));
+        let write = |path: PathBuf, bands: Vec<Array2<f32>>| -> Result<()> {
+            let bands: Vec<Vec<f32>> = bands.into_iter().map( |a| a.into_raw_vec_and_offset().0).collect();
+            Ok( write_raster( path, &Raster::from_bands( grid.clone(), bands, None)?, &WriteOptions::gtiff().with_predictor())? )
+        };
 
-        check_cache( dir.join("m1.tif"),   |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, m1, &copts))?;
-        check_cache( dir.join("m10.tif"),  |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, m10, &copts))?;
-        check_cache( dir.join("m100.tif"), |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, m100, &copts))?;
-        check_cache( dir.join("lh.tif"),   |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, lh, &copts))?;
-        check_cache( dir.join("lw.tif"),   |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, lw, &copts))?;
-        check_cache( dir.join(ws_fname),   |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, ws, &copts))?;
-        check_cache( dir.join(wd_fname),   |path| create_grid_ds_from_array2::<f32,_>(&drv, path, epsg, w, n, nx, ny, wx_res, wx_res, wd, &copts))?;
+        check_cache( dir.join("m1.tif"),   |path| write( path, m1))?;
+        check_cache( dir.join("m10.tif"),  |path| write( path, m10))?;
+        check_cache( dir.join("m100.tif"), |path| write( path, m100))?;
+        check_cache( dir.join("lh.tif"),   |path| write( path, lh))?;
+        check_cache( dir.join("lw.tif"),   |path| write( path, lw))?;
+        check_cache( dir.join(ws_fname),   |path| write( path, ws))?;
+        check_cache( dir.join(wd_fname),   |path| write( path, wd))?;
     }
 
     if ef.compute_wind {
@@ -452,16 +415,14 @@ async fn run_wn_steps (ef: &ElmFire, config: &ElmfireConfig, wx_paths: &[PathBuf
 
     // WindNinja uses the DEM tif to set the huvw output bbox so we should get it from there (wx input is a superset of this bbox)
     // the huvw size is not the same as the DEM though (which likely is of higher resolution) - we have to compute it
-    let dem_ds = open_dataset(dem_path.as_ref())?;
-    let ri = get_raster_info( &dem_ds)?;
-    let bbox = BoundingBox::<f64>::from(&ri);
-    let (w,h) = ((bbox.width() / mesh_res) as usize, (bbox.height() / mesh_res) as usize);
+    let (west, south, east, north) = read_raster_info( dem_path.as_ref())?.grid.bounds();
+    let bbox = BoundingBox::<f64>::new( west, south, east, north);
 
     let wn_out_basename = Arc::new( get_wn_out_basename( &ef.name, ef.base_date.clone(), &bbox, mesh_res, &config.wx_model));
 
-    // create the ws.tif, wd.tif target datasets into which we collect the WindNinja huvw output
-    let mut ws_ds = create_wn_ds( &dir.join("ws.tif"), w, h, n_steps)?;
-    let mut wd_ds = create_wn_ds( &dir.join("wd.tif"), w, h, n_steps)?;
+    // the ws.tif, wd.tif rasters into which we collect the WindNinja huvw output (grid of the first huvw output)
+    let mut ws_ds: Option<Raster<f32>> = None;
+    let mut wd_ds: Option<Raster<f32>> = None;
 
     for (n, p) in wx_paths.iter().enumerate() {
         let date = ef.base_date + hours(n as u64);
@@ -483,38 +444,26 @@ async fn run_wn_steps (ef: &ElmFire, config: &ElmfireConfig, wx_paths: &[PathBuf
         // TODO - we could refactor this into its own task to make sure we only execute one WindNinja child proc at a time
         run_wn( &wind_config.windninja_cmd, wind_dir, &wn_job).await?;
 
-        process_wn_output( &huvw_path, n+1, &mut ws_ds, &mut wd_ds)?;
+        process_wn_output( &huvw_path, n_steps, &mut ws_ds, &mut wd_ds)?;
     }
 
+    let (ws_ds, wd_ds) = ws_ds.zip( wd_ds).ok_or( op_failed!("no WindNinja output"))?;
+    write_raster( dir.join("ws.tif"), &ws_ds, &WriteOptions::gtiff().with_predictor())?;
+    write_raster( dir.join("wd.tif"), &wd_ds, &WriteOptions::gtiff().with_predictor())?;
     Ok(())
 }
 
-fn create_wn_ds<P: AsRef<Path>> (path: P, w: usize, h: usize, n_steps: usize)->Result<GdalDataset> {
-    let driver = get_gtiff_driver(); // needs to be non-async scoped as it is not Send
-    Ok( create_dataset( &driver, path, w, h, n_steps, GdalDataType::Float32, Some(get_gtiff_create_opts()))? )
-}
-
-fn process_wn_output<P: AsRef<Path>> (huvw_path: P, band_no: usize, ws_ds: &mut GdalDataset, wd_ds: &mut GdalDataset)->Result<()> {
+/// add the speed and direction of the huvw output as new bands to ws_ds and wd_ds (which are created with the grid of the
+/// first huvw output and a capacity of n_steps bands)
+fn process_wn_output<P: AsRef<Path>> (huvw_path: P, n_steps: usize, ws_ds: &mut Option<Raster<f32>>, wd_ds: &mut Option<Raster<f32>>)->Result<()> {
     // NOTE - WindNinja huvw has a speed band but it is only horizontal. For fire spread we probably want to use the
     // 3D windspeed, i.e. we have to read u,v,w components and compute the speed ourselves
-    let huvw_ds = open_dataset(  huvw_path)?;
-
-    if band_no == 1 { // we copy geo_transform and SRS from the WindNinja output
-        copy_proj( &huvw_ds, ws_ds)?;
-        copy_proj( &huvw_ds, wd_ds)?;
-    }
-
-    let n = find_rasterband_index( &huvw_ds, &[("", "name", Some("U"))]).ok_or(op_failed!("no U band"))? as usize;
-    let wn_u: Vec<f32> = get_rasterband_as_vec( &huvw_ds, n)?;
-
-    let n = find_rasterband_index( &huvw_ds, &[("", "name", Some("V"))]).ok_or(op_failed!("no V band"))? as usize;
-    let wn_v: Vec<f32> = get_rasterband_as_vec( &huvw_ds, n)?;
-
-    let n = find_rasterband_index( &huvw_ds, &[("", "name", Some("W"))]).ok_or(op_failed!("no W band"))? as usize;
-    let wn_w: Vec<f32> = get_rasterband_as_vec( &huvw_ds, n)?;
-
-    let n = find_rasterband_index( &huvw_ds, &[("", "name", Some("Direction"))]).ok_or(op_failed!("no Direction band"))? as usize;
-    let wn_d: Vec<f32> = get_rasterband_as_vec( &huvw_ds, n)?;
+    let huvw_ds: Raster<f32> = read_raster( huvw_path, &[])?;
+    let band = |name: &str| -> Result<&Vec<f32>> {
+        let bi = (0..huvw_ds.n_bands()).find( |bi| huvw_ds.band_metadata_item( *bi, "name") == Some(name)).ok_or( op_failed!("no {name} band"))?;
+        Ok( &huvw_ds.bands[bi] )
+    };
+    let (wn_u, wn_v, wn_w, wn_d) = (band("U")?, band("V")?, band("W")?, band("Direction")?);
 
     let len = wn_u.len();
     let mut ws: Vec<f32> = Vec::with_capacity(len);
@@ -526,8 +475,10 @@ fn process_wn_output<P: AsRef<Path>> (huvw_path: P, band_no: usize, ws_ds: &mut 
         wd.push( wn_d[i])
     }
 
-    set_rasterband_from_vec( ws_ds, band_no, ws)?;
-    set_rasterband_from_vec( wd_ds, band_no, wd)?;
+    // we use geo_transform and SRS from the WindNinja output
+    let new_raster = || Raster { grid: huvw_ds.grid.clone(), bands: Vec::with_capacity( n_steps), band_info: Vec::new(), metadata: Vec::new() };
+    ws_ds.get_or_insert_with( new_raster).push_band( ws, odin_gdal::BandInfo::new( None))?;
+    wd_ds.get_or_insert_with( new_raster).push_band( wd, odin_gdal::BandInfo::new( None))?;
 
     Ok(())
 }
@@ -539,7 +490,6 @@ fn process_wn_output<P: AsRef<Path>> (huvw_path: P, band_no: usize, ws_ds: &mut 
 pub async fn create_landfire_input (ef: &ElmFire, config: &ElmfireConfig)->Result<()> {
     let lf_src: GeoDs = odin_landfire::load_config( &config.lf_src_name)?;
     let lf_pixel_res = Length::new::<meter>( config.lf_res_m as f64);
-    let img_type = odin_gdal::geods::GeoDsImgType::TIF;
 
     let dir = ef.dir.join("inputs");
     create_landfire_grids( &lf_src, &ef.utm_rect, lf_pixel_res, &dir).await?;

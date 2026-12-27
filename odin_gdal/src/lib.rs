@@ -30,7 +30,7 @@ pub mod viewshed;
 use lazy_static::lazy_static;
 use static_init::{constructor};
 use std::{
-    collections::HashMap, ffi::{CStr, CString}, fs::File, marker::PhantomData, ops::{Fn, Index, Sub},
+    collections::HashMap, ffi::{CStr, CString}, fs::{self,File}, marker::PhantomData, ops::{Fn, Index, Sub},
     path::{Path,PathBuf}, ptr::{null, null_mut}, sync::Mutex, io::Write, ops::Range
 };
 use libc::{c_void,c_char,c_uint, c_int};
@@ -38,12 +38,12 @@ use trait_set::trait_set;
 use clap::ValueEnum;
 use tdigest::TDigest;
 
-// we re-export these so that other crates don't have to use a direct gdal depedency to import.
-// this is to ensure we run bindgen for new GDAL versions that don't yet have pre-computed bindings in gdal-sys
-pub use gdal::{
+// the gdal crate is an implementation detail of odin_gdal - its types must not be part of the API that is used by other
+// crates (see doc/odin_gdal.md "GDAL version support and migration strategy")
+use gdal::{
     self, Driver, DriverManager, Metadata, MetadataEntry, Dataset, GeoTransform, GeoTransformEx, DatasetOptions, GdalOpenFlags,
     cpl::CslStringList,
-    raster::{GdalType, GdalDataType, RasterBand, Buffer, RasterCreationOptions},
+    raster::{GdalType, GdalDataType, RasterBand, Buffer, RasterCreationOptions, ColorEntry, ColorTable, PaletteInterpretation},
     spatial_ref::{CoordTransform, CoordTransformOptions, SpatialRef},
     errors::{GdalError,CplErrType},
 };
@@ -567,13 +567,13 @@ trait_set! {
 /// aggregate of indices and corresponding value of a 2D grid point
 /// note this makes no assumption about axis order, it just uses whatever is in the dataset
 #[derive(Debug)]
-pub struct GridPoint<T> where T: GdalValueType {
+pub struct GridPoint<T> {
     pub i0: usize,
     pub i1: usize,
     pub value: T
 }
 
-impl <T> GridPoint<T> where T: GdalValueType {
+impl <T> GridPoint<T> {
     #[inline]
     pub fn position(&self)->(isize,isize) { (self.i0 as isize, self.i1 as isize) }
 
@@ -1450,7 +1450,7 @@ macro_rules! rasterband_index_for {
 }
 
 #[derive(Debug)]
-pub struct RasterInfo {
+pub struct RasterExtent {
     pub cols: usize,
     pub left: f64,
     pub right: f64,
@@ -1462,13 +1462,13 @@ pub struct RasterInfo {
     pub dy: f64
 }
 
-impl From<&RasterInfo> for BoundingBox<f64> {
-    fn from (ri: &RasterInfo)->Self {
+impl From<&RasterExtent> for BoundingBox<f64> {
+    fn from (ri: &RasterExtent)->Self {
         BoundingBox { west: ri.left, south: ri.bottom, east: ri.right, north: ri.top }
     }
 }
 
-pub fn get_raster_info (ds: &Dataset)->Result<RasterInfo> {
+pub fn get_raster_extent (ds: &Dataset)->Result<RasterExtent> {
     let (cols,rows) = ds.raster_size();
     let a = ds.geo_transform()?;
 
@@ -1480,7 +1480,7 @@ pub fn get_raster_info (ds: &Dataset)->Result<RasterInfo> {
     let dy = a[5];
     let bottom = top + (dy * rows as f64);
 
-    Ok( RasterInfo { cols, left, right, dx, rows, top, bottom, dy } )
+    Ok( RasterExtent { cols, left, right, dx, rows, top, bottom, dy } )
 }
 
 pub fn get_bbox (ds: &Dataset)->Result<BoundingBox<f64>> {
@@ -1536,81 +1536,60 @@ macro_rules! csl_string_list {
 
 /* #endregion misc high level functions */
 
-pub struct RasterAttributeTable<'a> {
-    ds: &'a Dataset,
-    h_rat: GDALRasterAttributeTableH,
-    pub n_rows: usize,
-    pub n_cols: usize,
+/// a value of a raster attribute table cell
+#[derive(Debug,Clone,PartialEq)]
+pub enum RatValue { Int(i64), Real(f64), Str(String) }
+
+/// a raster attribute table (RAT), e.g. the class names and colors of categorical rasters
+#[derive(Debug,Clone)]
+pub struct AttributeTable {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<RatValue>>,
 }
 
-impl<'a> RasterAttributeTable<'a> {
+impl AttributeTable {
+    pub fn n_rows (&self)->usize { self.rows.len() }
+    pub fn n_cols (&self)->usize { self.columns.len() }
 
-    pub fn from_dataset (ds: &'a Dataset, band_no: usize)->Option<RasterAttributeTable<'a>> {
-        if let Ok(band) = ds.rasterband(band_no) {
-            unsafe {
-                let h_rat = GDALGetDefaultRAT( band.c_rasterband());
-                if !h_rat.is_null() {
-                    let n_cols = GDALRATGetColumnCount(h_rat) as usize;
-                    let n_rows = GDALRATGetRowCount(h_rat) as usize;
-                    Some( RasterAttributeTable { ds, h_rat, n_cols, n_rows } )
-                } else { None }
-            }
-        } else { None }
+    pub fn column_index (&self, name: &str)->Option<usize> { self.columns.iter().position( |c| c == name) }
+
+    pub fn get (&self, row: usize, col: usize)->Option<&RatValue> { self.rows.get( row)?.get( col) }
+
+    /// integer value of cell (`row`,`col`), `None` if out of range or not an integer column
+    pub fn get_i64 (&self, row: usize, col: usize)->Option<i64> {
+        if let Some(RatValue::Int(v)) = self.get( row, col) { Some(*v) } else { None }
     }
 
-    pub fn get_string_rat_field (&self, row: usize, col: usize)->Option<String> {
-        if row >= self.n_rows || col >= self.n_cols {
-            None
-        } else {
-            unsafe {
-                let h_rat = self.h_rat;
-                if GDALRATGetTypeOfCol( h_rat, col as c_int) != GDALRATFieldType::GFT_String {
-                    None
-                } else {
-                    let c_str_ptr = GDALRATGetValueAsString(h_rat, row as c_int, col as c_int);
-                    if !c_str_ptr.is_null() {
-                        let s = CStr::from_ptr(c_str_ptr).to_string_lossy();
-                        Some( s.to_string() )
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
+    /// float value of cell (`row`,`col`), `None` if out of range or not a real column
+    pub fn get_f64 (&self, row: usize, col: usize)->Option<f64> {
+        if let Some(RatValue::Real(v)) = self.get( row, col) { Some(*v) } else { None }
     }
 
-    pub fn get_i64_rat_field( &self, row: usize, col: usize)->Option<i64> {
-        let h_rat = self.h_rat;
-        if row >= self.n_rows || col >= self.n_cols {
-            None
-        } else {
-            unsafe {
-                if GDALRATGetTypeOfCol( h_rat, col as c_int) != GDALRATFieldType::GFT_Integer {
-                    None
-                } else {
-                    let v = GDALRATGetValueAsInt(h_rat, row as c_int, col as c_int);
-                    // check for error here
-                    Some( v as i64 )
-                }
-            }
-        }
+    /// string value of cell (`row`,`col`), `None` if out of range or not a string column
+    pub fn get_str (&self, row: usize, col: usize)->Option<&str> {
+        if let Some(RatValue::Str(v)) = self.get( row, col) { Some(v.as_str()) } else { None }
     }
+}
 
-    pub fn get_f64_rat_field( &self, row: usize, col: usize)->Option<f64> {
-        let h_rat = self.h_rat;
-        if row >= self.n_rows || col >= self.n_cols {
-            None
-        } else {
-            unsafe {
-                if GDALRATGetTypeOfCol( h_rat, col as c_int) != GDALRATFieldType::GFT_Real {
-                    None
-                } else {
-                    let v = GDALRATGetValueAsDouble(h_rat, row as c_int, col as c_int);
-                    // check for error here
-                    Some( v as f64 )
-                }
-            }
-        }
+/// read the default raster attribute table of band number `band` (1-based). Returns `None` if the band has none
+pub fn read_attribute_table (path: impl AsRef<Path>, band: usize)->Result<Option<AttributeTable>> {
+    let ds = Dataset::open( path.as_ref())?;
+    let band = ds.rasterband( band)?;
+    unsafe {
+        let h_rat = GDALGetDefaultRAT( band.c_rasterband());
+        if h_rat.is_null() { return Ok(None) }
+        let n_cols = GDALRATGetColumnCount( h_rat);
+        let n_rows = GDALRATGetRowCount( h_rat);
+        let columns: Vec<String> = (0..n_cols).map( |c| pc_char_to_string( gdal_sys::GDALRATGetNameOfCol( h_rat, c))).collect();
+        let types: Vec<GDALRATFieldType::Type> = (0..n_cols).map( |c| GDALRATGetTypeOfCol( h_rat, c)).collect();
+        let rows = (0..n_rows).map( |r| {
+            (0..n_cols).map( |c| match types[c as usize] {
+                GDALRATFieldType::GFT_Integer => RatValue::Int( GDALRATGetValueAsInt( h_rat, r, c) as i64),
+                GDALRATFieldType::GFT_Real => RatValue::Real( GDALRATGetValueAsDouble( h_rat, r, c)),
+                _ => RatValue::Str( pc_char_to_string( GDALRATGetValueAsString( h_rat, r, c))),
+            }).collect()
+        }).collect();
+        Ok( Some( AttributeTable { columns, rows }))
     }
 }
 
@@ -1783,6 +1762,1287 @@ pub fn copy_proj (src_ds: &Dataset, tgt_ds: &mut Dataset)->Result<()> {
 
     Ok(())
 }
+
+/* #region ODIN GDAL abstractions *********************************************************************************/
+
+// these are the (backend independent) types of the odin_gdal API. Client crates should use them instead of `gdal`
+// types, which will eventually not be exported anymore (see "odin_gdal abstraction layer" in odin_gdal.md)
+
+/// a file in the GDAL in-memory file system (`/vsimem/`) that can be opened by all raster functions (e.g. downloaded
+/// data). The file is removed when this object is dropped
+pub struct MemFile { path: String }
+
+impl MemFile {
+    /// create `/vsimem/odin_mem_<n>_<name>` (`name` should keep the file extension to support format detection)
+    pub fn new (name: &str, data: Vec<u8>)->Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add( 1, std::sync::atomic::Ordering::Relaxed);
+        let path = format!("/vsimem/odin_mem_{n}_{}", name.replace('/', "_"));
+        gdal::vsi::create_mem_file( &path, data)?;
+        Ok( MemFile { path })
+    }
+
+    pub fn path (&self)->&str { &self.path }
+}
+
+impl Drop for MemFile {
+    fn drop (&mut self) { let _ = gdal::vsi::unlink_mem_file( &self.path); }
+}
+
+/// coordinate reference system definition, independent of the GDAL/OGR spatial reference implementation
+#[derive(Debug,Clone,PartialEq)]
+pub enum Crs {
+    /// EPSG code (e.g. 4326 for WGS84 lon/lat)
+    Epsg(u32),
+    /// OGC WKT definition
+    Wkt(String),
+    /// PROJ definition string (e.g. "+proj=geos ..")
+    Proj(String),
+}
+
+impl Crs {
+    /// geographic WGS84 coordinates (EPSG:4326). Note that ODIN always uses (lon,lat) order for coordinates
+    pub const WGS84: Crs = Crs::Epsg(4326);
+
+    pub fn is_wgs84 (&self)->bool { *self == Crs::WGS84 }
+
+    /// the OGC WKT representation of this Crs
+    pub fn to_wkt (&self)->Result<String> {
+        match self {
+            Crs::Wkt(wkt) => Ok(wkt.clone()),
+            _ => Ok( self.to_spatial_ref()?.to_wkt()?)
+        }
+    }
+
+    /// is this a projected (as opposed to a geographic) CRS
+    pub fn is_projected (&self)->Result<bool> { Ok( self.to_spatial_ref()?.is_projected()) }
+
+    pub fn is_geographic (&self)->Result<bool> { Ok( self.to_spatial_ref()?.is_geographic()) }
+
+    /// semantic equality (e.g. an EPSG code and its WKT definition are the same CRS)
+    pub fn is_same (&self, other: &Crs)->Result<bool> {
+        if self == other { return Ok(true) }
+        Ok( self.to_spatial_ref()? == other.to_spatial_ref()?)
+    }
+
+    /// EPSG code if the SpatialRef has an EPSG authority, WKT otherwise
+    pub(crate) fn from_spatial_ref (srs: &SpatialRef)->Result<Crs> {
+        if srs.auth_name().as_deref() == Some("EPSG") {
+            if let Ok(code) = srs.auth_code() { return Ok( Crs::Epsg( code as u32)) }
+        }
+        Ok( Crs::Wkt( srs.to_wkt()?))
+    }
+
+    /// the GDAL SpatialRef for this Crs, with traditional GIS (lon/lat, east/north) axis order
+    pub(crate) fn to_spatial_ref (&self)->Result<SpatialRef> {
+        let mut srs = match self {
+            Crs::Epsg(code) => SpatialRef::from_epsg( *code)?,
+            Crs::Wkt(wkt) => SpatialRef::from_wkt( wkt)?,
+            Crs::Proj(proj) => SpatialRef::from_proj4( proj)?,
+        };
+        srs.set_axis_mapping_strategy( gdal::spatial_ref::AxisMappingStrategy::TraditionalGisOrder);
+        Ok(srs)
+    }
+}
+
+/// a georeferenced raster grid: size (in cells), affine geotransform (GDAL convention, i.e.
+/// `[x_origin, cell_width, row_rotation, y_origin, col_rotation, -cell_height]` for the upper left corner) and Crs
+#[derive(Debug,Clone,PartialEq)]
+pub struct GeoGrid {
+    pub width: usize,
+    pub height: usize,
+    pub geo_transform: [f64;6],
+    /// `None` for rasters without spatial reference (e.g. plain images)
+    pub crs: Option<Crs>,
+}
+
+impl GeoGrid {
+    pub fn new (width: usize, height: usize, geo_transform: [f64;6], crs: Option<Crs>)->Self {
+        GeoGrid { width, height, geo_transform, crs }
+    }
+
+    /// north-up grid with the upper left corner at (`west`,`north`) and cells of `dx` x `dy` (positive) CRS units
+    pub fn north_up (west: f64, north: f64, dx: f64, dy: f64, width: usize, height: usize, crs: Crs)->Self {
+        GeoGrid { width, height, geo_transform: [ west, dx, 0.0, north, 0.0, -dy.abs() ], crs: Some(crs) }
+    }
+
+    pub fn len (&self)->usize { self.width * self.height }
+
+    /// is this a north-up grid (no rotation, positive cell width, negative cell height)
+    pub fn is_north_up (&self)->bool {
+        let gt = &self.geo_transform;
+        gt[2] == 0.0 && gt[4] == 0.0 && gt[1] > 0.0 && gt[5] < 0.0
+    }
+
+    /// CRS coordinates of the upper left corner of cell (`col`,`row`)
+    pub fn cell_origin (&self, col: f64, row: f64)->(f64,f64) {
+        let gt = &self.geo_transform;
+        (gt[0] + col * gt[1] + row * gt[2], gt[3] + col * gt[4] + row * gt[5])
+    }
+
+    /// (west, south, east, north) bounds of a north-up grid in CRS units
+    pub fn bounds (&self)->(f64,f64,f64,f64) {
+        let (x0, y0) = self.cell_origin( 0.0, 0.0);
+        let (x1, y1) = self.cell_origin( self.width as f64, self.height as f64);
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    }
+
+    /// the bounds of a north-up grid with geographic (lon/lat) CRS as GeoRect
+    pub fn geo_rect (&self)->Result<GeoRect> {
+        match &self.crs {
+            Some(crs) if crs.is_geographic()? => {
+                let (w, s, e, n) = self.bounds();
+                Ok( GeoRect::from_wsen_degrees( w, s, e, n) )
+            }
+            _ => Err( misc_error( "grid CRS is not geographic".into()))
+        }
+    }
+
+    /// the sub grid for the cell window (`x0`,`y0`,`width`,`height`)
+    pub fn window (&self, x0: usize, y0: usize, width: usize, height: usize)->GeoGrid {
+        let (x, y) = self.cell_origin( x0 as f64, y0 as f64);
+        let gt = &self.geo_transform;
+        GeoGrid { width, height, geo_transform: [ x, gt[1], gt[2], y, gt[4], gt[5] ], crs: self.crs.clone() }
+    }
+
+    pub(crate) fn from_dataset (ds: &Dataset)->Result<Self> {
+        let (width, height) = ds.raster_size();
+        let geo_transform = ds.geo_transform().unwrap_or( [0.0, 1.0, 0.0, 0.0, 0.0, 1.0]); // GDAL default
+        let crs = match ds.spatial_ref() { Ok(srs) => Some( Crs::from_spatial_ref( &srs)?), Err(_) => None };
+        Ok( GeoGrid { width, height, geo_transform, crs })
+    }
+
+    pub(crate) fn set_on_dataset (&self, ds: &mut Dataset)->Result<()> {
+        ds.set_geo_transform( &self.geo_transform)?;
+        if let Some(crs) = &self.crs { ds.set_spatial_ref( &crs.to_spatial_ref()?)? }
+        Ok(())
+    }
+
+    /// create a single band in-memory (MEM driver) dataset for this grid
+    pub(crate) fn create_mem_ds<T: GdalType> (&self, n_bands: usize)->Result<Dataset> {
+        let mem = DriverManager::get_driver_by_name("MEM")?;
+        let mut ds = mem.create_with_band_type::<T,_>( "", self.width, self.height, n_bands)?;
+        self.set_on_dataset( &mut ds)?;
+        Ok(ds)
+    }
+}
+
+/// write `rows` rows starting at row `y0` of pixel-interleaved data (e.g. RGBA) for all `n_bands` bands of `ds` with a
+/// single dataset level RasterIO call. This is required for lossy pixel interleaved compression (e.g. WEBP), which
+/// would accumulate compression losses if bands are written separately (tiles getting flushed from the block cache
+/// and re-compressed before all bands are written)
+pub(crate) fn write_interleaved_rows<T: GdalType + Copy> (ds: &Dataset, y0: usize, width: usize, rows: usize, n_bands: usize, data: &[T])->Result<()> {
+    if data.len() != width * rows * n_bands { return Err( misc_error( format!("interleaved data size {} does not match {width}x{rows}x{n_bands}", data.len()))) }
+    let mut band_map: Vec<i32> = (1..=n_bands as i32).collect();
+    let pixel_size = std::mem::size_of::<T>();
+    let res = unsafe {
+        gdal_sys::GDALDatasetRasterIO(
+            ds.c_dataset(), gdal_sys::GDALRWFlag::GF_Write,
+            0, y0 as i32, width as i32, rows as i32,
+            data.as_ptr() as *mut c_void, width as i32, rows as i32,
+            T::gdal_ordinal(), n_bands as i32, band_map.as_mut_ptr(),
+            (pixel_size * n_bands) as i32, (pixel_size * n_bands * width) as i32, pixel_size as i32) // pixel, line, band spacing
+    };
+    if res != CPLErr::CE_None { return Err( last_gdal_error()) }
+    Ok(())
+}
+
+
+/// the stored data type of raster bands
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PixelType { U8, I8, U16, I16, U32, I32, U64, I64, F32, F64 }
+
+impl PixelType {
+    /// the standard (GDAL, VRT) name of the type, e.g. "UInt16" or "Float32"
+    pub fn name (&self)->&'static str {
+        match self { PixelType::U8 => "Byte", PixelType::I8 => "Int8", PixelType::U16 => "UInt16", PixelType::I16 => "Int16",
+                     PixelType::U32 => "UInt32", PixelType::I32 => "Int32", PixelType::U64 => "UInt64", PixelType::I64 => "Int64",
+                     PixelType::F32 => "Float32", PixelType::F64 => "Float64" }
+    }
+
+    pub fn size_bytes (&self)->usize {
+        match self { PixelType::U8 | PixelType::I8 => 1, PixelType::U16 | PixelType::I16 => 2,
+                     PixelType::U32 | PixelType::I32 | PixelType::F32 => 4, _ => 8 }
+    }
+
+    pub(crate) fn from_gdal (t: GdalDataType)->Option<Self> {
+        match t {
+            GdalDataType::UInt8 => Some(PixelType::U8), GdalDataType::Int8 => Some(PixelType::I8),
+            GdalDataType::UInt16 => Some(PixelType::U16), GdalDataType::Int16 => Some(PixelType::I16),
+            GdalDataType::UInt32 => Some(PixelType::U32), GdalDataType::Int32 => Some(PixelType::I32),
+            GdalDataType::UInt64 => Some(PixelType::U64), GdalDataType::Int64 => Some(PixelType::I64),
+            GdalDataType::Float32 => Some(PixelType::F32), GdalDataType::Float64 => Some(PixelType::F64),
+            _ => None
+        }
+    }
+}
+
+/// the Rust types we can use for raster band values
+pub trait Pixel: GdalType + Copy + Default + PartialEq + Send + Sync + 'static {
+    const PIXEL_TYPE: PixelType;
+    /// `v` converted with Rust `as` semantics (saturating for integer types)
+    fn from_f64 (v: f64)->Self;
+    fn to_f64 (self)->f64;
+}
+macro_rules! impl_pixel { ($($t:ty => $p:ident),*) => { $(
+    impl Pixel for $t {
+        const PIXEL_TYPE: PixelType = PixelType::$p;
+        fn from_f64 (v: f64)->Self { v as $t }
+        fn to_f64 (self)->f64 { self as f64 }
+    }
+)* } }
+impl_pixel!( u8 => U8, i8 => I8, u16 => U16, i16 => I16, u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => F64);
+
+/// properties of a raster band
+#[derive(Debug,Clone,Default,PartialEq)]
+pub struct BandInfo {
+    pub nodata: Option<f64>,
+    pub description: Option<String>,
+    /// physical value = stored value * scale + offset
+    pub scale: Option<f64>,
+    pub offset: Option<f64>,
+    /// (key,value) pairs of the default metadata domain (e.g. GRIB_ELEMENT)
+    pub metadata: Vec<(String,String)>,
+    /// RGBA color table of paletted (8/16 bit integer) bands, indexed by the stored value
+    pub palette: Option<Vec<[u8;4]>>,
+    /// number of overview levels (only set when read from a file)
+    pub n_overviews: usize,
+    /// stored type of the band (only set when read from a file)
+    pub pixel_type: Option<PixelType>,
+    /// (width,height) of the storage blocks (tiles or strips, only set when read from a file)
+    pub block_size: (usize,usize),
+}
+
+impl BandInfo {
+    pub fn new (nodata: Option<f64>)->Self { BandInfo { nodata, ..Default::default() } }
+
+    pub fn with_description (mut self, descr: &str)->Self { self.description = Some(descr.to_string()); self }
+
+    pub fn with_palette (mut self, palette: &[[u8;4]])->Self { self.palette = Some(palette.to_vec()); self }
+
+    pub fn with_metadata (mut self, kvs: &[(&str,&str)])->Self {
+        for (k,v) in kvs { self.set_metadata_item( k, v) }
+        self
+    }
+
+    pub fn metadata_item (&self, key: &str)->Option<&str> { metadata_item( &self.metadata, key) }
+
+    pub fn set_metadata_item (&mut self, key: &str, value: &str) { set_metadata_item( &mut self.metadata, key, value) }
+}
+
+fn metadata_item<'a> (md: &'a [(String,String)], key: &str)->Option<&'a str> {
+    md.iter().find( |(k,_)| k == key).map( |(_,v)| v.as_str())
+}
+
+fn set_metadata_item (md: &mut Vec<(String,String)>, key: &str, value: &str) {
+    match md.iter_mut().find( |(k,_)| k == key) {
+        Some(e) => e.1 = value.to_string(),
+        None => md.push( (key.to_string(), value.to_string()))
+    }
+}
+
+/// raster file properties (without band data)
+#[derive(Debug,Clone)]
+pub struct RasterInfo {
+    pub grid: GeoGrid,
+    /// short name of the file format (GDAL driver), e.g. "GTiff" or "GRIB"
+    pub format: String,
+    /// stored type of the first band (GDAL rasters can have bands of different types)
+    pub pixel_type: Option<PixelType>,
+    pub band_info: Vec<BandInfo>,
+    /// (key,value) pairs of the default dataset metadata domain
+    pub metadata: Vec<(String,String)>,
+}
+
+impl RasterInfo {
+    pub fn n_bands (&self)->usize { self.band_info.len() }
+
+    /// properties of band number `band` (1-based)
+    pub fn band (&self, band: usize)->Option<&BandInfo> { self.band_info.get( band.wrapping_sub(1)) }
+
+    /// value of metadata item `key` for band number `band` (1-based)
+    pub fn band_metadata_item (&self, band: usize, key: &str)->Option<&str> { self.band( band)?.metadata_item( key) }
+
+    /// value of dataset metadata item `key`
+    pub fn metadata_item (&self, key: &str)->Option<&str> { metadata_item( &self.metadata, key) }
+
+    /// band numbers (1-based) for which `pred` returns true for any of their metadata items
+    pub fn find_bands (&self, pred: impl Fn(&str,&str)->bool)->Vec<usize> {
+        self.band_info.iter().enumerate().filter( |(_,bi)| bi.metadata.iter().any( |(k,v)| pred(k,v))).map( |(i,_)| i+1).collect()
+    }
+
+    /// the first band number (1-based) that has all the given (key,value) metadata items
+    pub fn find_band (&self, kvs: &[(&str,&str)])->Option<usize> {
+        self.band_info.iter().position( |bi| kvs.iter().all( |(k,v)| bi.metadata_item(k) == Some(*v))).map( |i| i+1)
+    }
+}
+
+/// a raster with all values of the selected bands in memory (row-major, top-down). This is the primary value type of
+/// the odin_gdal API to read, compute and write raster data
+#[derive(Debug,Clone)]
+pub struct Raster<T: Pixel> {
+    pub grid: GeoGrid,
+    /// row-major values per band, each of `grid.width * grid.height` length
+    pub bands: Vec<Vec<T>>,
+    /// properties per band (same length as `bands`)
+    pub band_info: Vec<BandInfo>,
+    /// (key,value) pairs of the default dataset metadata domain
+    pub metadata: Vec<(String,String)>,
+}
+
+impl<T: Pixel> Raster<T> {
+    /// a raster with `n_bands` bands that are filled with `value`
+    pub fn filled (grid: GeoGrid, n_bands: usize, value: T, nodata: Option<f64>)->Self {
+        let len = grid.len();
+        Raster { grid, bands: vec![ vec![value; len]; n_bands], band_info: vec![BandInfo::new(nodata); n_bands], metadata: Vec::new() }
+    }
+
+    /// a single band raster from row-major `values`
+    pub fn from_values (grid: GeoGrid, values: Vec<T>, nodata: Option<f64>)->Result<Self> {
+        Self::from_bands( grid, vec![values], nodata)
+    }
+
+    /// a raster from row-major band `values` that all have the same `nodata` value
+    pub fn from_bands (grid: GeoGrid, bands: Vec<Vec<T>>, nodata: Option<f64>)->Result<Self> {
+        let n = bands.len();
+        let raster = Raster { grid, bands, band_info: vec![BandInfo::new(nodata); n], metadata: Vec::new() };
+        raster.check_size()?;
+        Ok( raster )
+    }
+
+    pub fn width (&self)->usize { self.grid.width }
+    pub fn height (&self)->usize { self.grid.height }
+    pub fn n_bands (&self)->usize { self.bands.len() }
+
+    /// value of band index `bi` (0-based) at (`col`,`row`)
+    pub fn get (&self, bi: usize, col: usize, row: usize)->T { self.bands[bi][row * self.grid.width + col] }
+
+    pub fn set (&mut self, bi: usize, col: usize, row: usize, v: T) { let w = self.grid.width; self.bands[bi][row * w + col] = v }
+
+    /// nodata value of band index `bi` (0-based)
+    pub fn nodata (&self, bi: usize)->Option<f64> { self.band_info.get( bi).and_then( |b| b.nodata) }
+
+    /// add a band with row-major `values`
+    pub fn push_band (&mut self, values: Vec<T>, info: BandInfo)->Result<()> {
+        if values.len() != self.grid.len() { return Err( misc_error( format!("{} values for {}x{} grid", values.len(), self.grid.width, self.grid.height))) }
+        self.bands.push( values);
+        self.band_info.push( info);
+        Ok(())
+    }
+
+    /// value of metadata item `key` of band index `bi` (0-based)
+    pub fn band_metadata_item (&self, bi: usize, key: &str)->Option<&str> { self.band_info.get( bi)?.metadata_item( key) }
+
+    /// set metadata item `key` of band index `bi` (0-based)
+    pub fn set_band_metadata_item (&mut self, bi: usize, key: &str, value: &str) { self.band_info[bi].set_metadata_item( key, value) }
+
+    /// value of dataset metadata item `key`
+    pub fn metadata_item (&self, key: &str)->Option<&str> { metadata_item( &self.metadata, key) }
+
+    pub fn set_metadata_item (&mut self, key: &str, value: &str) { set_metadata_item( &mut self.metadata, key, value) }
+
+    /// is `v` a nodata (declared nodata or NaN) value of band index `bi` (0-based)
+    pub fn is_nodata (&self, bi: usize, v: T)->bool {
+        let v = v.to_f64();
+        v.is_nan() || self.nodata( bi) == Some(v)
+    }
+
+    /// (min..max) range of the valid (non-nodata, non-NaN) values of band index `bi` (0-based), `None` if there are none
+    pub fn value_range (&self, bi: usize)->Option<Range<f64>> {
+        let (mut min, mut max) = (f64::MAX, f64::MIN);
+        for v in &self.bands[bi] {
+            if !self.is_nodata( bi, *v) {
+                let v = v.to_f64();
+                if v < min { min = v }
+                if v > max { max = v }
+            }
+        }
+        if min <= max { Some(min..max) } else { None }
+    }
+
+    /// (lower..upper) quantile estimates (0..1) of the valid values of band index `bi` (0-based)
+    pub fn percentile_range (&self, bi: usize, pct_range: Range<f64>)->Option<Range<f64>> {
+        let mut digest = TDigest::new_with_size(100);
+        for v in &self.bands[bi] {
+            if !self.is_nodata( bi, *v) { digest.push( v.to_f64()) }
+        }
+        digest.flush();
+        Some( digest.estimate_quantile( pct_range.start)? .. digest.estimate_quantile( pct_range.end)? )
+    }
+
+    /// the quantile range if `pct_range` is set, the (min..max) value range otherwise
+    pub fn adjusted_value_range (&self, bi: usize, pct_range: Option<Range<f64>>)->Option<Range<f64>> {
+        match pct_range {
+            Some(r) => self.percentile_range( bi, r),
+            None => self.value_range( bi)
+        }
+    }
+
+    /// the (cell index) bounds of all valid (non-nodata) values of band index `bi` (0-based). This is empty if the
+    /// band has no valid values and the whole raster if the band has no nodata value
+    pub fn exterior_data_bounds (&self, bi: usize)->IndexBounds2D {
+        let (w, h) = (self.grid.width, self.grid.height);
+        if self.nodata( bi).is_none() { return IndexBounds2D::new( 0, 0, w, h) }
+
+        let (mut c0, mut c1, mut r0, mut r1) = (w, 0, h, 0); // c1, r1 are exclusive
+        for (row, line) in self.bands[bi].chunks( w).enumerate() {
+            if let Some(i0) = line.iter().position( |v| !self.is_nodata( bi, *v)) {
+                let i1 = line.iter().rposition( |v| !self.is_nodata( bi, *v)).unwrap_or( i0) + 1;
+                c0 = c0.min( i0);
+                c1 = c1.max( i1);
+                r0 = r0.min( row);
+                r1 = row + 1;
+            }
+        }
+        if c0 >= c1 { IndexBounds2D::new( 0, 0, 0, 0) } else { IndexBounds2D::new( c0, r0, c1 - c0, r1 - r0) }
+    }
+
+    /// a copy of the cell window `bounds` (all bands)
+    pub fn crop (&self, bounds: &IndexBounds2D)->Result<Raster<T>> {
+        let (w, h) = (self.grid.width, self.grid.height);
+        let (x0, y0, cw, ch) = (bounds.left, bounds.top, bounds.width, bounds.height);
+        if x0 + cw > w || y0 + ch > h { return Err( misc_error( format!("crop window {x0},{y0} {cw}x{ch} outside of {w}x{h} raster"))) }
+
+        let bands = self.bands.iter().map( |vs| {
+            let mut c = Vec::with_capacity( cw * ch);
+            for row in y0..y0+ch { c.extend_from_slice( &vs[row*w + x0 .. row*w + x0 + cw]) }
+            c
+        }).collect();
+        Ok( Raster { grid: self.grid.window( x0, y0, cw, ch), bands, band_info: self.band_info.clone(), metadata: self.metadata.clone() } )
+    }
+
+    /// replace all `src` values of band index `bi` (0-based) with `tgt` and return the number of replaced values
+    pub fn replace_value (&mut self, bi: usize, src: T, tgt: T)->usize {
+        let mut n = 0;
+        for v in self.bands[bi].iter_mut() {
+            if *v == src { *v = tgt; n += 1 }
+        }
+        n
+    }
+
+    fn check_size (&self)->Result<()> {
+        let (w, h) = (self.grid.width, self.grid.height);
+        if let Some((i,v)) = self.bands.iter().enumerate().find( |(_,v)| v.len() != w * h) {
+            return Err( misc_error( format!("band {} has {} values for {w}x{h} grid", i+1, v.len())))
+        }
+        if self.band_info.len() != self.bands.len() {
+            return Err( misc_error( format!("{} band infos for {} bands", self.band_info.len(), self.bands.len())))
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_mem_ds (&self)->Result<Dataset> {
+        let mut ds = self.grid.create_mem_ds::<T>( self.bands.len())?;
+        self.write_bands( &mut ds)?;
+        Ok(ds)
+    }
+
+    fn write_bands (&self, ds: &mut Dataset)->Result<()> {
+        self.check_size()?;
+        let (w, h) = (self.grid.width, self.grid.height);
+        for (k,v) in &self.metadata { ds.set_metadata_item( k, v, "")? }
+        for (i, (values, info)) in self.bands.iter().zip( self.band_info.iter()).enumerate() {
+            let mut band = ds.rasterband( i+1)?;
+            write_band_info( &mut band, info)?;
+            band.write( (0,0), (w,h), &mut Buffer::new( (w,h), values.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+fn write_band_info (band: &mut RasterBand, info: &BandInfo)->Result<()> {
+    if info.nodata.is_some() { band.set_no_data_value( info.nodata)? }
+    if let Some(d) = &info.description { band.set_description( d)? }
+    if let Some(s) = info.scale { band.set_scale( s)? }
+    if let Some(o) = info.offset { band.set_offset( o)? }
+    for (k,v) in &info.metadata { band.set_metadata_item( k, v, "")? }
+    if let Some(palette) = &info.palette {
+        let mut ct = ColorTable::new( PaletteInterpretation::Rgba);
+        for (i, c) in palette.iter().enumerate() {
+            ct.set_color_entry( i as u16, &ColorEntry::rgba( c[0] as i16, c[1] as i16, c[2] as i16, c[3] as i16));
+        }
+        band.set_color_table( &ct);
+    }
+    Ok(())
+}
+
+fn read_palette (band: &RasterBand)->Option<Vec<[u8;4]>> {
+    band.color_table().map( |ct| {
+        (0..ct.entry_count()).map( |i| {
+            ct.entry_as_rgb( i).map( |c| [c.r as u8, c.g as u8, c.b as u8, c.a as u8]).unwrap_or( [0,0,0,0])
+        }).collect()
+    })
+}
+
+fn read_band_info (band: &RasterBand)->BandInfo {
+    BandInfo {
+        nodata: band.no_data_value(),
+        description: band.description().ok().filter( |d| !d.is_empty()),
+        scale: band.scale(),
+        offset: band.offset(),
+        metadata: band.metadata().filter( |e| e.domain.is_empty()).map( |e| (e.key, e.value)).collect(),
+        palette: read_palette( band),
+        n_overviews: band.overview_count().unwrap_or(0).max(0) as usize,
+        pixel_type: PixelType::from_gdal( band.band_type()),
+        block_size: band.block_size(),
+    }
+}
+
+fn dataset_metadata (ds: &Dataset)->Vec<(String,String)> {
+    ds.metadata().filter( |e| e.domain.is_empty()).map( |e| (e.key, e.value)).collect()
+}
+
+fn dataset_band_numbers (ds: &Dataset, bands: &[usize])->Result<Vec<usize>> {
+    let n = ds.raster_count();
+    if bands.is_empty() { return Ok( (1..=n).collect()) }
+    if let Some(b) = bands.iter().find( |b| **b == 0 || **b > n) { return Err( misc_error( format!("invalid band number {b} (1..{n})"))) }
+    Ok( bands.to_vec())
+}
+
+/// read the properties of a raster file without its band data
+pub fn read_raster_info (path: impl AsRef<Path>)->Result<RasterInfo> {
+    let path = path.as_ref();
+    let ds = Dataset::open( path).map_err( |e| misc_error( format!("failed to open raster {path:?}: {e}")))?;
+    let grid = GeoGrid::from_dataset( &ds)?;
+    let n_bands = ds.raster_count();
+    let mut band_info = Vec::with_capacity( n_bands);
+    let mut pixel_type = None;
+    for i in 1..=n_bands {
+        let band = ds.rasterband( i)?;
+        if i == 1 { pixel_type = PixelType::from_gdal( band.band_type()) }
+        band_info.push( read_band_info( &band));
+    }
+    let format = ds.driver().short_name();
+    Ok( RasterInfo { grid, format, pixel_type, band_info, metadata: dataset_metadata( &ds) })
+}
+
+/// read the given bands (1-based band numbers, all bands if empty) of a raster file, converted to `T`
+pub fn read_raster<T: Pixel> (path: impl AsRef<Path>, bands: &[usize])->Result<Raster<T>> {
+    let path = path.as_ref();
+    let ds = Dataset::open( path).map_err( |e| misc_error( format!("failed to open raster {path:?}: {e}")))?;
+    let (w, h) = ds.raster_size();
+    read_raster_window_from_ds( &ds, bands, 0, 0, w, h)
+}
+
+/// read the cell window (`x0`,`y0`,`width`,`height`) of the given bands (1-based, all if empty) of a raster file
+pub fn read_raster_window<T: Pixel> (path: impl AsRef<Path>, bands: &[usize], x0: usize, y0: usize, width: usize, height: usize)->Result<Raster<T>> {
+    let path = path.as_ref();
+    let ds = Dataset::open( path).map_err( |e| misc_error( format!("failed to open raster {path:?}: {e}")))?;
+    read_raster_window_from_ds( &ds, bands, x0, y0, width, height)
+}
+
+pub(crate) fn read_raster_window_from_ds<T: Pixel> (ds: &Dataset, bands: &[usize], x0: usize, y0: usize, width: usize, height: usize)->Result<Raster<T>> {
+    let (w, h) = ds.raster_size();
+    if x0 + width > w || y0 + height > h { return Err( misc_error( format!("window {x0},{y0} {width}x{height} outside of {w}x{h} raster"))) }
+    let grid = GeoGrid::from_dataset( ds)?.window( x0, y0, width, height);
+    let band_nums = dataset_band_numbers( ds, bands)?;
+    let mut values = Vec::with_capacity( band_nums.len());
+    let mut band_info = Vec::with_capacity( band_nums.len());
+    for b in band_nums {
+        let band = ds.rasterband( b)?;
+        band_info.push( read_band_info( &band));
+        let buf = band.read_as::<T>( (x0 as isize, y0 as isize), (width, height), (width, height), None)?;
+        values.push( buf.into_shape_and_vec().1);
+    }
+    Ok( Raster { grid, bands: values, band_info, metadata: dataset_metadata( ds) })
+}
+
+/// raster output formats
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum RasterFormat { GTiff, Cog, Png, Jpeg, Webp }
+
+impl RasterFormat {
+    fn driver_name (&self)->&'static str {
+        match self { RasterFormat::GTiff => "GTiff", RasterFormat::Cog => "COG", RasterFormat::Png => "PNG",
+                     RasterFormat::Jpeg => "JPEG", RasterFormat::Webp => "WEBP" }
+    }
+
+    /// the format for a file extension (tif, tiff, png, jpg, jpeg, webp). TIFF files are written as plain GeoTIFF
+    pub fn from_extension (ext: &str)->Option<Self> {
+        match ext.to_lowercase().as_str() {
+            "tif" | "tiff" => Some(RasterFormat::GTiff), "png" => Some(RasterFormat::Png),
+            "jpg" | "jpeg" => Some(RasterFormat::Jpeg), "webp" => Some(RasterFormat::Webp), _ => None
+        }
+    }
+
+    pub fn from_path (path: &Path)->Option<Self> { path.extension().and_then( |e| e.to_str()).and_then( Self::from_extension) }
+
+    /// can this format be written incrementally (otherwise the raster is created in memory and copied)
+    fn supports_create (&self)->bool { *self == RasterFormat::GTiff }
+
+    /// is this a plain image format (no GeoTIFF)
+    pub fn is_image (&self)->bool { matches!( self, RasterFormat::Png | RasterFormat::Jpeg | RasterFormat::Webp) }
+
+    /// does this format store a nodata value per band (TIFF has a single nodata value for all bands)
+    pub fn has_band_nodata (&self)->bool { !matches!( self, RasterFormat::GTiff | RasterFormat::Cog) }
+}
+
+/// GeoTIFF/COG compression
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Compression { None, Deflate, Lzw, Zstd, Lzma, Webp, Jpeg }
+
+impl Compression {
+    /// case insensitive GDAL compression name ("NONE", "DEFLATE", "LZW", "ZSTD", "LZMA", "WEBP", "JPEG")
+    pub fn from_name (name: &str)->Option<Self> {
+        match name.to_uppercase().as_str() {
+            "NONE" => Some(Compression::None), "DEFLATE" => Some(Compression::Deflate), "LZW" => Some(Compression::Lzw),
+            "ZSTD" => Some(Compression::Zstd), "LZMA" => Some(Compression::Lzma), "WEBP" => Some(Compression::Webp),
+            "JPEG" => Some(Compression::Jpeg), _ => None
+        }
+    }
+
+    pub fn is_lossy (&self)->bool { !self.is_lossless() }
+
+    fn name (&self)->&'static str {
+        match self { Compression::None => "NONE", Compression::Deflate => "DEFLATE", Compression::Lzw => "LZW", Compression::Zstd => "ZSTD",
+                     Compression::Lzma => "LZMA", Compression::Webp => "WEBP", Compression::Jpeg => "JPEG" }
+    }
+    fn is_lossless (&self)->bool { !matches!( self, Compression::Webp | Compression::Jpeg) }
+}
+
+/// resampling algorithms. Warping supports all of them, overviews and resampled reads only `Nearest`..`Mode`
+/// (and overviews also `Rms`)
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Resampling { Nearest, Bilinear, Cubic, CubicSpline, Lanczos, Average, Mode, Max, Min, Med, Q1, Q3, Sum, Rms }
+
+impl Resampling {
+    /// the (gdalwarp -r) name of the algorithm, e.g. "near" or "bilinear"
+    pub fn name (&self)->&'static str { self.to_resample_alg().name() }
+
+    /// case insensitive gdalwarp name ("near"|"nearest", "bilinear", "cubic", .. "rms")
+    pub fn from_name (name: &str)->Option<Self> { warp::ResampleAlg::from_name( name).map( Self::from) }
+
+    fn overview_name (&self)->Result<&'static str> {
+        match self { Resampling::Nearest => Ok("NEAREST"), Resampling::Bilinear => Ok("BILINEAR"), Resampling::Cubic => Ok("CUBIC"),
+                     Resampling::CubicSpline => Ok("CUBICSPLINE"), Resampling::Lanczos => Ok("LANCZOS"), Resampling::Average => Ok("AVERAGE"),
+                     Resampling::Mode => Ok("MODE"), Resampling::Rms => Ok("RMS"),
+                     _ => Err( misc_error( format!("{self:?} resampling not supported for overviews"))) }
+    }
+}
+
+impl From<warp::ResampleAlg> for Resampling {
+    fn from (a: warp::ResampleAlg)->Self {
+        use warp::ResampleAlg as RA;
+        match a { RA::NearestNeighbour => Resampling::Nearest, RA::Bilinear => Resampling::Bilinear, RA::Cubic => Resampling::Cubic,
+                  RA::CubicSpline => Resampling::CubicSpline, RA::Lanczos => Resampling::Lanczos, RA::Average => Resampling::Average,
+                  RA::Mode => Resampling::Mode, RA::Max => Resampling::Max, RA::Min => Resampling::Min, RA::Med => Resampling::Med,
+                  RA::Q1 => Resampling::Q1, RA::Q3 => Resampling::Q3, RA::Sum => Resampling::Sum, RA::RMS => Resampling::Rms }
+    }
+}
+
+/// options for writing rasters. Options that don't apply to a format are ignored
+#[derive(Debug,Clone)]
+pub struct WriteOptions {
+    pub format: RasterFormat,
+    pub compression: Compression,
+    /// quality (1..100) for lossy compression and formats (WEBP, JPEG). Quality 100 means lossless for WEBP images
+    pub quality: Option<u8>,
+    /// tile size of tiled GeoTIFFs (COGs are always tiled)
+    pub tile_size: Option<usize>,
+    /// create overviews with the given resampling (COGs always have overviews)
+    pub overviews: Option<Resampling>,
+    /// explicit overview levels (e.g. `[2,4,8,16]`). Default is 2,4,8.. down to 256 cells
+    pub overview_levels: Option<Vec<usize>>,
+    /// TIFF predictor for lossless compression (2: horizontal differencing, 3: floating point)
+    pub predictor: Option<u8>,
+    /// number of threads for compression and overviews (None: all CPUs)
+    pub threads: Option<usize>,
+    /// write a world file (`.wld`) and a `.prj` file with the CRS WKT for image formats (PNG, JPEG, WEBP)
+    pub world_file: bool,
+}
+
+impl WriteOptions {
+    pub fn new (format: RasterFormat)->Self {
+        WriteOptions { format, compression: Compression::None, quality: None, tile_size: None, overviews: None, overview_levels: None, predictor: None, threads: None, world_file: false }
+    }
+    /// plain GeoTIFF with DEFLATE compression
+    pub fn gtiff ()->Self { WriteOptions { compression: Compression::Deflate, ..Self::new( RasterFormat::GTiff) } }
+    /// cloud optimized GeoTIFF with DEFLATE compression
+    pub fn cog ()->Self { WriteOptions { compression: Compression::Deflate, ..Self::new( RasterFormat::Cog) } }
+    /// options derived from the file extension of `path` (DEFLATE compressed GeoTIFF for TIFF files)
+    pub fn for_path (path: &Path)->Result<Self> {
+        match RasterFormat::from_path( path) {
+            Some(RasterFormat::GTiff) => Ok( Self::gtiff()),
+            Some(f) => Ok( Self::new( f)),
+            None => Err( misc_error( format!("unknown raster format for {path:?}")))
+        }
+    }
+
+    pub fn with_compression (mut self, c: Compression)->Self { self.compression = c; self }
+    pub fn with_quality (mut self, q: u8)->Self { self.quality = Some(q.clamp(1,100)); self }
+    pub fn with_tiles (mut self, size: usize)->Self { self.tile_size = Some(size); self }
+    pub fn with_overviews (mut self, r: Resampling)->Self { self.overviews = Some(r); self }
+    pub fn with_overview_levels (mut self, r: Resampling, levels: &[usize])->Self {
+        self.overviews = Some(r); self.overview_levels = Some(levels.to_vec()); self
+    }
+    /// horizontal differencing predictor (PREDICTOR=2)
+    pub fn with_predictor (mut self)->Self { self.predictor = Some(2); self }
+    pub fn with_predictor_value (mut self, p: u8)->Self { self.predictor = Some(p); self }
+    pub fn with_threads (mut self, n: usize)->Self { self.threads = Some(n); self }
+    pub fn with_world_file (mut self)->Self { self.world_file = true; self }
+
+    fn creation_options (&self)->RasterCreationOptions {
+        let mut opts: Vec<String> = Vec::new();
+        let threads = self.threads.map( |n| n.to_string()).unwrap_or( "ALL_CPUS".into());
+        match self.format {
+            RasterFormat::GTiff | RasterFormat::Cog => {
+                if self.format == RasterFormat::GTiff {
+                    if let Some(ts) = self.tile_size { opts.extend( ["TILED=YES".into(), format!("BLOCKXSIZE={ts}"), format!("BLOCKYSIZE={ts}")]) }
+                    opts.push( "BIGTIFF=IF_SAFER".into());
+                } else {
+                    if let Some(ts) = self.tile_size { opts.push( format!("BLOCKSIZE={ts}")) }
+                    if let Some(name) = self.overviews.and_then( |r| r.overview_name().ok()) { opts.push( format!("OVERVIEW_RESAMPLING={name}")) }
+                    opts.push( "BIGTIFF=IF_SAFER".into());
+                }
+                opts.push( format!("NUM_THREADS={threads}"));
+                if self.compression != Compression::None { opts.push( format!("COMPRESS={}", self.compression.name())) }
+                if let Some(p) = self.predictor {
+                    if self.compression.is_lossless() && self.compression != Compression::None { opts.push( format!("PREDICTOR={p}")) }
+                }
+                if let Some(q) = self.quality {
+                    match self.compression {
+                        Compression::Webp => opts.push( if self.format == RasterFormat::Cog { format!("QUALITY={q}") } else { format!("WEBP_LEVEL={q}") }),
+                        Compression::Jpeg => opts.push( if self.format == RasterFormat::Cog { format!("QUALITY={q}") } else { format!("JPEG_QUALITY={q}") }),
+                        _ => {}
+                    }
+                }
+            }
+            RasterFormat::Jpeg => { if let Some(q) = self.quality { opts.push( format!("QUALITY={q}")) } }
+            RasterFormat::Webp => match self.quality {
+                Some(q) if q >= 100 => opts.push( "LOSSLESS=YES".into()),
+                Some(q) => opts.push( format!("QUALITY={q}")),
+                None => {}
+            }
+            RasterFormat::Png => {}
+        }
+        if self.world_file && self.format.is_image() { opts.push( "WORLDFILE=YES".into()) }
+        RasterCreationOptions::from_iter( opts.iter().map( |s| s.as_str()))
+    }
+}
+
+/// write `raster` to `path` in the format and with the options of `opts`. The file is written to a temporary path first
+/// and then renamed, i.e. readers never see partially written files
+pub fn write_raster<T: Pixel> (path: impl AsRef<Path>, raster: &Raster<T>, opts: &WriteOptions)->Result<()> {
+    let path = path.as_ref();
+    let tmp_path = tmp_write_path( path);
+    let res = write_raster_to( &tmp_path, raster, opts);
+    match res {
+        Ok(()) => {
+            rename_written( &tmp_path, path)?;
+            if opts.world_file && opts.format.is_image() { write_world_side_files( &tmp_path, path, raster.grid.crs.as_ref())? }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file( &tmp_path); let _ = fs::remove_file( aux_path( &tmp_path)); let _ = fs::remove_file( tmp_path.with_extension("wld"));
+            Err(e)
+        }
+    }
+}
+
+/// rename the world file the driver wrote for `tmp_path` and add a `.prj` file with the CRS WKT (if there is a CRS)
+fn write_world_side_files (tmp_path: &Path, path: &Path, crs: Option<&Crs>)->Result<()> {
+    let tmp_wld = tmp_path.with_extension("wld");
+    if tmp_wld.is_file() { fs::rename( &tmp_wld, path.with_extension("wld"))? }
+    if let Some(crs) = crs { fs::write( path.with_extension("prj"), crs.to_wkt()?)? }
+    Ok(())
+}
+
+/// GDAL PAM side car file of `path` (used by formats that can't store all metadata, e.g. the CRS of PNGs)
+fn aux_path (path: &Path)->PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push( ".aux.xml");
+    PathBuf::from(p)
+}
+
+fn rename_written (tmp_path: &Path, path: &Path)->Result<()> {
+    let tmp_aux = aux_path( tmp_path);
+    if tmp_aux.is_file() { fs::rename( &tmp_aux, aux_path( path))? }
+    fs::rename( tmp_path, path)?;
+    Ok(())
+}
+
+fn tmp_write_path (path: &Path)->PathBuf {
+    let ext = path.extension().and_then( |e| e.to_str()).unwrap_or( "tmp");
+    path.with_extension( format!("tmp.{ext}")) // keep the extension since some drivers check it
+}
+
+fn write_raster_to<T: Pixel> (path: &Path, raster: &Raster<T>, opts: &WriteOptions)->Result<()> {
+    check_nodata( opts.format, &raster.band_info.iter().map( |b| b.nodata).collect::<Vec<_>>())?;
+    let driver = DriverManager::get_driver_by_name( opts.format.driver_name())?;
+    let co = opts.creation_options();
+    if opts.format.supports_create() {
+        let mut ds = driver.create_with_band_type_with_options::<T,_>( path, raster.grid.width, raster.grid.height, raster.bands.len(), &co)?;
+        raster.grid.set_on_dataset( &mut ds)?;
+        raster.write_bands( &mut ds)?;
+        if let Some(r) = opts.overviews { build_overviews( &mut ds, raster.grid.width, raster.grid.height, r, opts.overview_levels.as_deref())? }
+    } else {
+        let mem_ds = raster.to_mem_ds()?;
+        mem_ds.create_copy( &driver, path, &co)?;
+    }
+    Ok(())
+}
+
+/// reject different per-band nodata values for formats that only store one, since that would silently turn valid values
+/// of other bands into nodata
+fn check_nodata (format: RasterFormat, nodata: &[Option<f64>])->Result<()> {
+    if !format.has_band_nodata() {
+        if let Some(first) = nodata.first() {
+            if nodata.iter().any( |nd| nd != first) {
+                return Err( misc_error( format!("{format:?} only supports a single nodata value for all bands: {nodata:?}")))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// build the given overview levels, or 2,4,8.. down to tiles of 256 cells
+fn build_overviews (ds: &mut Dataset, width: usize, height: usize, r: Resampling, levels: Option<&[usize]>)->Result<()> {
+    let mut levels: Vec<i32> = levels.unwrap_or(&[]).iter().map( |l| *l as i32).collect();
+    if levels.is_empty() {
+        let mut f = 2;
+        while width.max(height) / f >= 256 { levels.push( f as i32); f *= 2; }
+    }
+    if !levels.is_empty() { ds.build_overviews( r.overview_name()?, &levels, &[])? }
+    Ok(())
+}
+
+/// incremental writer for large (GeoTIFF) rasters that are computed in row strips, to avoid having to keep all values
+/// in memory. Data is written to a temporary file that is renamed when the writer is finished. Strips should be
+/// multiples of the tile size if the output is tiled
+pub struct RasterWriter<T: Pixel> {
+    ds: Option<Dataset>,
+    path: PathBuf,
+    tmp_path: PathBuf,
+    grid: GeoGrid,
+    n_bands: usize,
+    opts: WriteOptions,
+    _t: std::marker::PhantomData<T>,
+}
+
+impl<T: Pixel> RasterWriter<T> {
+    /// create a writer for a raster with `n_bands` bands of type `T`. Only GeoTIFF output is supported
+    pub fn create (path: impl AsRef<Path>, grid: &GeoGrid, n_bands: usize, nodata: Option<f64>, opts: &WriteOptions)->Result<Self> {
+        if !opts.format.supports_create() { return Err( misc_error( format!("incremental writing not supported for {:?}", opts.format))) }
+        let path = path.as_ref().to_path_buf();
+        let tmp_path = tmp_write_path( &path);
+        let driver = DriverManager::get_driver_by_name( opts.format.driver_name())?;
+        let mut ds = driver.create_with_band_type_with_options::<T,_>( &tmp_path, grid.width, grid.height, n_bands, &opts.creation_options())?;
+        grid.set_on_dataset( &mut ds)?;
+        if nodata.is_some() { for b in 1..=n_bands { ds.rasterband(b)?.set_no_data_value( nodata)? } }
+        Ok( RasterWriter { ds: Some(ds), path, tmp_path, grid: grid.clone(), n_bands, opts: opts.clone(), _t: std::marker::PhantomData })
+    }
+
+    /// set nodata, description, scale/offset, metadata and palette of band number `band` (1-based)
+    pub fn set_band_info (&mut self, band: usize, info: &BandInfo)->Result<()> {
+        let ds = self.ds.as_ref().ok_or( misc_error( "raster writer already finished".into()))?;
+        write_band_info( &mut ds.rasterband( band)?, info)
+    }
+
+    /// set the color interpretations of the bands (e.g. for RGBA images, see [`ColorInterp`])
+    pub fn set_color_interpretation (&mut self, interps: &[ColorInterp])->Result<()> {
+        let ds = self.ds.as_ref().ok_or( misc_error( "raster writer already finished".into()))?;
+        for (i, ci) in interps.iter().enumerate().take( self.n_bands) { ds.rasterband( i+1)?.set_color_interpretation( ci.to_gdal())? }
+        Ok(())
+    }
+
+    /// write `rows` rows starting at row `y0` of band number `band` (1-based) from row-major `values`
+    pub fn write_band_rows (&mut self, band: usize, y0: usize, rows: usize, values: &[T])->Result<()> {
+        let ds = self.ds.as_ref().ok_or( misc_error( "raster writer already finished".into()))?;
+        let w = self.grid.width;
+        if values.len() != w * rows { return Err( misc_error( format!("{} values for {w}x{rows} rows", values.len()))) }
+        ds.rasterband( band)?.write( (0, y0 as isize), (w, rows), &mut Buffer::new( (w, rows), values.to_vec()))?;
+        Ok(())
+    }
+
+    /// write `rows` rows starting at row `y0` of all bands from pixel interleaved data (e.g. RGBA). Use this for lossy
+    /// pixel interleaved compression (e.g. WEBP)
+    pub fn write_interleaved_rows (&mut self, y0: usize, rows: usize, data: &[T])->Result<()> {
+        let ds = self.ds.as_ref().ok_or( misc_error( "raster writer already finished".into()))?;
+        write_interleaved_rows( ds, y0, self.grid.width, rows, self.n_bands, data)
+    }
+
+    /// build overviews (if configured), close and rename the file
+    pub fn finish (mut self)->Result<()> {
+        let mut ds = self.ds.take().ok_or( misc_error( "raster writer already finished".into()))?;
+        if let Some(r) = self.opts.overviews {
+            // (internal) overviews don't use the creation options, they are configured with thread local config options
+            ds.flush_cache()?;
+            let o = &self.opts;
+            let mut cfg: Vec<(&str,String)> = vec![ ("GDAL_NUM_THREADS", o.threads.map( |n| n.to_string()).unwrap_or( "ALL_CPUS".into())) ];
+            if o.compression != Compression::None { cfg.push( ("COMPRESS_OVERVIEW", o.compression.name().into())) }
+            if let Some(p) = o.predictor { if o.compression.is_lossless() && o.compression != Compression::None { cfg.push( ("PREDICTOR_OVERVIEW", p.to_string())) } }
+            if let Some(ts) = o.tile_size { cfg.push( ("GDAL_TIFF_OVR_BLOCKSIZE", ts.to_string())) }
+            if let Some(q) = o.quality {
+                match o.compression {
+                    Compression::Webp => cfg.push( ("WEBP_LEVEL_OVERVIEW", q.to_string())),
+                    Compression::Jpeg => cfg.push( ("JPEG_QUALITY_OVERVIEW", q.to_string())),
+                    _ => {}
+                }
+            }
+            for (k,v) in &cfg { gdal::config::set_thread_local_config_option( k, v)? }
+            let res = build_overviews( &mut ds, self.grid.width, self.grid.height, r, o.overview_levels.as_deref());
+            for (k,_) in &cfg { let _ = gdal::config::clear_thread_local_config_option( k); }
+            res?
+        }
+        ds.close()?;
+        rename_written( &self.tmp_path, &self.path)
+    }
+}
+
+impl<T: Pixel> Drop for RasterWriter<T> {
+    fn drop (&mut self) {
+        if self.ds.take().is_some() { let _ = fs::remove_file( &self.tmp_path); } // not finished
+    }
+}
+
+/// band color interpretations
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ColorInterp { Gray, Red, Green, Blue, Alpha, Palette, Undefined }
+
+impl ColorInterp {
+    fn to_gdal (&self)->gdal::raster::ColorInterpretation {
+        use gdal::raster::ColorInterpretation as CI;
+        match self { ColorInterp::Gray => CI::GrayIndex, ColorInterp::Red => CI::RedBand, ColorInterp::Green => CI::GreenBand,
+                     ColorInterp::Blue => CI::BlueBand, ColorInterp::Alpha => CI::AlphaBand, ColorInterp::Palette => CI::PaletteIndex,
+                     ColorInterp::Undefined => CI::Undefined }
+    }
+}
+
+
+/// coordinate transformation between two [`Crs`]s, using traditional GIS axis order (x=east/lon, y=north/lat)
+pub struct CrsTransform {
+    ct: CoordTransform,
+}
+
+impl CrsTransform {
+    pub fn new (src: &Crs, tgt: &Crs)->Result<Self> {
+        let ct = CoordTransform::new( &src.to_spatial_ref()?, &tgt.to_spatial_ref()?)?;
+        Ok( CrsTransform { ct })
+    }
+
+    /// transform the coordinates of points in place
+    pub fn transform_points (&self, xs: &mut [f64], ys: &mut [f64])->Result<()> {
+        if xs.len() != ys.len() { return Err( misc_error( format!("different number of x ({}) and y ({}) coordinates", xs.len(), ys.len()))) }
+        if xs.is_empty() { return Ok(()) }
+        Ok( self.ct.transform_coords( xs, ys, &mut [])? )
+    }
+
+    pub fn transform_point (&self, x: f64, y: f64)->Result<(f64,f64)> {
+        let (mut xs, mut ys) = ([x], [y]);
+        self.transform_points( &mut xs, &mut ys)?;
+        Ok( (xs[0], ys[0]) )
+    }
+
+    /// transform (west, south, east, north) bounds, i.e. the bounding box of the densified (21 points per edge) and
+    /// transformed source bounds
+    pub fn transform_bounds (&self, bounds: (f64,f64,f64,f64))->Result<(f64,f64,f64,f64)> {
+        let [w,s,e,n] = self.ct.transform_bounds( &[bounds.0, bounds.1, bounds.2, bounds.3], 21)?;
+        Ok( (w,s,e,n) )
+    }
+}
+
+static NC_MEM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// read access to netCDF (and HDF5) files with groups, variables (multi-dimensional arrays) and attributes, either as
+/// files or from memory (e.g. data that was downloaded from S3). Variable values are returned as flat (row-major) vectors
+pub struct NcFile {
+    ds: Option<Dataset>,
+    mem_path: Option<String>,
+}
+
+impl NcFile {
+    /// open a netCDF file
+    pub fn open (path: impl AsRef<Path>)->Result<Self> {
+        silence_hdf5_current_thread(); // TODO - remove when the GDAL NetCDF driver is fixed (see silence_hdf5_current_thread)
+        let opts = DatasetOptions { open_flags: GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER, ..Default::default() };
+        let ds = Dataset::open_ex( path.as_ref(), opts)?;
+        Ok( NcFile { ds: Some(ds), mem_path: None })
+    }
+
+    /// open netCDF data in memory. `name` is only used to make debugging output more readable (e.g. the S3 object name)
+    pub fn from_bytes (name: &str, data: Vec<u8>)->Result<Self> {
+        let n = NC_MEM_COUNTER.fetch_add( 1, std::sync::atomic::Ordering::Relaxed);
+        let name = name.rsplit('/').next().unwrap_or( name);
+        let mem_path = format!("/vsimem/odin_nc_{n}_{name}");
+        gdal::vsi::create_mem_file( &mem_path, data)?;
+        match Self::open( &mem_path) {
+            Ok(mut nc) => { nc.mem_path = Some(mem_path); Ok(nc) }
+            Err(e) => { let _ = gdal::vsi::unlink_mem_file( &mem_path); Err(e) }
+        }
+    }
+
+    fn root (&self)->Result<gdal::raster::Group<'_>> {
+        Ok( self.ds.as_ref().ok_or( misc_error( "netCDF file closed".into()))?.root_group()? )
+    }
+
+    fn with_var<R> (&self, var: &str, f: impl FnOnce(&gdal::raster::MDArray)->Result<R>)->Result<R> {
+        let root = self.root()?;
+        let a = root.open_md_array( var, CslStringList::new()).map_err( |e| misc_error( format!("no variable {var}: {e}")))?;
+        f( &a)
+    }
+
+    /// string value of a global (root group) attribute
+    pub fn attribute_string (&self, name: &str)->Result<String> {
+        Ok( self.root()?.attribute( name).map_err( |e| misc_error( format!("no attribute {name}: {e}")))?.read_as_string() )
+    }
+
+    /// numeric value of a global (root group) attribute
+    pub fn attribute_f64 (&self, name: &str)->Result<f64> {
+        Ok( self.root()?.attribute( name).map_err( |e| misc_error( format!("no attribute {name}: {e}")))?.read_as_f64() )
+    }
+
+    /// dimension sizes of variable `var` (empty for scalars)
+    pub fn var_shape (&self, var: &str)->Result<Vec<usize>> {
+        self.with_var( var, |a| Ok( a.dimensions()?.iter().map( |d| d.size()).collect()))
+    }
+
+    /// total number of values of variable `var`
+    pub fn var_len (&self, var: &str)->Result<usize> {
+        self.with_var( var, |a| Ok( a.num_elements() as usize))
+    }
+
+    /// string value of attribute `attr` of variable `var`
+    pub fn var_attribute_string (&self, var: &str, attr: &str)->Result<String> {
+        self.with_var( var, |a| Ok( a.attribute( attr).map_err( |e| misc_error( format!("no attribute {var}.{attr}: {e}")))?.read_as_string()))
+    }
+
+    /// numeric value of attribute `attr` of variable `var`, `None` if the variable has no such attribute
+    pub fn var_attribute_f64 (&self, var: &str, attr: &str)->Result<Option<f64>> {
+        self.with_var( var, |a| Ok( a.attribute( attr).ok().map( |a| a.read_as_f64())))
+    }
+
+    /// raw (stored) values of variable `var`, converted to `T`. Note that `_Unsigned` is already handled
+    pub fn read_var<T: Pixel> (&self, var: &str)->Result<Vec<T>> {
+        self.with_var( var, |a| read_all::<T>( a))
+    }
+
+    /// physical values of variable `var`, i.e. with CF `scale_factor` and `add_offset` attributes applied
+    pub fn read_var_scaled (&self, var: &str)->Result<Vec<f64>> {
+        self.with_var( var, |a| {
+            let scale = a.attribute("scale_factor").map( |a| a.read_as_f64()).unwrap_or(1.0);
+            let offset = a.attribute("add_offset").map( |a| a.read_as_f64()).unwrap_or(0.0);
+            let mut v = read_all::<f64>( a)?;
+            if scale != 1.0 || offset != 0.0 { for x in v.iter_mut() { *x = *x * scale + offset } }
+            Ok(v)
+        })
+    }
+
+    /// physical value of a scalar (or the first value of a non-scalar) variable `var`
+    pub fn read_scalar_scaled (&self, var: &str)->Result<f64> {
+        self.read_var_scaled( var)?.first().copied().ok_or_else( || misc_error( format!("no value for {var}")))
+    }
+}
+
+fn read_all<T: Pixel> (a: &gdal::raster::MDArray)->Result<Vec<T>> {
+    let shape: Vec<usize> = a.dimensions()?.iter().map( |d| d.size()).collect();
+    if shape.iter().any( |n| *n == 0) { return Ok( Vec::new()) }
+    let origin = vec![0u64; shape.len()];
+    let count: Vec<usize> = shape;
+    Ok( a.read_as::<T>( origin, count)? )
+}
+
+impl Drop for NcFile {
+    fn drop (&mut self) {
+        self.ds.take(); // close before we unlink the memory file
+        if let Some(mem_path) = self.mem_path.take() { let _ = gdal::vsi::unlink_mem_file( &mem_path); }
+    }
+}
+
+
+/// the target of a warp (reprojection/resampling) operation. Unspecified bounds, size or resolution are computed by
+/// GDAL from the source raster
+#[derive(Debug,Clone)]
+pub struct WarpTarget {
+    pub crs: Crs,
+    /// (west, south, east, north) bounds in target `crs` units
+    pub bounds: Option<(f64,f64,f64,f64)>,
+    /// (width, height) in cells. Should be set together with `bounds` if the target has to cover them exactly
+    pub size: Option<(usize,usize)>,
+    /// (x, y) cell size in target `crs` units (exclusive with `size`)
+    pub resolution: Option<(f64,f64)>,
+    pub resampling: Resampling,
+    /// value of source cells that are excluded from resampling (default is the source band nodata)
+    pub src_nodata: Option<f64>,
+    /// nodata value of the target bands (cells without source data)
+    pub nodata: Option<f64>,
+    /// copy band descriptions and metadata from the source (only used by [warp_file], [warp_raster] always copies them)
+    pub copy_metadata: bool,
+}
+
+impl WarpTarget {
+    pub fn new (crs: Crs)->Self {
+        WarpTarget { crs, bounds: None, size: None, resolution: None, resampling: Resampling::Nearest, src_nodata: None, nodata: None, copy_metadata: false }
+    }
+    pub fn with_bounds (mut self, w: f64, s: f64, e: f64, n: f64)->Self { self.bounds = Some((w,s,e,n)); self }
+    pub fn with_size (mut self, width: usize, height: usize)->Self { self.size = Some((width,height)); self }
+    pub fn with_resolution (mut self, dx: f64, dy: f64)->Self { self.resolution = Some((dx,dy)); self }
+    pub fn with_resampling (mut self, r: Resampling)->Self { self.resampling = r; self }
+    pub fn with_src_nodata (mut self, nd: f64)->Self { self.src_nodata = Some(nd); self }
+    pub fn with_nodata (mut self, nd: f64)->Self { self.nodata = Some(nd); self }
+    pub fn with_copy_metadata (mut self)->Self { self.copy_metadata = true; self }
+}
+
+impl Resampling {
+    pub(crate) fn to_resample_alg (&self)->warp::ResampleAlg {
+        use warp::ResampleAlg as RA;
+        match self { Resampling::Nearest => RA::NearestNeighbour, Resampling::Bilinear => RA::Bilinear, Resampling::Cubic => RA::Cubic,
+                     Resampling::CubicSpline => RA::CubicSpline, Resampling::Lanczos => RA::Lanczos, Resampling::Average => RA::Average,
+                     Resampling::Mode => RA::Mode, Resampling::Max => RA::Max, Resampling::Min => RA::Min, Resampling::Med => RA::Med,
+                     Resampling::Q1 => RA::Q1, Resampling::Q3 => RA::Q3, Resampling::Sum => RA::Sum, Resampling::Rms => RA::RMS }
+    }
+}
+
+/// warp (reproject/resample) all bands of `src` into a new in-memory raster
+pub fn warp_raster<T: Pixel> (src: &Raster<T>, tgt: &WarpTarget)->Result<Raster<T>> {
+    if src.grid.crs.is_none() { return Err( OdinGdalError::NoSpatialReferenceSystem) }
+    let src_ds = src.to_mem_ds()?;
+    let tgt_srs = tgt.crs.to_spatial_ref()?;
+    let n = src.n_bands();
+
+    let mut warper = warp::SimpleWarpBuilder::new( &src_ds, "")?;
+    warper.set_tgt_format( "MEM")?;
+    warper.set_tgt_srs( &tgt_srs);
+    warper.set_resample_alg( tgt.resampling.to_resample_alg());
+    if let Some((w,s,e,n)) = tgt.bounds { warper.set_tgt_extent( w, s, e, n); }
+    if let Some((w,h)) = tgt.size { warper.set_tgt_size( w as i32, h as i32); }
+    if let Some((dx,dy)) = tgt.resolution { warper.set_tgt_resolution( dx, dy); }
+    if let Some(nd) = tgt.src_nodata { warper.set_src_nodatas( vec![nd; n]); }
+    if let Some(nd) = tgt.nodata { warper.set_tgt_nodatas( vec![nd; n]); }
+    let tgt_ds = warper.exec()?;
+
+    let (w, h) = tgt_ds.raster_size();
+    let mut raster: Raster<T> = read_raster_window_from_ds( &tgt_ds, &[], 0, 0, w, h)?;
+    raster.grid.crs = Some( tgt.crs.clone()); // keep the requested definition (GDAL might return an equivalent WKT)
+    for (bi, si) in raster.band_info.iter_mut().zip( src.band_info.iter()) {
+        let nodata = if tgt.nodata.is_some() { tgt.nodata } else { bi.nodata };
+        *bi = BandInfo { nodata, ..si.clone() };
+    }
+    raster.metadata = src.metadata.clone();
+    Ok( raster )
+}
+
+
+/// warp (reproject/resample) the raster file (or GDAL path, e.g. a VRT) `src` into the file `dst` with the format and
+/// creation options of `opts`. The file is written to a temporary path first and then renamed
+pub fn warp_file (src: impl AsRef<Path>, dst: impl AsRef<Path>, tgt: &WarpTarget, opts: &WriteOptions)->Result<()> {
+    let (src, dst) = (src.as_ref(), dst.as_ref());
+    let tmp_path = tmp_write_path( dst);
+
+    let res = (|| -> Result<()> { // the source is closed before we rename, i.e. dst can be the same file as src
+        let src_ds = Dataset::open( src).map_err( |e| misc_error( format!("failed to open raster {src:?}: {e}")))?;
+        let tgt_srs = tgt.crs.to_spatial_ref()?;
+        let n = src_ds.raster_count();
+        let co = opts.creation_options();
+        let mut warper = warp::SimpleWarpBuilder::new( &src_ds, &tmp_path)?;
+        warper.set_tgt_format( opts.format.driver_name())?;
+        warper.set_tgt_srs( &tgt_srs);
+        warper.set_resample_alg( tgt.resampling.to_resample_alg());
+        warper.set_create_options( &co);
+        if let Some((w,s,e,n)) = tgt.bounds { warper.set_tgt_extent( w, s, e, n); }
+        if let Some((w,h)) = tgt.size { warper.set_tgt_size( w as i32, h as i32); }
+        if let Some((dx,dy)) = tgt.resolution { warper.set_tgt_resolution( dx, dy); }
+        if let Some(nd) = tgt.src_nodata { warper.set_src_nodatas( vec![nd; n]); }
+        if let Some(nd) = tgt.nodata { warper.set_tgt_nodatas( vec![nd; n]); }
+        if tgt.copy_metadata { warper.set_copy_meta( true); }
+        warper.exec()?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => rename_written( &tmp_path, dst),
+        Err(e) => { let _ = fs::remove_file( &tmp_path); let _ = fs::remove_file( aux_path( &tmp_path)); Err(e) }
+    }
+}
+
+/// an open raster file for repeated, windowed reads of rasters that are too large to be read into memory (e.g. DEM
+/// VRTs). Resampled reads use overviews if the file has them. A reader is `Send` but not `Sync`, i.e. concurrent
+/// clients need a reader per thread (or a pool of readers)
+pub struct RasterReader {
+    ds: Dataset,
+    grid: GeoGrid,
+    band_info: Vec<BandInfo>,
+    metadata: Vec<(String,String)>,
+}
+
+impl RasterReader {
+    pub fn open (path: impl AsRef<Path>)->Result<Self> {
+        let path = path.as_ref();
+        let ds = Dataset::open( path).map_err( |e| misc_error( format!("failed to open raster {path:?}: {e}")))?;
+        Self::from_dataset( ds)
+    }
+
+    /// open variable `var` of a netCDF file as a (2D) raster. This suppresses the GDAL warnings for grids that don't
+    /// conform to CF-1 (e.g. GOES-R fixed grid in radians), i.e. clients have to know the grid of such variables
+    pub fn open_nc_var (nc_path: impl AsRef<Path>, var: &str)->Result<Self> {
+        let path = format!("NETCDF:{:?}:{:?}", nc_path.as_ref(), var);
+        let ds = run_quiet( || Dataset::open( &path).map_err( |e| misc_error( format!("failed to open netCDF variable {path}: {e}"))))?;
+        Self::from_dataset( ds)
+    }
+
+    fn from_dataset (ds: Dataset)->Result<Self> {
+        let grid = GeoGrid::from_dataset( &ds)?;
+        let band_info = (1..=ds.raster_count()).map( |b| ds.rasterband(b).map( |band| read_band_info( &band))).collect::<std::result::Result<Vec<_>,_>>()?;
+        let metadata = dataset_metadata( &ds);
+        Ok( RasterReader { ds, grid, band_info, metadata })
+    }
+
+    pub fn grid (&self)->&GeoGrid { &self.grid }
+    pub fn n_bands (&self)->usize { self.band_info.len() }
+
+    /// properties of band number `band` (1-based)
+    pub fn band_info (&self, band: usize)->Option<&BandInfo> { self.band_info.get( band.wrapping_sub(1)) }
+
+    /// nodata value of band number `band` (1-based)
+    pub fn nodata (&self, band: usize)->Option<f64> { self.band_info( band).and_then( |bi| bi.nodata) }
+
+    /// (key,value) pairs of the default dataset metadata domain
+    pub fn metadata (&self)->&[(String,String)] { &self.metadata }
+
+    /// the (stored) value of cell (`x`,`y`) of band number `band` (1-based)
+    pub fn read_value<T: Pixel> (&self, band: usize, x: usize, y: usize)->Result<T> {
+        Ok( self.read_window::<T>( band, x, y, 1, 1)?[0] )
+    }
+
+    /// row-major values of the cell window (`x0`,`y0`,`width`,`height`) of band number `band` (1-based)
+    pub fn read_window<T: Pixel> (&self, band: usize, x0: usize, y0: usize, width: usize, height: usize)->Result<Vec<T>> {
+        self.read_window_resampled( band, x0, y0, width, height, width, height, Resampling::Nearest)
+    }
+
+    /// row-major values of the cell window (`x0`,`y0`,`width`,`height`) of band number `band` (1-based), resampled
+    /// to `buf_width` x `buf_height` values
+    pub fn read_window_resampled<T: Pixel> (&self, band: usize, x0: usize, y0: usize, width: usize, height: usize,
+                                            buf_width: usize, buf_height: usize, resampling: Resampling)->Result<Vec<T>> {
+        let (w, h) = (self.grid.width, self.grid.height);
+        if x0 + width > w || y0 + height > h { return Err( misc_error( format!("window {x0},{y0} {width}x{height} outside of {w}x{h} raster"))) }
+        let band = self.ds.rasterband( band)?;
+        let alg = resampling.to_rio_alg()?;
+        let buf = band.read_as::<T>( (x0 as isize, y0 as isize), (width, height), (buf_width, buf_height), Some(alg))?;
+        Ok( buf.into_shape_and_vec().1 )
+    }
+}
+
+impl Resampling {
+    fn to_rio_alg (&self)->Result<gdal::raster::ResampleAlg> {
+        use gdal::raster::ResampleAlg as RA;
+        match self { Resampling::Nearest => Ok(RA::NearestNeighbour), Resampling::Bilinear => Ok(RA::Bilinear), Resampling::Cubic => Ok(RA::Cubic),
+                     Resampling::CubicSpline => Ok(RA::CubicSpline), Resampling::Lanczos => Ok(RA::Lanczos), Resampling::Average => Ok(RA::Average),
+                     Resampling::Mode => Ok(RA::Mode), _ => Err( misc_error( format!("{self:?} resampling not supported for reads"))) }
+    }
+}
+
+
+/// fill nodata cells of all bands by interpolating from valid cells within `max_dist` cells, followed by
+/// `smoothing_passes` 3x3 smoothing passes over the filled cells (see GDALFillNodata)
+pub fn fill_nodata_raster<T: Pixel> (raster: &mut Raster<T>, max_dist: usize, smoothing_passes: usize, fill_alg: FillNoDataAlg)->Result<()> {
+    let mut ds = raster.to_mem_ds()?;
+    fill_nodata( &mut ds, max_dist, smoothing_passes, fill_alg)?;
+    let (w, h) = (raster.width(), raster.height());
+    for (i, values) in raster.bands.iter_mut().enumerate() {
+        *values = ds.rasterband( i+1)?.read_as::<T>( (0,0), (w,h), (w,h), None)?.into_shape_and_vec().1;
+    }
+    Ok(())
+}
+
+/* #endregion ODIN GDAL abstractions */
 
 /* #region GDAL version incompatibilities *****************************************************************/
 

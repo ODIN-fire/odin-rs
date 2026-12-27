@@ -51,7 +51,7 @@ use std::{collections::{BTreeSet, HashMap, HashSet}, fs, path::{Path, PathBuf}, 
 use chrono::NaiveDate;
 use reqwest::Client;
 use serde::{Serialize, Deserialize};
-use odin_gdal::gdal::spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef};
+use odin_gdal::{Crs, CrsTransform};
 use odin_common::{angle::{Angle180, Latitude, Longitude}, cartesian3::Cartesian3, cartographic::Cartographic};
 use uom::si::{f64::Length, length::meter};
 use crate::{
@@ -219,7 +219,7 @@ impl Default for DetectionOptions {
 /// result of the B12 screening stage
 struct Screen {
     b12: BandData,
-    srs_wkt: String,
+    crs: Crs,
     ncx: usize,
     cell_biome: Vec<u8>,
     candidates: Vec<(usize,usize)>,
@@ -353,8 +353,8 @@ fn screen_b12 (tile: &L1cTile, b12_data: Vec<u8>, cloud_data: Option<Vec<u8>>, b
         cx < c.width && cy < c.height && c.get( cx, cy) != 0
     }).unwrap_or( false);
     let (w, h) = (b12.width, b12.height);
-    let srs_wkt = b12.srs_wkt.clone();
-    let ct = utm_to_geo( &srs_wkt)?;
+    let crs = b12.crs.clone();
+    let ct = CrsTransform::new( &crs, &Crs::WGS84)?;
 
     // biome lookup on a coarse grid
     let (ncx, ncy) = (w.div_ceil( BIOME_STEP), h.div_ceil( BIOME_STEP));
@@ -366,7 +366,7 @@ fn screen_b12 (tile: &L1cTile, b12_data: Vec<u8>, cloud_data: Option<Vec<u8>>, b
             xs.push( ux); ys.push( uy);
         }
     }
-    ct.transform_coords( &mut xs, &mut ys, &mut [])?;
+    ct.transform_points( &mut xs, &mut ys)?;
     let bbox = [ xs.iter().cloned().fold( f64::MAX, f64::min) - 0.1, ys.iter().cloned().fold( f64::MAX, f64::min) - 0.1,
                  xs.iter().cloned().fold( f64::MIN, f64::max) + 0.1, ys.iter().cloned().fold( f64::MIN, f64::max) + 0.1 ];
     let grid = biomes.grid( bbox)?;
@@ -409,15 +409,7 @@ fn screen_b12 (tile: &L1cTile, b12_data: Vec<u8>, cloud_data: Option<Vec<u8>>, b
     stats.n_needed_blocks = needed.len();
     stats.biomes = biome_counts.iter().enumerate().filter( |(_,n)| **n > 0).map( |(b,n)| (b as u8, *n)).collect();
 
-    Ok( Screen { b12, srs_wkt, ncx, cell_biome, candidates, needed, stats })
-}
-
-fn utm_to_geo (srs_wkt: &str)->Result<CoordTransform> {
-    let mut utm_srs = SpatialRef::from_wkt( srs_wkt)?;
-    utm_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    let mut geo_srs = SpatialRef::from_epsg( 4326)?;
-    geo_srs.set_axis_mapping_strategy( AxisMappingStrategy::TraditionalGisOrder);
-    Ok( CoordTransform::new( &utm_srs, &geo_srs)?)
+    Ok( Screen { b12, crs, ncx, cell_biome, candidates, needed, stats })
 }
 
 /// result of stage 2
@@ -500,7 +492,7 @@ fn finish (tile: &L1cTile, stage2: Stage2, p4: Option<&str>)->Result<TileFires> 
 
     // geographic coordinates of fire pixels
     if !fires.is_empty() {
-        let ct = utm_to_geo( &screen.srs_wkt)?;
+        let ct = CrsTransform::new( &screen.crs, &Crs::WGS84)?;
         let gt = &screen.b12.geo_transform;
         let utm = |px: f64, py: f64| (gt[0] + px * gt[1] + py * gt[2], gt[3] + px * gt[4] + py * gt[5]);
         let mut xs: Vec<f64> = Vec::with_capacity( fires.len() * 5);
@@ -511,7 +503,7 @@ fn finish (tile: &L1cTile, stage2: Stage2, p4: Option<&str>)->Result<TileFires> 
                 let (ux,uy) = utm( px+dx, py+dy); xs.push(ux); ys.push(uy);
             }
         }
-        ct.transform_coords( &mut xs, &mut ys, &mut [])?;
+        ct.transform_points( &mut xs, &mut ys)?;
         for (i,f) in fires.iter_mut().enumerate() {
             let j = i * 5;
             f.lon = xs[j]; f.lat = ys[j];

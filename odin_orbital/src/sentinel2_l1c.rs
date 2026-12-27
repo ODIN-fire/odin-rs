@@ -34,7 +34,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use odin_gdal::{Dataset, set_path_option};
+use odin_gdal::{Crs, MemFile, RasterReader, Resampling, read_raster, set_path_option};
 use crate::{
     Overpass,
     errors::{Result, OdinOrbitalError, op_failed},
@@ -182,14 +182,11 @@ pub trait L1cSource: Send + Sync {
 /// channel of all valid pixels. Returns None if there are not enough valid pixels. This is a blocking call
 pub fn estimate_dark_values (tile: &L1cTile, preview_data: Vec<u8>)->Result<Option<[u8;3]>> {
     let mem = MemBand::new( tile, band::PREVIEW, preview_data)?;
-    let ds = Dataset::open( &mem.path).map_err( |e| op_failed!("failed to open preview of {}: {e}", tile.id()))?;
-    let (w, h) = ds.raster_size();
-    if ds.raster_count() < 3 { return Ok(None) }
+    let reader = RasterReader::open( &mem.path).map_err( |e| op_failed!("failed to open preview of {}: {e}", tile.id()))?;
+    let (w, h) = (reader.grid().width, reader.grid().height);
+    if reader.n_bands() < 3 { return Ok(None) }
     let mut chans: Vec<Vec<u8>> = Vec::with_capacity(3);
-    for b in 1..=3 {
-        let buf = ds.rasterband(b)?.read_as::<u8>( (0,0), (w,h), (w,h), None)?;
-        chans.push( buf.into_shape_and_vec().1);
-    }
+    for b in 1..=3 { chans.push( reader.read_window::<u8>( b, 0, 0, w, h)?) }
     let mut hist = [[0usize;256];3];
     let mut n = 0usize;
     for i in 0..w*h {
@@ -210,20 +207,14 @@ pub fn estimate_dark_values (tile: &L1cTile, preview_data: Vec<u8>)->Result<Opti
 /// a band file held in the GDAL in-memory file system (/vsimem/), which is removed when this object is dropped
 pub struct MemBand {
     pub path: String,
+    _file: MemFile,
 }
 
 impl MemBand {
     pub fn new (tile: &L1cTile, band: &str, data: Vec<u8>)->Result<Self> {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add( 1, std::sync::atomic::Ordering::Relaxed);
-        let path = format!("/vsimem/odin_orbital/{}_{}_{n}.jp2", tile.id(), band.replace('/', "_"));
-        odin_gdal::gdal::vsi::create_mem_file( &path, data)?;
-        Ok( MemBand { path })
+        let file = MemFile::new( &format!("{}_{}.jp2", tile.id(), band), data)?;
+        Ok( MemBand { path: file.path().to_string(), _file: file })
     }
-}
-
-impl Drop for MemBand {
-    fn drop (&mut self) { let _ = odin_gdal::gdal::vsi::unlink_mem_file( &self.path); }
 }
 
 //--- AWS Open Data
@@ -429,7 +420,7 @@ pub struct BandData {
     pub width: usize,
     pub height: usize,
     pub geo_transform: [f64;6], // of the window (in UTM coordinates of the tile)
-    pub srs_wkt: String,
+    pub crs: Crs,
     pub data: Vec<u16>,
 }
 
@@ -453,23 +444,21 @@ pub type Window = (usize, usize, usize, usize);
 /// wrong values (see [`read_blocks`]), they can only be used for visualization. This is a blocking call (use
 /// `spawn_blocking` from async code)
 pub fn read_band (path: &str, window: Option<Window>, out_size: Option<(usize,usize)>)->Result<BandData> {
-    let ds = Dataset::open( path).map_err( |e| op_failed!("failed to open {path}: {e}"))?;
-    let (w, h) = ds.raster_size();
+    let reader = RasterReader::open( path).map_err( |e| op_failed!("failed to open {path}: {e}"))?;
+    let (w, h) = (reader.grid().width, reader.grid().height);
     let (x0, y0, ww, wh) = window.unwrap_or( (0, 0, w, h));
     if x0 + ww > w || y0 + wh > h { return Err( op_failed!("window {:?} outside of {path} ({w}x{h})", (x0,y0,ww,wh))) }
     let (ow, oh) = out_size.unwrap_or( (ww, wh));
 
-    let band = ds.rasterband(1)?;
-    let buf = band.read_as::<u16>( (x0 as isize, y0 as isize), (ww, wh), (ow, oh), None)?;
+    let data = reader.read_window_resampled::<u16>( 1, x0, y0, ww, wh, ow, oh, Resampling::Nearest)?;
 
-    let gt = ds.geo_transform()?;
+    let gt = reader.grid().geo_transform;
     let (sx, sy) = (ww as f64 / ow as f64, wh as f64 / oh as f64);
     let geo_transform = [ gt[0] + x0 as f64 * gt[1] + y0 as f64 * gt[2], gt[1] * sx, gt[2] * sy,
                           gt[3] + x0 as f64 * gt[4] + y0 as f64 * gt[5], gt[4] * sx, gt[5] * sy ];
-    let srs_wkt = ds.projection();
-    let (_, data) = buf.into_shape_and_vec();
+    let crs = reader.grid().crs.clone().ok_or_else( || op_failed!("no CRS in {path}"))?;
 
-    Ok( BandData { width: ow, height: oh, geo_transform, srs_wkt, data })
+    Ok( BandData { width: ow, height: oh, geo_transform, crs, data })
 }
 
 /// read the given blocks of a band. Blocks are indices `(bx,by)` of a `block` x `block` grid in target resolution,
@@ -499,9 +488,8 @@ pub fn read_blocks (path: &str, blocks: &BTreeSet<(usize,usize)>, block: usize, 
 pub const MAX_BLOCK_READERS: usize = 8;
 
 fn read_block_list (path: &str, blocks: &[(usize,usize)], block: usize, scale: usize)->Result<HashMap<(usize,usize),Vec<u16>>> {
-    let ds = Dataset::open( path).map_err( |e| op_failed!("failed to open {path}: {e}"))?;
-    let (w, h) = ds.raster_size();
-    let band = ds.rasterband(1)?;
+    let reader = RasterReader::open( path).map_err( |e| op_failed!("failed to open {path}: {e}"))?;
+    let (w, h) = (reader.grid().width, reader.grid().height);
     let nb = block * scale;
     let mut map = HashMap::with_capacity( blocks.len());
 
@@ -511,8 +499,7 @@ fn read_block_list (path: &str, blocks: &[(usize,usize)], block: usize, scale: u
         let (ww, wh) = (nb.min( w - x0), nb.min( h - y0));
         // NOTE - we always read at native resolution. Reduced resolution reads of S2 L1C JPEG2000 files decode wavelet
         // resolution levels, which produces wrong values (e.g. DN 1093 instead of 6973 for a 2x reduced B04 block)
-        let buf = band.read_as::<u16>( (x0 as isize, y0 as isize), (ww, wh), (ww, wh), None)?;
-        let (_, data) = buf.into_shape_and_vec();
+        let data = reader.read_window::<u16>( 1, x0, y0, ww, wh)?;
         map.insert( (bx,by), if scale > 1 { aggregate( &data, ww, wh, scale) } else { data });
     }
     Ok(map)
