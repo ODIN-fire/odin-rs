@@ -18,9 +18,11 @@
 //! them into RGBA WEBP COGs and builds a GDAL Raster Tile Index (GTI) plus a low resolution overview mosaic that can be
 //! used as a WMS layer dataset
 
-use std::{collections::HashSet, fs::{self, File}, path::PathBuf, time::Instant};
+use odin_common::angle::Latitude;
+use odin_common::geo::GeoRect;
+use std::{collections::HashSet, fs::{self, File}, path::PathBuf, sync::Arc, time::Instant};
 use anyhow::{Result, anyhow};
-use uom::si::{f64::Length, length::kilometer};
+use uom::si::{f64::Length, length::{kilometer, meter}};
 use odin_build::pkg_cache_dir;
 use odin_common::define_cli;
 use odin_orbital::{
@@ -56,8 +58,8 @@ async fn main()->Result<()> {
 
     let client = reqwest::Client::new();
     if ARGS.l2a && (ARGS.kdtree || ARGS.list) {
-        let items = get_overpass_items( &client, &overpass, bbox).await?;
-        if ARGS.kdtree { compare_kdtree( &overpass, &items, bbox)? }
+        let items = get_overpass_items( &client, &overpass, bbox.as_ref()).await?;
+        if ARGS.kdtree { compare_kdtree( &overpass, &items, bbox.as_ref())? }
         if ARGS.list {
             for item in &items {
                 println!("  {}  {}  nodata: {:5.1}%", item.id, item.datetime().map( |d| d.format("%H:%M:%S").to_string()).unwrap_or_default(), nodata_percentage( item));
@@ -66,9 +68,9 @@ async fn main()->Result<()> {
         }
     }
 
-    let source: Box<dyn MosaicSource> = if ARGS.l2a { Box::new( Sentinel2MosaicSource::new()?) } else { Box::new( Sentinel2L1cMosaicSource::new()?) };
+    let source: Arc<dyn MosaicSource> = if ARGS.l2a { Arc::new( Sentinel2MosaicSource::new()?) } else { Arc::new( Sentinel2L1cMosaicSource::new()?) };
     let t0 = Instant::now();
-    let sources = source.get_tile_sources( &client, &overpass, bbox).await?;
+    let sources = source.get_tile_sources( &client, &overpass, bbox.as_ref()).await?;
     println!("found {} tiles in {:.1} s", sources.len(), t0.elapsed().as_secs_f64());
     if let Some(tone) = sources.first().and_then( |s| s.tone) { println!("tone correction: {tone:?}") }
     if ARGS.list {
@@ -83,10 +85,12 @@ async fn main()->Result<()> {
 
     // import tiles
     let opts = MosaicOptions { quality: ARGS.quality, max_jobs: ARGS.jobs, ..MosaicOptions::default() };
+    let lat = match bbox.as_ref().map( |r| r.to_wsen_degrees()).or_else( || overpass.swath_bbox()) { Some(b) => (b[1] + b[3]) / 2.0, None => 0.0 };
+    let res = res_deg( Length::new::<meter>( TCI_RES_M), Latitude::from_degrees( lat));
     let t1 = Instant::now();
     let n_sources = sources.len();
     let n_done = std::sync::atomic::AtomicUsize::new(0);
-    let results = import_tiles( &client, &sources, &dir, &opts, |src, res| {
+    let results = import_tiles( &source, &client, &sources, &dir, &opts, res, |src, res| {
         let i = n_done.fetch_add( 1, std::sync::atomic::Ordering::Relaxed) + 1;
         match res {
             Ok(ti) if ti.downloaded > 0 => println!("  [{i}/{n_sources}] {}: {:6.1} MB -> {:5.1} MB in {:4.1} s", ti.id, mb( ti.downloaded), mb( ti.stored), ti.secs),
@@ -108,8 +112,6 @@ async fn main()->Result<()> {
 
     // build mosaic (we use all tiles in the dir, which might include previously imported ones)
     let tiles = get_tile_paths( &dir)?;
-    let lat = match bbox.or_else( || overpass.swath_bbox()) { Some(b) => (b[1] + b[3]) / 2.0, None => 0.0 };
-    let res = res_deg( TCI_RES_M, lat);
     let quality = ARGS.quality;
     let t2 = Instant::now();
     let version = find_latest_mosaic( &dir).map( |(v,_)| v + 1).unwrap_or(0);
@@ -124,7 +126,7 @@ async fn main()->Result<()> {
 }
 
 /// print the differences between the tiles we found and the tiles predicted by the S2 tiling kd-tree
-fn compare_kdtree (overpass: &Overpass, items: &[StacItem], bbox: Option<[f64;4]>)->Result<()> {
+fn compare_kdtree (overpass: &Overpass, items: &[StacItem], bbox: Option<&GeoRect>)->Result<()> {
     let kdtree = load_kdtree()?;
     let predicted: HashSet<String> = get_overpass_tiles( &kdtree, overpass, Length::new::<kilometer>( ARGS.radius)).into_iter().collect();
     let found: HashSet<String> = items.iter().filter_map( |i| mgrs_tile(i).map( |s| s.to_string())).collect();
@@ -145,12 +147,7 @@ fn compare_kdtree (overpass: &Overpass, items: &[StacItem], bbox: Option<[f64;4]
     Ok(())
 }
 
-fn parse_bbox (s: &str)->Result<[f64;4]> {
-    let vs: Vec<f64> = s.split(',').map( |v| v.trim().parse::<f64>()).collect::<std::result::Result<_,_>>()
-        .map_err( |e| anyhow!("invalid bbox '{s}': {e}"))?;
-    if vs.len() != 4 || vs[0] >= vs[2] || vs[1] >= vs[3] { return Err( anyhow!("invalid bbox '{s}' (expected west,south,east,north)")) }
-    Ok( [vs[0], vs[1], vs[2], vs[3]])
-}
+fn parse_bbox (s: &str)->Result<GeoRect> { GeoRect::parse_wsen_degrees( s).map_err( |e| anyhow!(e)) }
 
 fn mb (n: u64)->f64 { n as f64 / 1_000_000.0 }
 fn gb (n: u64)->f64 { n as f64 / 1_000_000_000.0 }

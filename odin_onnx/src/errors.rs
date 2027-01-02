@@ -24,5 +24,8 @@ pub enum OdinOnnxError {
     ImageError( #[from] image::error::ImageError),
 
     #[error("ORT error {0}")]
-    OrtError( #[from] ort::Error)
+    OrtError( #[from] ort::Error),
+
+    #[error("operation failed: {0}")]
+    OpFailed( String)
 }

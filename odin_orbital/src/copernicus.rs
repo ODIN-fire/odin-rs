@@ -11,6 +11,7 @@
  * either express or implied. See the License for the specific language governing permissions
  * and limitations under the License.
  */
+use odin_common::geo::GeoRect;
 use std::{fs,collections::HashSet, num::NonZero};
 use kiddo::{ImmutableKdTree, KdTree, dist::SquaredEuclidean, leaf_strategies::VecOfArenas, stem_strategies::eytzinger::Eytzinger};
 use rkyv::{ from_bytes, {rancor::Error as RkyvError}};
@@ -98,20 +99,20 @@ pub fn get_overpass_tiles_in_bbox (kdtree: &TileKdTree, overpass: &Overpass, rad
     tiles
 }
 
-/// get the tiles that cover the swath of `overpass` (inside of the optional `bbox` \[west,south,east,north\] degrees).
+/// get the tiles that cover the swath of `overpass` (inside of the optional `bbox`).
 /// This samples the swath area on a regular grid with about `step_km` spacing and returns the tiles with the nearest
 /// center for each sample point, i.e. it is more accurate than [`get_overpass_tiles`] (which has to use a search radius
 /// that either misses swath edge tiles or includes tiles outside of the swath). The bbox and the swath are extended by
 /// one step to include tiles that are only partially covered. This is still a slight underestimate since STAC searches
 /// also return tiles that only overlap by a sliver (MGRS tiles overlap by ~10km)
-pub fn get_swath_tiles (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<[f64;4]>, step_km: f64)->Vec<String> {
+pub fn get_swath_tiles (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<&GeoRect>, step_km: f64)->Vec<String> {
     get_swath_tiles_with_margin( kdtree, overpass, bbox, step_km, step_km)
 }
 
 /// the same as [`get_swath_tiles`] but with an explicit `margin_km` by which the swath (and the optional bbox) are
 /// extended. Use a generous margin (e.g. 30km) if the result is only used to probe for existing tiles, i.e. if false
 /// positives are cheap but missing swath edge tiles is not acceptable
-pub fn get_swath_tiles_with_margin (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<[f64;4]>, step_km: f64, margin_km: f64)->Vec<String> {
+pub fn get_swath_tiles_with_margin (kdtree: &TileKdTree, overpass: &Overpass, bbox: Option<&GeoRect>, step_km: f64, margin_km: f64)->Vec<String> {
     use odin_common::{cartographic::Cartographic, cartesian3::Cartesian3};
 
     let mut set: HashSet<String> = HashSet::new();
@@ -121,7 +122,7 @@ pub fn get_swath_tiles_with_margin (kdtree: &TileKdTree, overpass: &Overpass, bb
     let m_lat = margin_km / 111.32;
     let m_lon = |lat0: f64, lat1: f64| m_lat / lat0.abs().max( lat1.abs()).min(89.0).to_radians().cos();
     let sb = { let ml = m_lon( sb[1], sb[3]); [sb[0]-ml, sb[1]-m_lat, sb[2]+ml, sb[3]+m_lat] };
-    let b = match bbox {
+    let b = match bbox.map( |r| r.to_wsen_degrees()) {
         Some(b) => { // extend since tiles touching the bbox count as intersecting
             let ml = m_lon( b[1], b[3]);
             [(b[0]-ml).max(sb[0]), (b[1]-m_lat).max(sb[1]), (b[2]+ml).min(sb[2]), (b[3]+m_lat).min(sb[3])]

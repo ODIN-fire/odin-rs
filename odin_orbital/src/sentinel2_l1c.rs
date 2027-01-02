@@ -26,6 +26,7 @@
 //! 3. **band reading** - [`read_band`] reads (windows of) JPEG2000 band files through GDAL VSI paths, which is the
 //!    same for all sources
 
+use odin_common::geo::GeoRect;
 use std::{collections::{BTreeSet,HashMap,HashSet}, sync::Arc};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use async_trait::async_trait;
@@ -36,7 +37,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use odin_gdal::{Crs, MemFile, RasterReader, Resampling, read_raster, set_path_option};
 use crate::{
-    Overpass,
+    Overpass, get_with_retry,
     errors::{Result, OdinOrbitalError, op_failed},
     sentinel2::platform_for_sat_id,
 };
@@ -330,27 +331,6 @@ impl L1cSource for AwsL1cSource {
     }
 }
 
-/// max number of attempts for HTTP GET requests (transient connection errors are not uncommon for large downloads)
-pub const MAX_ATTEMPTS: usize = 3;
-
-/// GET `url` with up to [`MAX_ATTEMPTS`] attempts on connection errors and server errors (5xx)
-pub async fn get_with_retry (client: &Client, url: &str)->Result<Vec<u8>> {
-    let mut last_err = String::new();
-    for attempt in 0..MAX_ATTEMPTS {
-        if attempt > 0 { tokio::time::sleep( std::time::Duration::from_secs( 2 * attempt as u64)).await }
-        match client.get( url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => return Ok( bytes.to_vec()),
-                Err(e) => last_err = e.to_string()
-            },
-            Ok(resp) if resp.status().is_server_error() => last_err = resp.status().to_string(),
-            Ok(resp) => return Err( op_failed!("retrieving {url} failed: {}", resp.status())),
-            Err(e) => last_err = e.to_string()
-        }
-    }
-    Err( op_failed!("retrieving {url} failed after {MAX_ATTEMPTS} attempts: {last_err}"))
-}
-
 //--- tile discovery
 
 #[derive(Debug,Deserialize)]
@@ -368,9 +348,9 @@ struct ODataProduct {
 /// get the (sorted) tile ids of all L1C products of `overpass` from the public CDSE catalog. If `bbox` is set it is
 /// used instead of the overpass swath bounding box. Products are published on CDSE before they appear on AWS,
 /// i.e. this can be used as the expected tile set for any [`L1cSource`]
-pub async fn get_cdse_overpass_tiles (client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<String>> {
+pub async fn get_cdse_overpass_tiles (client: &Client, overpass: &Overpass, bbox: Option<&GeoRect>)->Result<Vec<String>> {
     let prefix = l1c_product_prefix( overpass.sat_id).ok_or_else( || op_failed!("not a Sentinel-2 satellite: {}", overpass.sat_id))?;
-    let bbox = bbox.or_else( || overpass.swath_bbox()).ok_or_else( || op_failed!("overpass has no swath"))?;
+    let bbox = bbox.map( |r| r.to_wsen_degrees()).or_else( || overpass.swath_bbox()).ok_or_else( || op_failed!("overpass has no swath"))?;
     let t0 = overpass.start - Duration::minutes( MAX_DATATAKE_LEAD_MINUTES);
     let t1 = overpass.end;
 

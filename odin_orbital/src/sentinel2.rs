@@ -23,6 +23,8 @@
 //!
 //! Tiles are usually available 3-7 hours after acquisition.
 
+use uom::si::{f64::Length, length::meter};
+use odin_common::geo::GeoRect;
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 use chrono::Duration;
 use async_trait::async_trait;
@@ -65,9 +67,9 @@ pub fn platform_for_sat_id (sat_id: u32)->Option<&'static str> {
 
 /// get the STAC items (tiles) of the given Sentinel-2 overpass. If `bbox` is set it is used instead of the overpass
 /// swath bounding box (e.g. to restrict retrieval to an area of interest)
-pub async fn get_overpass_items (client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<StacItem>> {
+pub async fn get_overpass_items (client: &Client, overpass: &Overpass, bbox: Option<&GeoRect>)->Result<Vec<StacItem>> {
     let platform = platform_for_sat_id( overpass.sat_id).ok_or_else( || op_failed!("not a Sentinel-2 satellite: {}", overpass.sat_id))?;
-    let bbox = bbox.or_else( || overpass.swath_bbox());
+    let bbox = bbox.map( |r| r.to_wsen_degrees()).or_else( || overpass.swath_bbox());
     let margin = Duration::seconds( TIME_MARGIN_SECS);
 
     let search = StacSearch::new( S2_L2A_COLLECTION, bbox, overpass.start - margin, overpass.end + margin)
@@ -91,7 +93,7 @@ pub fn nodata_percentage (item: &StacItem)->f64 {
 /// mosaic sources (TCI assets) for the given STAC items. Items without TCI assets are ignored
 pub fn tci_sources (items: &[StacItem])->Vec<MosaicTileSource> {
     items.iter().filter_map( |item| {
-        item.asset_href( TCI_ASSET).map( |url| MosaicTileSource { id: item.id.clone(), url: url.to_string(), tone: None })
+        item.asset_href( TCI_ASSET).map( |url| MosaicTileSource { id: item.id.clone(), url: url.to_string(), name: None, tone: None })
     }).collect()
 }
 
@@ -135,14 +137,14 @@ impl MosaicSource for Sentinel2MosaicSource {
         format!("{} true color {}", sat_prefix( overpass.sat_id), overpass.start.format("%Y-%m-%d %H:%MZ"))
     }
 
-    fn res_m (&self)->f64 { TCI_RES_M }
+    fn res (&self)->Length { Length::new::<meter>( TCI_RES_M) }
 
-    fn expected_tiles (&self, overpass: &Overpass, bbox: Option<[f64;4]>)->Option<usize> {
+    fn expected_tiles (&self, overpass: &Overpass, bbox: Option<&GeoRect>)->Option<usize> {
         let n = get_swath_tiles( &self.kdtree, overpass, bbox, EXPECTED_TILES_STEP_KM).len();
         if n > 0 { Some(n) } else { None }
     }
 
-    async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<MosaicTileSource>> {
+    async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<&GeoRect>)->Result<Vec<MosaicTileSource>> {
         let items = get_overpass_items( client, overpass, bbox).await?;
         Ok( tci_sources( &items))
     }
@@ -202,14 +204,14 @@ impl MosaicSource for Sentinel2L1cMosaicSource {
         format!("{} true color {}", sat_prefix( overpass.sat_id), overpass.start.format("%Y-%m-%d %H:%MZ"))
     }
 
-    fn res_m (&self)->f64 { TCI_RES_M }
+    fn res (&self)->Length { Length::new::<meter>( TCI_RES_M) }
 
-    fn expected_tiles (&self, overpass: &Overpass, bbox: Option<[f64;4]>)->Option<usize> {
+    fn expected_tiles (&self, overpass: &Overpass, bbox: Option<&GeoRect>)->Option<usize> {
         let n = get_swath_tiles( &self.kdtree, overpass, bbox, EXPECTED_TILES_STEP_KM).len();
         if n > 0 { Some(n) } else { None }
     }
 
-    async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<[f64;4]>)->Result<Vec<MosaicTileSource>> {
+    async fn get_tile_sources (&self, client: &Client, overpass: &Overpass, bbox: Option<&GeoRect>)->Result<Vec<MosaicTileSource>> {
         let tile_ids = match get_cdse_overpass_tiles( client, overpass, bbox).await {
             Ok(ids) if !ids.is_empty() => ids,
             Ok(_) => return Ok( Vec::new()),
@@ -232,6 +234,6 @@ impl MosaicSource for Sentinel2L1cMosaicSource {
             }
         };
 
-        Ok( tiles.iter().filter_map( |t| self.l1c.band_url( t, band::TCI).map( |url| MosaicTileSource { id: t.id(), url, tone })).collect())
+        Ok( tiles.iter().filter_map( |t| self.l1c.band_url( t, band::TCI).map( |url| MosaicTileSource { id: t.id(), url, name: None, tone })).collect())
     }
 }

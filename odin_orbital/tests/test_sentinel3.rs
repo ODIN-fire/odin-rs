@@ -142,7 +142,7 @@ fn test_granules_cover () {
 
 #[test]
 fn test_config () {
-    let src = std::fs::read_to_string( format!("{}/configs/sentinel3_hotspots.ron", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let src = std::fs::read_to_string( format!("{}/configs/sentinel-3_hotspots.ron", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let config: Sentinel3HotspotConfig = ron::from_str( &src).unwrap();
     assert!( config.bbox.is_none() && config.dem.is_none());
     assert_eq!( config.detections, vec![ FrpDetection::Mwir1km, FrpDetection::Swir500m]);

@@ -19,8 +19,8 @@ import * as dialogs from "./ui_dialogs.js";
 //   - `setUnmodified()` : the current data is the new reference for `isModified()` (e.g. after a successful save)
 // Closing a modified window (close button or `close()`) has to be confirmed by the user (`close(true)` forces it)
 //
-// Functionality is added by class expression mixins (`TrackableImg`, `LabeledImg`, `SaveableImg`, `AttributedImg`) that
-// can be combined, e.g. `class MyWindow extends SaveableImg( LabeledImg( ImageWindow)) {..}`. Mixins add their controls
+// Functionality is added by class expression mixins (`TrackableImg`, `LabeledImg`, `SaveableImg`, `EnhanceableImg`,
+// `AttributedImg`) that can be combined, e.g. `class MyWindow extends SaveableImg( LabeledImg( ImageWindow)) {..}`. Mixins add their controls
 // in the order of application (innermost first) and get their parameters from the `opts` object that is the last
 // ImageWindow constructor argument (`this.opts`). Hooks of mixins always call their `super` hook so that all mixins of
 // a class are notified.
@@ -75,10 +75,13 @@ export class ImageWindow {
         this.canvas = canvas;
         childElements.push(cc);
 
-        if (caption) {
-            this.label = ui.Label(caption, id ? id + ".caption" : null);
-            childElements.push(this.label);
-        }
+        // the caption line shows the (optional) caption text followed by the image size and the visible part of the
+        // image (in pixels of the original image, see `viewRect()`)
+        this.captionText = caption || "";
+        this.viewText = "";
+        this.label = ui.Label( this.captionText, id ? id + ".caption" : null);
+        childElements.push(this.label);
+        cc.addEventListener( "scroll", () => this.scheduleViewUpdate());
 
         this.scaleSlider = ui.Slider("scale", null, (e)=>this.setImgScale(e), "18rem");
         this.cbFullSize = ui.CheckBox("fit", (e)=>this.toggleFullScale(e));
@@ -121,6 +124,7 @@ export class ImageWindow {
         };
 
         this.resizeObserver = new ResizeObserver( (entries) => {
+            this.scheduleViewUpdate();
             if (this.isFullScale) {
                 setTimeout( () => {
                     this.fullScaleActivated = true; // don't reset fullScale
@@ -202,40 +206,48 @@ export class ImageWindow {
         return this.element.isConnected;
     }
 
-    // set label explicitly
-    // note this might add or remove a caption and cause a re-layout of the window
+    // set the caption text (e.g. a notice), which is shown in front of the image size and view info. A null or empty
+    // caption only leaves the view info
     setCaption(caption) {
-        if (this.label) {  // we had one before
-            if (caption) { // we had it before, just change text
-                this.label.innerText = caption;
+        this.captionText = caption || "";
+        this.updateCaptionLabel();
+    }
 
-            } else { // make it disappear
-                let wc = ui.getWindowContent(this.element);
-                if (wc) {
-                    wc.children[1]?.remove(); // it's always after the canvas wrapper, which is the first child
-                    this.label = null;
-                }
-            }
+    // the size of the original image in pixels (mixins that show other versions of the image, such as upscaled ones,
+    // override this)
+    originalImageSize () {
+        return { width: this.imgWidth, height: this.imgHeight };
+    }
 
-        } else { // no previous label, check if we have to add it
-            if (caption) {
-                let wc = ui.getWindowContent(this.element);
-                if (wc) {
-                    this.label = ui.Label(caption, this.element.id ? this.element.id + ".caption" : null);
-                    wc.insertBefore(this.label, wc.children[1]); // there always is a element after the canvas wrapper
-                }
-            } // else we have nothing to do
-        }
+    // the visible part of the image in pixels of the original image: `{x, y, width, height, isWhole}` (undefined if
+    // there is no image yet). `isWhole` is set if the whole image is visible
+    viewRect () {
+        let c = this.canvas, cc = this.cc;
+        let s = this.originalImageSize();
+        if (c.width < 1 || c.height < 1 || !(s.width > 1) || !(s.height > 1)) return undefined;
+
+        let left = cc.scrollLeft - c.offsetLeft, top = cc.scrollTop - c.offsetTop;
+        let rx0 = clamp( left / c.width, 0, 1), rx1 = clamp( (left + cc.clientWidth) / c.width, 0, 1);
+        let ry0 = clamp( top / c.height, 0, 1), ry1 = clamp( (top + cc.clientHeight) / c.height, 0, 1);
+
+        const EPS = 1e-6; // don't add pixels because of rounding errors
+        let x = Math.floor( rx0 * s.width + EPS), x1 = Math.min( Math.ceil( rx1 * s.width - EPS), s.width);
+        let y = Math.floor( ry0 * s.height + EPS), y1 = Math.min( Math.ceil( ry1 * s.height - EPS), s.height);
+        if (x1 <= x || y1 <= y) return undefined;
+        return { x, y, width: x1 - x, height: y1 - y, isWhole: x === 0 && y === 0 && x1 >= s.width && y1 >= s.height };
     }
 
     // replace the image (and optionally title and caption) without changing window size, scale and scroll offsets (unless
-    // we are in 'fit' mode, in which case we re-scale to the new image size). The new image is only shown once it is loaded
-    setImage (newUri, newTitle=undefined, newCaption=undefined) {
+    // we are in 'fit' mode, in which case we re-scale to the new image size). If `keepDisplaySize` is set the scale is
+    // adapted to the new image size so that the displayed image size does not change (e.g. for an upscaled version of
+    // the same image). The new image is only shown once it is loaded
+    setImage (newUri, newTitle=undefined, newCaption=undefined, keepDisplaySize=false) {
         let newImg = new Image();
         newImg.addEventListener('load', () => {
             let cc = this.cc;
             let scrollLeft = cc.scrollLeft;
             let scrollTop = cc.scrollTop;
+            let prevWidth = this.imgWidth;
 
             this.img = newImg;
             this.imgUri = newUri;
@@ -246,6 +258,8 @@ export class ImageWindow {
                 this.fullScaleActivated = true; // don't reset fullScale if this triggers a slider change event (which is synchronous)
                 this.scaleFromSize( cc.offsetWidth, cc.offsetHeight);
                 this.fullScaleActivated = false;
+            } else if (keepDisplaySize && prevWidth > 1 && this.imgWidth > 0) {
+                this.setScaleQuietly( this.scale * prevWidth / this.imgWidth);
             }
             this.redrawImage();
 
@@ -297,6 +311,7 @@ export class ImageWindow {
 
         this.imageRedrawn(); // after the window is shown so that the canvas layout is valid
         this.resizeObserver.observe( this.cc);
+        this.updateViewInfo();
     }
 
     toggleFullScale (event) {
@@ -307,7 +322,16 @@ export class ImageWindow {
         }
     }
 
+    // set the scale without rounding it to slider steps (the slider shows the closest step value)
+    setScaleQuietly (scale) {
+        this.scale = scale;
+        this.isQuietScale = true;
+        ui.setSliderValue( this.scaleSlider, scale);
+        this.isQuietScale = false;
+    }
+
     setImgScale (event) {
+        if (this.isQuietScale) return;
         if (this.imgWidth > 1){
             if (this.isFullScale) {
                 if (this.fullScaleActivated) {
@@ -335,6 +359,34 @@ export class ImageWindow {
         ctx.drawImage( this.img, 0, 0, w, h);
 
         this.imageRedrawn();
+        this.scheduleViewUpdate(); // scroll offsets are adapted after the redraw
+    }
+
+    // scroll, zoom and resize events come in bursts - update the view info at most once per animation frame
+    scheduleViewUpdate () {
+        if (!this.isViewUpdateScheduled) {
+            this.isViewUpdateScheduled = true;
+            requestAnimationFrame( () => {
+                this.isViewUpdateScheduled = false;
+                this.updateViewInfo();
+            });
+        }
+    }
+
+    updateViewInfo () {
+        let s = this.originalImageSize();
+        let r = this.viewRect();
+        let text = (s.width > 1) ? `${s.width} x ${s.height} px` : "";
+        if (r && !r.isWhole) text += `, view ${r.x},${r.y} - ${r.x + r.width},${r.y + r.height} (${r.width} x ${r.height})`;
+        if (text !== this.viewText) {
+            this.viewText = text;
+            this.updateCaptionLabel();
+        }
+    }
+
+    updateCaptionLabel () {
+        let text = [this.captionText, this.viewText].filter( t => t).join("   ·   ");
+        if (this.label.innerText !== text) this.label.innerText = text;
     }
 
     resetSize () {
@@ -554,9 +606,9 @@ export const LabeledImg = (Base) => class extends Base {
         this.addControls(
             ui.HorizontalSpacer(0.5),
             ui.RowContainer()( // so that label buttons wrap as a group
-                ui.Button("add", ()=>this.addRect()),
-                (this.delButton = ui.Button("del", ()=>this.deleteSelected())),
-                ui.Button("clear", ()=>this.clearRects())
+                ui.Button("[+]", ()=>this.addRect()),
+                (this.delButton = ui.Button("[-]", ()=>this.deleteSelected())),
+                ui.Button("∅", ()=>this.clearRects())
             )
         );
 
@@ -780,19 +832,78 @@ export const LabeledImg = (Base) => class extends Base {
 // with the image URI and the data of all other mixins (e.g. `rects` of LabeledImg, `attributes` of AttributedImg).
 // The save action can be async. Unless it returns (or resolves to) `false` the saved data becomes the new reference
 // for `isModified()`. Since "save" does not close the window it is followed by a "close" button (closing a window
-// with unsaved changes has to be confirmed, like with the titlebar close button)
+// with unsaved changes has to be confirmed, like with the titlebar close button).
+// If there is an `opts.cutAction` the window also gets a "✂︎" (cut) button, which is a more specific save: it stores the
+// currently visible part of the image (see `viewRect()`, the whole image is rejected) as a new image (snapshot) with a
+// filename suffix the user is prompted for. The suffix is one or more "__<group>" filename groups (see `CUT_SUFFIX_RE`)
+// that is initialized with `opts.nextCutSuffix()` (default: a running "__<n>" of the window). The cut does not change
+// the window (unsaved changes stay unsaved).
+// `opts.cutAction({rect, suffix, data})` gets the cut area in pixels of the original image (`{x,y,width,height}`), the
+// suffix and the `saveData()` of the window (e.g. to transfer annotations). It can be async and throw errors, which
+// are shown to the user. Errors with a `status` of 409 (the target exists) prompt for another suffix
 export const SaveableImg = (Base) => class extends Base {
     constructor (...args) {
         super( ...args);
 
         this.saveAction = this.opts.saveAction;
-        this.addControls( ui.HorizontalSpacer(0.5), ui.Button("save", ()=>this.save()), ui.Button("close", ()=>this.close()));
+        this.cutAction = this.opts.cutAction;
+        this.nextCutSuffix = this.opts.nextCutSuffix;
+        this.cutCount = 0;
+
+        this.addControls(
+            ui.HorizontalSpacer(0.5),
+            ...(this.cutAction ? [ ui.Button("✂︎", () => this.cut()) ] : []),
+            ui.Button("save", () => this.save()),
+            ui.Button("close", () => this.close())
+        );
     }
 
     async save () {
         if (this.saveAction) {
             let data = this.saveData();
             if ((await this.saveAction( data)) !== false) this.setUnmodified();
+        }
+    }
+
+    // store the visible part of the image as a new image (see `opts.cutAction`)
+    async cut () {
+        if (!this.cutAction || this.isCutting) return;
+        let title = "Cut Image";
+        let r = this.viewRect();
+        if (!r || r.isWhole) {
+            dialogs.alert( "the whole image is shown - zoom in and scroll to the part of the image that should be stored", title);
+            return;
+        }
+        let rect = { x: r.x, y: r.y, width: r.width, height: r.height };
+        let data = this.saveData(); // at the time of the cut
+
+        this.isCutting = true;
+        try {
+            let suffix = this.nextCutSuffix ? this.nextCutSuffix() : `__${this.cutCount + 1}`;
+            while (true) {
+                suffix = await dialogs.prompt( `filename suffix of the ${rect.width} x ${rect.height} px cut ("__<group>")`, suffix, title);
+                if (suffix === null) return; // cancelled
+                suffix = suffix.trim();
+                if (!CUT_SUFFIX_RE.test( suffix)) {
+                    await dialogs.alert( `invalid suffix "${suffix}" - use one or more "__<group>" with [A-Za-z0-9-] words separated by single '_'`, title);
+                    continue;
+                }
+                try {
+                    await this.cutAction( { rect, suffix, data });
+                    this.cutCount++;
+                    return;
+                } catch (err) {
+                    if (err.status === 409) { // exists - try the next one
+                        await dialogs.alert( `${err.message}`, title);
+                        suffix = incrementSuffix( suffix);
+                        continue;
+                    }
+                    dialogs.alert( `failed to store cut: ${err.message}`, title);
+                    return;
+                }
+            }
+        } finally {
+            this.isCutting = false;
         }
     }
 }; // explicit semicolon: class expression (minifiers drop the newline)
@@ -853,6 +964,468 @@ export const AttributedImg = (Base) => class extends Base {
     }
 }; // explicit semicolon: class expression (minifiers drop the newline)
 
+//--- image enhancement
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+let enhanceFilterCount = 0; // for unique SVG filter ids
+
+// the neutral enhancement settings (no change of the displayed image)
+export const NO_ENHANCEMENT = Object.freeze({ brightness: 1, contrast: 1, saturation: 1, sharpness: 0, dehaze: 0 });
+
+// slider ranges of the enhancement settings: [min, max, step]
+const ENHANCE_RANGES = { brightness: [0, 2, 0.1], contrast: [0, 2, 0.1], saturation: [0, 3, 0.1], sharpness: [0, 2, 0.1], dehaze: [0, 1, 0.1] };
+
+const ENHANCE_LABELS = { brightness: "☀︎", contrast: "◐", saturation: "🎨", sharpness: "⌗", dehaze: "𝜟" };
+
+// the name of the image source item for the original (not server side enhanced) image
+export const ORIGINAL_IMAGE = "original";
+
+// mixin that adds an expandable "enhance" panel for display-only image enhancements:
+//   brightness, contrast, saturation : factors (1 is unchanged, see CSS filter functions)
+//   sharpness                        : amount of a 3x3 sharpening kernel (0 is unchanged)
+//   dehaze                           : fraction [0,1] of the estimated background haze that is removed (0 is unchanged,
+//                                      see `computeHazeMap`)
+// Brightness, contrast, saturation and sharpness are applied to the displayed (scaled) canvas by means of a CSS filter,
+// i.e. they are computed by the browser (GPU) without copies of the image data. Dehazing is computed on the pixels of
+// the displayed canvas (not the full resolution image), which needs two RGBA copies of the canvas (4 bytes/pixel each)
+// that are released once dehaze is set back to 0. All enhancements are kept when the image is replaced (`setImage`) or
+// re-scaled. They don't change the image data (download, saveData) and don't count as modifications (isModified).
+// Overlays (labels, track lines) are not affected.
+//
+// If the window gets server side enhancements (e.g. super resolution models) it adds an image source choice to the left
+// of the sliders that switches between the "original" image and the enhanced versions. Enhanced images are requested
+// when selected, which can take a while (the choice shows a progress message). They are shown with the same display
+// size as the original, i.e. label rectangles (relative coordinates) stay valid. `saveData().image` is always the
+// original image
+// opts:
+//   `enhancement`        : initial settings (partial objects are completed with NO_ENHANCEMENT values)
+//   `enhancementChanged` : optional callback that gets the new settings object
+//   `imageEnhancements`  : optional list of server side enhancements `[{name, label, info},..]` (`info` is shown once
+//                          the enhanced image is displayed, e.g. "4x Real-ESRGAN")
+//   `imageEnhanceAction` : async function (name)->uri that returns the uri of the enhanced image (or throws an Error).
+//                          Required for `imageEnhancements`
+export const EnhanceableImg = (Base) => class extends Base {
+    constructor (...args) {
+        super( ...args);
+
+        let opts = this.opts;
+        this.enhancement = { ...NO_ENHANCEMENT, ...(opts.enhancement || {}) };
+        this.enhancementChanged = opts.enhancementChanged;
+
+        this.originalUri = this.imgUri;
+        this.imageEnhanceAction = opts.imageEnhanceAction;
+        this.imageEnhancements = (this.imageEnhanceAction && Array.isArray( opts.imageEnhancements)) ? opts.imageEnhancements : [];
+        this.imageSource = ORIGINAL_IMAGE; // name of the shown image version
+        this.imageSourceRequest = 0;       // to ignore responses of superseded requests
+        this.dehaze = null;                // { src, out, haze } of the current canvas while dehaze > 0
+
+        this.sharpenId = `ui_enhance_sharpen_${++enhanceFilterCount}`;
+        this.sharpenSvg = this.createSharpenFilter( this.sharpenId);
+        this.element.appendChild( this.sharpenSvg);
+
+        this.enhanceSliders = {};
+        for (const key of Object.keys( NO_ENHANCEMENT)) {
+            this.enhanceSliders[key] = ui.Slider( ENHANCE_LABELS[key], null, (e)=>this.enhanceSliderChanged( key, e), undefined, "9.3rem");
+        }
+        let es = this.enhanceSliders;
+
+        let resetButton = ui.Button("↩︎", (event) => {
+            if (event) event.stopPropagation();
+            this.setEnhancement(NO_ENHANCEMENT)
+        });
+
+        let controls = ui.RowContainer()(
+            es.brightness, es.contrast, es.saturation, es.sharpness, es.dehaze,
+            ui.HorizontalSpacer(0.5,0.5),
+            (this.imageSourceChoice = ui.Choice("img", null, () => this.imageSourceChanged(), "11rem")),
+            (this.imageSourceMsg = ui.VarText(null, null, null, "20rem")),
+        );
+        controls.style.flexWrap = "wrap"; // narrow windows
+        //controls.style.rowGap = "4px";
+
+        this.enhancePanel = ui.Panel("enhance", false, null, resetButton)(
+            ui.VerticalSpacer(0.2),
+            controls
+        );
+        this.enhancePanel.style.width = "100%";
+
+        ui.getWindowContent( this.element).appendChild( this.enhancePanel);
+        ui.initializeElement( this.enhancePanel);
+        // the window content is a flex column - the image (canvas wrapper) should shrink, not the panel (or its header)
+        this.enhancePanel.style.flexShrink = "0";
+        let hdr = this.enhancePanel.previousElementSibling;
+        if (hdr && hdr.classList.contains("ui_panel_header")) hdr.style.flexShrink = "0";
+
+        for (const [key, [min, max, step]] of Object.entries( ENHANCE_RANGES)) {
+            ui.setSliderRange( this.enhanceSliders[key], min, max, step, util.f_1);
+            ui.setSliderValue( this.enhanceSliders[key], this.enhancement[key]);
+        }
+        if (this.imageSourceChoice) {
+            ui.setChoiceItems( this.imageSourceChoice, [ { name: ORIGINAL_IMAGE }, ...this.imageEnhancements ], 0);
+        }
+        this.applyEnhancement();
+    }
+
+    // a copy of the current enhancement settings
+    getEnhancement () { return { ...this.enhancement }; }
+
+    // set (some of) the enhancement settings - missing values are kept
+    setEnhancement (settings) {
+        for (const [key, v] of Object.entries( settings || {})) {
+            if (key in this.enhancement && Number.isFinite(v)) {
+                ui.setSliderValue( this.enhanceSliders[key], v); // triggers enhanceSliderChanged if the value changes
+            }
+        }
+    }
+
+    // the name of the shown image version (ORIGINAL_IMAGE or the name of a server side enhancement)
+    getImageSource () { return this.imageSource; }
+
+    // show the original image or (request) the server side enhancement with the given name
+    selectImageSource (name) {
+        if (this.imageSourceChoice) {
+            let idx = ui.getChoiceItems( this.imageSourceChoice).findIndex( it => it.name === name);
+            if (idx >= 0) ui.selectChoiceItemIndex( this.imageSourceChoice, idx);
+        }
+    }
+
+    isEnhanced () {
+        return this.imageSource !== ORIGINAL_IMAGE ||
+               Object.keys( NO_ENHANCEMENT).some( k => Math.abs( this.enhancement[k] - NO_ENHANCEMENT[k]) > 1e-6);
+    }
+
+    // a new (original) image - enhanced versions of the previous image are not valid anymore
+    setImage (newUri, newTitle=undefined, newCaption=undefined, keepDisplaySize=false) {
+        if (this.imageSource !== ORIGINAL_IMAGE) keepDisplaySize = true; // the scale was adapted to the enhanced version
+        this.originalUri = newUri;
+        this.imageSourceRequest++; // ignore pending requests
+        this.imageSource = ORIGINAL_IMAGE;
+        if (this.imageSourceChoice) {
+            ui.selectChoiceItemIndex( this.imageSourceChoice, 0); // no request since it is the shown source
+            this.setImageSourceMsg( "");
+        }
+        super.setImage( newUri, newTitle, newCaption, keepDisplaySize);
+    }
+
+    saveData () { return { ...super.saveData(), image: this.originalUri }; }
+
+    // the size of the original image, also while an enhanced (e.g. upscaled) version is shown
+    originalImageSize () {
+        return (this.imageSource !== ORIGINAL_IMAGE && this.originalSize) ? this.originalSize : super.originalImageSize();
+    }
+
+    imageRedrawn () {
+        super.imageRedrawn();
+        this.dehaze = null; // the canvas pixels are new
+        if (this.enhancement.dehaze > 0) this.applyDehaze();
+    }
+
+    windowClosed () {
+        super.windowClosed();
+        this.sharpenSvg.remove();
+        this.dehaze = null;
+        this.imageSourceRequest++;
+    }
+
+    //--- internals
+
+    setImageSourceMsg(msg) {
+        ui.setVarText(this.imageSourceMsg, msg);
+    }
+
+    async imageSourceChanged () {
+        let item = ui.getSelectedChoiceItem( this.imageSourceChoice);
+        let name = item ? item.name : ORIGINAL_IMAGE;
+        let req = ++this.imageSourceRequest; // supersedes pending requests
+
+        if (name === this.imageSource) { // back to the shown version (e.g. to cancel a pending request)
+            this.setImageSourceMsg( this.imageSourceInfo( item));
+            return;
+        }
+        if (name === ORIGINAL_IMAGE) {
+            this.showImageVersion( name, this.originalUri, item);
+            return;
+        }
+
+        this.setImageSourceMsg( `computing ${item.label || name}..`);
+        try {
+            let uri = await this.imageEnhanceAction( name);
+            if (req !== this.imageSourceRequest) return; // superseded or window closed
+            if (!uri) throw new Error( "no enhanced image");
+            this.showImageVersion( name, uri, item);
+        } catch (err) {
+            if (req !== this.imageSourceRequest) return;
+            console.warn( `image enhancement ${name} of ${this.originalUri} failed:`, err);
+            this.selectImageSource( this.imageSource); // back to the shown version
+            this.setImageSourceMsg( `${item.label || name} failed: ${err.message || err}`);
+        }
+    }
+
+    showImageVersion (name, uri, item) {
+        if (this.imageSource === ORIGINAL_IMAGE) this.originalSize = super.originalImageSize(); // the shown image is the original
+        this.imageSource = name;
+        this.setImageSourceMsg( this.imageSourceInfo( item));
+        super.setImage( uri, undefined, undefined, true); // not our setImage override - this is not a new original
+    }
+
+    imageSourceInfo (item) {
+        return (item && item.name !== ORIGINAL_IMAGE) ? (item.info || item.label || item.name) : "";
+    }
+
+    enhanceSliderChanged (key, event) {
+        let v = ui.getSliderValue( event.target);
+        if (Number.isFinite(v) && v !== this.enhancement[key]) {
+            this.enhancement[key] = v;
+            if (key === "dehaze") this.scheduleDehaze(); else this.applyEnhancement();
+            if (this.enhancementChanged) this.enhancementChanged( this.getEnhancement());
+        }
+    }
+
+    applyEnhancement () {
+        let { brightness, contrast, saturation, sharpness } = this.enhancement;
+        let filters = [];
+        if (brightness !== 1) filters.push( `brightness(${brightness})`);
+        if (contrast !== 1) filters.push( `contrast(${contrast})`);
+        if (saturation !== 1) filters.push( `saturate(${saturation})`);
+        if (sharpness > 0) {
+            this.setSharpenKernel( sharpness);
+            filters.unshift( `url(#${this.sharpenId})`); // sharpen the original pixels first
+        }
+        this.canvas.style.filter = filters.join(" ");
+    }
+
+    // sliders fire continuously while dragging - dehaze at most once per animation frame
+    scheduleDehaze () {
+        if (!this.isDehazeScheduled) {
+            this.isDehazeScheduled = true;
+            requestAnimationFrame( () => {
+                this.isDehazeScheduled = false;
+                this.applyDehaze();
+            });
+        }
+    }
+
+    // dehaze the canvas pixels (or restore them if dehaze is 0). The haze map only depends on the drawn image, i.e. it
+    // is only computed once per redraw
+    applyDehaze () {
+        let canvas = this.canvas;
+        let w = canvas.width, h = canvas.height;
+        if (w < 2 || h < 2) return;
+
+        let ctx = canvas.getContext("2d");
+        let d = this.dehaze;
+        let amount = this.enhancement.dehaze;
+
+        if (amount <= 0) {
+            if (d) {
+                ctx.putImageData( d.src, 0, 0); // restore the drawn image
+                this.dehaze = null; // release the pixel buffers
+            }
+            return;
+        }
+
+        if (!d || d.src.width !== w || d.src.height !== h) {
+            let src;
+            try {
+                src = ctx.getImageData( 0, 0, w, h);
+            } catch (err) { // e.g. a cross origin image without CORS headers
+                console.warn( "cannot dehaze ", this.imgUri, err);
+                return;
+            }
+            d = this.dehaze = { src, out: new ImageData( w, h), haze: computeHazeMap( src) };
+        }
+        dehazePixels( d.src, d.out, d.haze, amount);
+        ctx.putImageData( d.out, 0, 0);
+    }
+
+    // a hidden SVG element with a sharpening convolution filter (in sRGB space, i.e. without color shifts)
+    createSharpenFilter (id) {
+        let svg = document.createElementNS( SVG_NS, "svg");
+        svg.setAttribute("width", "0");
+        svg.setAttribute("height", "0");
+        svg.style.position = "absolute";
+        svg.style.pointerEvents = "none";
+
+        let filter = document.createElementNS( SVG_NS, "filter");
+        filter.setAttribute("id", id);
+        filter.setAttribute("color-interpolation-filters", "sRGB");
+
+        let conv = document.createElementNS( SVG_NS, "feConvolveMatrix");
+        conv.setAttribute("order", "3");
+        conv.setAttribute("edgeMode", "duplicate");
+        conv.setAttribute("preserveAlpha", "true");
+        this.sharpenKernel = conv;
+
+        filter.appendChild( conv);
+        let defs = document.createElementNS( SVG_NS, "defs");
+        defs.appendChild( filter);
+        svg.appendChild( defs);
+        return svg;
+    }
+
+    // a (normalized) Laplacian sharpening kernel with the given amount
+    setSharpenKernel (amount) {
+        let a = amount * 0.5;
+        let c = 1 + 4*a;
+        this.sharpenKernel.setAttribute("kernelMatrix", `0 ${-a} 0 ${-a} ${c} ${-a} 0 ${-a} 0`);
+    }
+}; // explicit semicolon: class expression (minifiers drop the newline)
+
+//--- dehazing
+
+const HAZE_MAP_SIZE = 256;     // max width/height of the (low resolution) haze map
+const HAZE_PATCH = 1/16;       // size of dark channel patches relative to the haze map size
+const HAZE_MIN_T = 0.2;        // min transmission (limits the amplification of dark and noisy areas)
+const HAZE_MAX_OMEGA = 0.95;   // max fraction of the estimated haze that is removed (keeps some depth cue)
+
+// estimate the haze of an image (ImageData) with a coarse scale dark channel prior (He, Sun, Tang: "Single Image Haze
+// Removal Using Dark Channel Prior", 2009): haze free outdoor scenes have pixels with a low value in at least one color
+// channel, i.e. the minimum channel value within a patch ("dark channel") is mostly caused by airlight.
+// The haze is estimated on a low resolution version of the image (max HAZE_MAP_SIZE) with patches of 1/16 of the image
+// size and refined with a guided filter (gray image as guide) so that it follows edges of the image. This makes it
+// suitable for smoke: the large scale atmospheric (distance) haze is removed, whereas smoke plumes that are smaller than
+// a patch don't raise the dark channel of their patch and hence are not removed but get more contrast against their
+// clearer background. Large plumes that cover whole patches are partially removed - use moderate dehaze values for them.
+// Returns `{ map, mw, mh, f, A }` - the haze map [0,1] (mw x mh, downsampling factor f) and the airlight color A (0..255)
+function computeHazeMap (img) {
+    let { width: w, height: h, data } = img;
+    let f = Math.max( 1, Math.ceil( Math.max( w, h) / HAZE_MAP_SIZE));
+    let mw = Math.ceil( w / f), mh = Math.ceil( h / f), n = mw * mh;
+
+    // box downsampled color channels [0,1]
+    let r = new Float32Array(n), g = new Float32Array(n), b = new Float32Array(n), cnt = new Float32Array(n);
+    for (let y = 0; y < h; y++) {
+        let row = Math.floor( y / f) * mw;
+        for (let x = 0, k = y*w*4; x < w; x++, k += 4) {
+            let i = row + Math.floor( x / f);
+            r[i] += data[k]; g[i] += data[k+1]; b[i] += data[k+2]; cnt[i]++;
+        }
+    }
+    for (let i = 0; i < n; i++) {
+        let s = 255 * cnt[i];
+        r[i] /= s; g[i] /= s; b[i] /= s;
+    }
+
+    let rad = Math.max( 1, Math.round( Math.max( mw, mh) * HAZE_PATCH / 2));
+
+    // airlight: mean color of the 0.1% pixels with the highest dark channel
+    let dark = new Float32Array(n);
+    for (let i = 0; i < n; i++) dark[i] = Math.min( r[i], g[i], b[i]);
+    dark = minFilter( dark, mw, mh, rad);
+    let idx = Array.from( {length: n}, (_, i) => i).sort( (i, j) => dark[j] - dark[i]);
+    let nA = Math.max( 1, Math.round( n / 1000));
+    let A = [0, 0, 0];
+    for (let k = 0; k < nA; k++) { let i = idx[k]; A[0] += r[i]; A[1] += g[i]; A[2] += b[i]; }
+    A = A.map( v => Math.min( 1, Math.max( 0.05, v / nA)));
+
+    // haze: dark channel of the airlight normalized image, refined with the gray image as guide
+    let nd = new Float32Array(n), gray = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+        nd[i] = Math.min( r[i]/A[0], g[i]/A[1], b[i]/A[2]);
+        gray[i] = 0.299*r[i] + 0.587*g[i] + 0.114*b[i];
+    }
+    nd = minFilter( nd, mw, mh, rad);
+    let map = guidedFilter( gray, nd, mw, mh, 2*rad, 1e-3);
+    for (let i = 0; i < n; i++) map[i] = Math.min( 1, Math.max( 0, map[i]));
+
+    return { map, mw, mh, f, A: A.map( v => v * 255) };
+}
+
+// remove `amount` [0,1] of the estimated haze: J = (I - A) / t + A with transmission t = 1 - omega * haze
+function dehazePixels (src, out, haze, amount) {
+    let { width: w, height: h } = src;
+    let s = src.data, o = out.data; // o is a Uint8ClampedArray, i.e. values are clamped and rounded
+    let { map, mw, mh, f, A } = haze;
+    let omega = amount * HAZE_MAX_OMEGA;
+    let [A0, A1, A2] = A;
+
+    // bilinear interpolation of the haze map (cell centers)
+    let x0 = new Int32Array(w), x1 = new Int32Array(w), wx = new Float32Array(w);
+    for (let x = 0; x < w; x++) {
+        let fx = Math.min( Math.max( (x + 0.5) / f - 0.5, 0), mw - 1);
+        x0[x] = Math.floor( fx); x1[x] = Math.min( x0[x] + 1, mw - 1); wx[x] = fx - x0[x];
+    }
+
+    for (let y = 0; y < h; y++) {
+        let fy = Math.min( Math.max( (y + 0.5) / f - 0.5, 0), mh - 1);
+        let y0 = Math.floor( fy), y1 = Math.min( y0 + 1, mh - 1), wy = fy - y0;
+        let r0 = y0 * mw, r1 = y1 * mw;
+
+        for (let x = 0, k = y*w*4; x < w; x++, k += 4) {
+            let a = map[r0 + x0[x]] + (map[r0 + x1[x]] - map[r0 + x0[x]]) * wx[x];
+            let c = map[r1 + x0[x]] + (map[r1 + x1[x]] - map[r1 + x0[x]]) * wx[x];
+            let t = Math.max( 1 - omega * (a + (c - a) * wy), HAZE_MIN_T);
+            o[k]   = (s[k]   - A0) / t + A0;
+            o[k+1] = (s[k+1] - A1) / t + A1;
+            o[k+2] = (s[k+2] - A2) / t + A2;
+            o[k+3] = s[k+3];
+        }
+    }
+}
+
+// separable min filter with a (2*rad+1) square window (clipped at the borders)
+function minFilter (src, w, h, rad) {
+    let tmp = new Float32Array( w*h), out = new Float32Array( w*h);
+    for (let y = 0; y < h; y++) {
+        let row = y * w;
+        for (let x = 0; x < w; x++) {
+            let m = Infinity;
+            for (let xx = Math.max( 0, x - rad), xe = Math.min( w - 1, x + rad); xx <= xe; xx++) m = Math.min( m, src[row + xx]);
+            tmp[row + x] = m;
+        }
+    }
+    for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) {
+            let m = Infinity;
+            for (let yy = Math.max( 0, y - rad), ye = Math.min( h - 1, y + rad); yy <= ye; yy++) m = Math.min( m, tmp[yy*w + x]);
+            out[y*w + x] = m;
+        }
+    }
+    return out;
+}
+
+// mean over a (2*rad+1) square window (clipped at the borders) computed with running sums
+function boxMean (src, w, h, rad) {
+    let tmp = new Float32Array( w*h), out = new Float32Array( w*h);
+    let ps = new Float64Array( Math.max( w, h) + 1);
+    for (let y = 0; y < h; y++) {
+        let row = y * w;
+        for (let x = 0; x < w; x++) ps[x+1] = ps[x] + src[row + x];
+        for (let x = 0; x < w; x++) {
+            let x0 = Math.max( 0, x - rad), x1 = Math.min( w, x + rad + 1);
+            tmp[row + x] = (ps[x1] - ps[x0]) / (x1 - x0);
+        }
+    }
+    for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) ps[y+1] = ps[y] + tmp[y*w + x];
+        for (let y = 0; y < h; y++) {
+            let y0 = Math.max( 0, y - rad), y1 = Math.min( h, y + rad + 1);
+            out[y*w + x] = (ps[y1] - ps[y0]) / (y1 - y0);
+        }
+    }
+    return out;
+}
+
+// edge preserving smoothing of `p` with guide image `I` (He, Sun, Tang: "Guided Image Filtering", 2010)
+function guidedFilter (I, p, w, h, rad, eps) {
+    let n = w * h;
+    let Ip = new Float32Array(n), II = new Float32Array(n);
+    for (let i = 0; i < n; i++) { Ip[i] = I[i] * p[i]; II[i] = I[i] * I[i]; }
+
+    let mI = boxMean( I, w, h, rad), mp = boxMean( p, w, h, rad);
+    let mIp = boxMean( Ip, w, h, rad), mII = boxMean( II, w, h, rad);
+
+    let a = new Float32Array(n), b = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+        a[i] = (mIp[i] - mI[i] * mp[i]) / (mII[i] - mI[i] * mI[i] + eps);
+        b[i] = mp[i] - a[i] * mI[i];
+    }
+    let ma = boxMean( a, w, h, rad), mb = boxMean( b, w, h, rad);
+    let q = new Float32Array(n);
+    for (let i = 0; i < n; i++) q[i] = ma[i] * I[i] + mb[i];
+    return q;
+}
+
 //--- concrete image window classes
 
 // an ImageWindow with labeling rectangles and a "save" button (see LabeledImg, SaveableImg). Note that `saveAction` is
@@ -866,11 +1439,11 @@ export class LabelImageWindow extends SaveableImg( LabeledImg( ImageWindow)) {
     }
 }
 
-// an ImageWindow to annotate images with viewpoint tracking, labeling rectangles, YAML attributes and a "save" button
-// that calls `opts.saveAction({image, rects, attributes})`. Supported opts are those of the respective mixins
-// (`trackAction`, `rects`, `saveAction`, `attributes`, `attributesTemplate`, `attributesLang`, `attributesHeight`,
-// `attributesPlaceholder`)
-export class AnnotationImageWindow extends AttributedImg( SaveableImg( LabeledImg( TrackableImg( ImageWindow)))) {
+// an ImageWindow to annotate images with viewpoint tracking, labeling rectangles, display enhancements, YAML attributes
+// and a "save" button that calls `opts.saveAction({image, rects, attributes})`. Supported opts are those of the
+// respective mixins (`trackAction`, `rects`, `saveAction`, `enhancement`, `enhancementChanged`, `imageEnhancements`,
+// `imageEnhanceAction`, `attributes`, `attributesTemplate`, `attributesLang`, `attributesHeight`, `attributesPlaceholder`)
+export class AnnotationImageWindow extends AttributedImg( EnhanceableImg( SaveableImg( LabeledImg( TrackableImg( ImageWindow))))) {
     constructor (title, id, closeAction, imgUri, caption=undefined, opts={},
                  viewerWidth=600, viewerHeight=600, x=undefined, y=undefined,
                  minScale=0, maxScale=2.0, scaleStep=0.05) {
@@ -1309,6 +1882,8 @@ export class AttributesWindow {
 //   - "snapshot"  -> `updateEntry(entry)`   : new or updated snapshot
 //   - "paths"     -> `setPaths(msg)`        : `{root, maxDepth, paths, attributes}` dataset paths and directory stamps
 //   - "snapshotRemoved" / "snapshotPathRemoved" -> `removeFile(msg.file)` / `removePath(msg.path)`
+//   - optional `enhancements` of the "snapshots" message -> `setEnhancements(msg.enhancements)` : the server side image
+//                                            enhancements `[{name,label,info},..]` (e.g. super resolution models)
 // Directory rows show if the directory has attributes (✎) and how many of the snapshots below it (all levels) are
 // annotated (labels or attributes). Double clicking a snapshot opens its image window, double clicking a directory its
 // attributes window. Open windows are updated if the annotation is changed by another client, unless they have unsaved
@@ -1318,8 +1893,15 @@ export class AttributesWindow {
 //   service         - MOD_PATH of the server side SpaService (for directory attribute routes)
 //   annotationUrl   - POST url to store snapshot annotations (`{file, rects, attributes, stamp}`, returns the new entry)
 //   removeUrl       - POST url to remove a snapshot (`{file}`) or a dataset path (`{path}`)
+//   enhanceUrl      - POST url to request a server side enhancement of a snapshot image (`{file, name}`, returns
+//                     `{url}` of the enhanced image, see `odin_server::add_snapshot_super_res_route`)
+//   cutUrl          - POST url to store the cut (sub-image) of a snapshot as new snapshot (`{file, suffix, rect, rects,
+//                     attributes}`, returns the new entry, see `odin_server::SnapshotCutPayload`). The new snapshot is
+//                     opened in its own window
 //   createImageWindow(entry, wopts) - create the AnnotationImageWindow (or subclass) for `entry`. `wopts` contains
-//                     `rects`, `attributes`, `saveAction`, `closeAction`, `x` and `y`, which have to be passed on
+//                     `rects`, `attributes`, `saveAction`, `closeAction`, `x` and `y`, if there are server side
+//                     enhancements `imageEnhancements` and `imageEnhanceAction` (see EnhanceableImg), and if there is a
+//                     `cutUrl` `cutAction` and `nextCutSuffix` (see SaveableImg), which have to be passed on
 //   describe(entry) - text that identifies a snapshot in confirmation dialogs (default: entry.file)
 //   rows, width     - of the tree list (default 8, "28rem")
 //   labelsSymbol, attributesSymbol - for the "ann" column (default "◳", "✎")
@@ -1339,6 +1921,7 @@ export class SnapshotTree {
         this.windows = new Map();     // file -> { window, stamp, saving, loading }
         this.dirWindows = new Map();  // path -> { window, stamp, saving, loading }
         this.dirAttributesPlaceholder = undefined;
+        this.enhancements = [];       // server side image enhancements [{name,label,info},..]
         if (opts.dirAttributesTemplate) this.loadDirAttributesTemplate( opts.dirAttributesTemplate);
 
         this.element = ui.TreeListWithPopup( id, opts.rows || 8, opts.width || "28rem", null, null,
@@ -1390,6 +1973,11 @@ export class SnapshotTree {
     }
 
     removeFile (file) { this.removeEntries( e => e.file === file); }
+
+    // the available server side enhancements of snapshot images (only used for windows that are opened afterwards)
+    setEnhancements (enhancements) {
+        this.enhancements = (this.opts.enhanceUrl && Array.isArray( enhancements)) ? enhancements : [];
+    }
 
     removePath (path) {
         let prefix = path + "/";
@@ -1508,16 +2096,60 @@ export class SnapshotTree {
 
         let ann = await this.loadAnnotations( entry);
         wi.loading = false;
-        let w = this.opts.createImageWindow( entry, {
+        let wopts = {
             rects: ann.rects,
             attributes: ann.attributes,
             saveAction: (data) => this.saveAnnotation( file, data),
             closeAction: () => { if (this.windows.get( file) === wi) this.windows.delete( file); },
             x, y
-        });
+        };
+        if (this.enhancements.length > 0) {
+            wopts.imageEnhancements = this.enhancements;
+            wopts.imageEnhanceAction = (name) => this.requestEnhancement( file, name);
+        }
+        if (this.opts.cutUrl) {
+            wopts.cutAction = (req) => this.requestCut( file, req, wi.window);
+            wopts.nextCutSuffix = () => this.nextCutSuffix( file);
+        }
+        let w = this.opts.createImageWindow( entry, wopts);
         wi.window = w;
         let current = this.entries.find( e => e.file === file); // might have changed while loading
         if (current) this.checkWindow( current);
+    }
+
+    // request a server side enhancement `name` of snapshot `file`. Resolves to the url of the enhanced image
+    async requestEnhancement (file, name) {
+        let response = await fetch( this.opts.enhanceUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( { file, name }) });
+        if (!response.ok) throw new Error( `${response.status} ${await response.text()}`);
+        let res = await response.json();
+        return "./" + res.url;
+    }
+
+    // the first "__<n>" suffix (n = 1,2,..) for which there is no snapshot `<file>__<n>`
+    nextCutSuffix (file) {
+        let n = 1;
+        while (this.hasFile( `${file}__${n}`)) n++;
+        return `__${n}`;
+    }
+
+    // store the cut `req.rect` of snapshot `file` as new snapshot `<file><req.suffix>` with the annotation of the window
+    // (`req.data`), which is transferred by the server. The new snapshot is opened next to `w`. Throws Errors with the
+    // HTTP `status` on failure (409 if the snapshot exists)
+    async requestCut (file, req, w=undefined) {
+        let body = { file, suffix: req.suffix, rect: req.rect, rects: req.data.rects, attributes: req.data.attributes };
+        let response = await fetch( this.opts.cutUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify( body) });
+        if (!response.ok) {
+            let err = new Error( await response.text());
+            err.status = response.status;
+            throw err;
+        }
+        let entry = await response.json();
+        this.updateEntry( entry); // don't wait for the broadcast
+        this.selectFile( entry.file);
+
+        let r = (w && w.isOpen()) ? w.element.getBoundingClientRect() : undefined;
+        this.openImageWindow( entry, r ? r.left + 30 : undefined, r ? r.top + 30 : undefined);
+        return entry;
     }
 
     // load the annotations of a snapshot. Resolves to { rects, attributes } (undefined if there are none)
@@ -1690,6 +2322,15 @@ export function parseYoloLabels (text) {
 // is the element a text input (in which case we should not intercept keys)
 function isTextInput (e) {
     return e && (e.tagName === "TEXTAREA" || e.tagName === "INPUT" || e.isContentEditable);
+}
+
+// valid filename suffixes of cut images: one or more "__<group>" with [A-Za-z0-9-] words separated by single '_'
+export const CUT_SUFFIX_RE = /^(__[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*)+$/;
+
+// the next suffix after `suffix`: "__<n>" -> "__<n+1>", "<s>" -> "<s>_2" (and then "<s>_3" ...)
+function incrementSuffix (suffix) {
+    let m = suffix.match( /^(.*_)(\d+)$/);
+    return m ? `${m[1]}${Number( m[2]) + 1}` : `${suffix}_2`;
 }
 
 function clamp (v, min, max) {

@@ -1,9 +1,9 @@
 /*
- * Copyright © 2024, United States Government, as represented by the Administrator of 
+ * Copyright © 2024, United States Government, as represented by the Administrator of
  * the National Aeronautics and Space Administration. All rights reserved.
  *
- * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License"); 
- * you may not use this file except in compliance with the License. You may obtain a copy 
+ * The “ODIN” software is licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License. You may obtain a copy
  * of the License at http://www.apache.org/licenses/LICENSE-2.0.
  *
  * Unless required by applicable law or agreed to in writing, software distributed under
@@ -18,30 +18,19 @@
 // having all these specialized action types requiring special macro syntax is sub-optimal.
 // This is currently still required because of DynAction - async closures are not dyn-compatible
 
-use std::{fmt::Debug, future::{Future,ready}, result::Result, pin::Pin,
-    any::type_name, ops::{Deref,DerefMut},
-};
+use std::{fmt::Debug, future::{Future,ready}, result::Result, pin::Pin, ops::{Deref,DerefMut} };
 pub use async_trait::async_trait;
 
-/// return only the last part of a type path
-pub fn abbrev_type_name<T>()->String {
-    let full_name = type_name::<T>();
-
-    match full_name.rfind(':') {
-        None => full_name.to_string(),
-        Some(idx) => unsafe { full_name.get_unchecked(idx+1..).to_string() }
-    }
-}
 
 /// wrapper type for action `Result` errors.
 /// We do need a single `Result` error type for actions so that we can have homogenous collections of Action instances
-/// of the same argument type. 
-/// We also want to support the ? operator in execute() bodies without having to explicitly `map_err(..)` all error types 
-/// we can encounter. 
-/// 
+/// of the same argument type.
+/// We also want to support the ? operator in execute() bodies without having to explicitly `map_err(..)` all error types
+/// we can encounter.
+///
 /// Enforcing the same generic error type for all actions in such a collection would be too restrictive unless we can have
 /// a blanket `impl From<T>` for our error type. Unfortunately we can't have `impl std::error::Error for OdinActionFailure`
-/// and a `impl<T:Error> From<T> for OdinActionFailure` at the same time so `OdinActionFailure` does **not** 
+/// and a `impl<T:Error> From<T> for OdinActionFailure` at the same time so `OdinActionFailure` does **not**
 /// impl `std::error::Error`
 pub struct OdinActionFailure(pub String);
 
@@ -421,14 +410,14 @@ macro_rules! dyn_dataref_action {
 
 /// container to store DynDataAction objects
 pub struct DynDataActionList<T> where T: Clone {
-    entries: Vec<DynDataAction<T>> 
+    entries: Vec<DynDataAction<T>>
 }
 
 impl <T> DynDataActionList<T> where T: Clone {
-    pub fn new ()->Self { 
-        DynDataActionList{ entries: Vec::new() } 
+    pub fn new ()->Self {
+        DynDataActionList{ entries: Vec::new() }
     }
-    
+
     pub async fn execute (&self, data: T, ignore_err: bool) -> Result<(),OdinActionFailure> {
         if !self.is_empty() {
             let n = self.entries.len()-1;
@@ -460,11 +449,11 @@ impl <T> DerefMut for DynDataActionList<T> where T: Clone {
 
 /// container to store DynDataRefAction objects
 pub struct DynDataRefActionList<T> where T: Send + Sync {
-    entries: Vec<DynDataRefAction<T>> 
+    entries: Vec<DynDataRefAction<T>>
 }
 
 impl <T> DynDataRefActionList<T> where T: Send + Sync {
-    pub fn new ()->Self { 
+    pub fn new ()->Self {
         DynDataRefActionList{ entries: Vec::new() }
     }
 

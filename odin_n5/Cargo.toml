@@ -1,9 +1,11 @@
 [package]
 name = "odin_n5"
-version = "0.7.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
-build = "../build_resources.rs"
+build = "build.rs"
 
 [dependencies]
 # our ODIN crates

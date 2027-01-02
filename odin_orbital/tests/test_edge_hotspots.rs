@@ -125,7 +125,7 @@ async fn test_edge_import() {
 #[test]
 fn test_edge_config() {
     // the commented `edge` entry of the default config has to be valid
-    let path = concat!( env!("CARGO_MANIFEST_DIR"), "/configs/sentinel2_hotspots.ron");
+    let path = concat!( env!("CARGO_MANIFEST_DIR"), "/configs/sentinel-2_hotspots.ron");
     let src = std::fs::read_to_string( path).unwrap();
     let config: odin_orbital::sentinel2_hotspots::Sentinel2HotspotConfig = ron::from_str( &src).unwrap();
     assert!( config.edge.is_none());

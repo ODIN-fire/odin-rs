@@ -223,6 +223,32 @@ impl SerializeTrait for GeoPoint {
 // using the same coordinate system.
 impl_deserialize_struct!{ GeoPoint::from_lon_lat_degrees( lon | longitude | x, lat | latitude | y) }
 
+/// serde adapter for arrays of [`GeoPoint`]s that are represented as `[[lon,lat],..]` degrees (e.g. in JSON that is
+/// exchanged with browser clients), use as `#[serde(with="odin_common::geo::lon_lat_degrees")]` for `[GeoPoint;N]`
+/// fields. Deserialization checks the coordinate ranges
+pub mod lon_lat_degrees {
+    use super::*;
+
+    pub fn serialize<S: Serializer, const N: usize> (pts: &[GeoPoint;N], s: S)->Result<S::Ok,S::Error> {
+        let mut seq = s.serialize_seq( Some(N))?;
+        for p in pts { seq.serialize_element( &[p.longitude_degrees(), p.latitude_degrees()])?; }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize> (d: D)->Result<[GeoPoint;N],D::Error> {
+        let v = <Vec<[f64;2]> as DeserializeTrait>::deserialize( d)?;
+        if v.len() != N { return Err( de::Error::invalid_length( v.len(), &format!("{N} [lon,lat] points").as_str())) }
+        let mut pts = [GeoPoint::from_lon_lat_degrees( 0.0, 0.0); N];
+        for (p, [lon, lat]) in pts.iter_mut().zip( v) {
+            if !(lon.is_finite() && lat.is_finite() && (-180.0..=180.0).contains( &lon) && (-90.0..=90.0).contains( &lat)) {
+                return Err( de::Error::custom( format!("geographic position out of range: [{lon},{lat}]")))
+            }
+            *p = GeoPoint::from_lon_lat_degrees( lon, lat);
+        }
+        Ok(pts)
+    }
+}
+
 /* #endregion GeoPoint */
 
 
@@ -311,6 +337,31 @@ impl GeoRect {
 
     pub fn from_wsen_degrees (west: f64, south: f64, east: f64, north: f64) -> Self {
         GeoRect( Rect::new( Point::new( west, south), Point::new( east, north) ) )
+    }
+
+    /// a GeoRect from \[west,south,east,north\] degrees that checks that coordinates are within their ranges
+    /// (longitudes \[-180,180\], latitudes \[-90,90\]) and that the rectangle is not empty (west < east, south <
+    /// north). Use this for untrusted input such as client requests (note [`GeoRect::from_wsen_degrees`] silently swaps
+    /// unordered coordinates)
+    pub fn try_from_wsen_degrees (west: f64, south: f64, east: f64, north: f64)->Result<Self,String> {
+        let lon_ok = |v: f64| v.is_finite() && (-180.0..=180.0).contains( &v);
+        let lat_ok = |v: f64| v.is_finite() && (-90.0..=90.0).contains( &v);
+        if !(lon_ok(west) && lon_ok(east) && lat_ok(south) && lat_ok(north)) {
+            Err( format!("geographic rectangle coordinates out of range: [{west},{south},{east},{north}]"))
+        } else if !(west < east && south < north) {
+            Err( format!("empty or unordered geographic rectangle: [{west},{south},{east},{north}]"))
+        } else {
+            Ok( GeoRect::from_wsen_degrees( west, south, east, north))
+        }
+    }
+
+    /// parse a GeoRect from a `"west,south,east,north"` degrees string (e.g. a command line argument), checking the
+    /// coordinates (see [`GeoRect::try_from_wsen_degrees`])
+    pub fn parse_wsen_degrees (s: &str)->Result<Self,String> {
+        let vs: Vec<f64> = s.split(',').map( |v| v.trim().parse::<f64>()).collect::<Result<_,_>>()
+            .map_err( |e| format!("invalid geographic rectangle '{s}': {e}"))?;
+        if vs.len() != 4 { return Err( format!("invalid geographic rectangle '{s}' (expected west,south,east,north)")) }
+        GeoRect::try_from_wsen_degrees( vs[0], vs[1], vs[2], vs[3])
     }
 
     pub fn from_wsen_degree_array ( a: &[f64;4]) -> Self {
@@ -450,6 +501,22 @@ impl Hash for GeoRect {
 
 // note we cannot derive this because f64 is not Eq
 impl Eq for GeoRect {}
+
+/// serde adapter for a [`GeoRect`] that is represented as `[west,south,east,north]` degrees (e.g. in JSON that is
+/// exchanged with browser clients), use as `#[serde(with="odin_common::geo::wsen_degrees")]`. Deserialization checks
+/// the coordinates (see [`GeoRect::try_from_wsen_degrees`])
+pub mod wsen_degrees {
+    use super::*;
+
+    pub fn serialize<S: Serializer> (r: &GeoRect, s: S)->Result<S::Ok,S::Error> {
+        SerializeTrait::serialize( &r.to_wsen_degrees(), s)
+    }
+
+    pub fn deserialize<'de,D: Deserializer<'de>> (d: D)->Result<GeoRect,D::Error> {
+        let [w, s, e, n] = <[f64;4] as DeserializeTrait>::deserialize( d)?;
+        GeoRect::try_from_wsen_degrees( w, s, e, n).map_err( de::Error::custom)
+    }
+}
 
 /* #endregion GeoRect */
 

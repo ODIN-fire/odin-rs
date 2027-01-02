@@ -15,7 +15,7 @@
 
 //! delta edge server that computes Sentinel-2 hotspots from L1C tiles and publishes them per satellite/overpass
 //! (see `odin_server::delta_edge`). User servers import them with an `EdgeHotspotImporter` (configured by the `edge`
-//! field of their `sentinel2_hotspots.ron`)
+//! field of their `sentinel-2_hotspots.ron`)
 
 use odin_actor::prelude::*;
 use odin_build::pkg_data_dir;
@@ -25,7 +25,7 @@ use odin_orbital::{load_config, load_region_config, sentinel2_edge::spawn_s2_edg
 
 define_cli! { ARGS [about="Sentinel-2 hotspot delta edge server"] =
     region: String [help="filename of region config", short, long, default_value="conus.ron"],
-    config: String [help="filename of Sentinel2HotspotConfig", short, long, default_value="sentinel2_hotspots.ron"],
+    config: String [help="filename of Sentinel2HotspotConfig", short, long, default_value="sentinel-2_hotspots.ron"],
     server: String [help="filename of ServerConfig", short, long, default_value="s2_edge_server.ron"],
     edge: String [help="filename of DeltaEdgeConfig", short, long, default_value="s2_delta_edge.ron"],
     name: String [help="server name (first URL path element)", short, long, default_value="s2_hotspots"],

@@ -17,6 +17,7 @@
 //! `get_overpass`). This reports screening statistics and the actual download volume per band, i.e. it is used to
 //! evaluate the two stage (screen B12, then read windows of other bands) approach on real scenes
 
+use odin_common::geo::GeoRect;
 use std::{collections::HashMap, fs::File, io::Write, path::PathBuf, sync::Arc, time::Instant};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -60,9 +61,9 @@ async fn main()->Result<()> {
 
     let client = reqwest::Client::new();
     let mut tile_ids = if ARGS.no_cdse {
-        get_swath_tiles_with_margin( &load_kdtree()?, &overpass, bbox, EXPECTED_TILES_STEP_KM, 30.0)
+        get_swath_tiles_with_margin( &load_kdtree()?, &overpass, bbox.as_ref(), EXPECTED_TILES_STEP_KM, 30.0)
     } else {
-        get_cdse_overpass_tiles( &client, &overpass, bbox).await?
+        get_cdse_overpass_tiles( &client, &overpass, bbox.as_ref()).await?
     };
     if let Some(ts) = &ARGS.tiles {
         let sel: Vec<String> = ts.split(',').map( |s| s.trim().to_string()).collect();
@@ -147,7 +148,7 @@ async fn main()->Result<()> {
     }
 
     if let Some(path) = &ARGS.output { write_geojson( path, &all_fires)? }
-    if ARGS.firms { compare_firms( &client, &overpass, bbox, &all_fires).await? }
+    if ARGS.firms { compare_firms( &client, &overpass, bbox.as_ref().map( |r| r.to_wsen_degrees()), &all_fires).await? }
     Ok(())
 }
 
@@ -275,9 +276,4 @@ fn write_geojson (path: &PathBuf, fires: &[(L1cTile,FirePixel)])->Result<()> {
     Ok(())
 }
 
-fn parse_bbox (s: &str)->Result<[f64;4]> {
-    let vs: Vec<f64> = s.split(',').map( |v| v.trim().parse::<f64>()).collect::<std::result::Result<_,_>>()
-        .map_err( |e| anyhow!("invalid bbox '{s}': {e}"))?;
-    if vs.len() != 4 || vs[0] >= vs[2] || vs[1] >= vs[3] { return Err( anyhow!("invalid bbox '{s}' (expected west,south,east,north)")) }
-    Ok( [vs[0], vs[1], vs[2], vs[3]])
-}
+fn parse_bbox (s: &str)->Result<GeoRect> { GeoRect::parse_wsen_degrees( s).map_err( |e| anyhow!(e)) }

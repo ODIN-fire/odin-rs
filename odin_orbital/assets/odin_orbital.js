@@ -74,7 +74,7 @@ var hsOutlinePrimitive = undefined; // the surface footprint polyline of a (smal
 var areaInfoText = undefined;
 
 // true color snapshots of Sentinel-2 overpasses (see snapshot section below)
-var snapshotConfig = undefined; // {maxSize, satIds} - set by the server if it supports snapshots
+var snapshotConfig = undefined; // {sources:[{name,maxSize,satIds}]} - set by the server if it supports snapshots
 var snapshotTree = undefined;   // stored snapshots and dataset paths (ui_windows.SnapshotTree)
 var snapshotPaths = { root: "snapshot", maxDepth: 2, paths: [] }; // dataset paths of the server
 var snapshotWindow = undefined; // the (transient) RectSnapshotWindow to enter capture area, dataset path and filename
@@ -142,6 +142,7 @@ class OverpassEntry {
     stats () {
         if (this.hsList) {
             let hs = this.hsList;
+            if (isNoDataList( hs)) return "no data";
             if (hs.hotspots && hs.hotspots.length > 0 && minClusterSize > 1) { // count displayed hotspots only
                 let shown = hs.hotspots.filter( isClusterHotspot);
                 let high = shown.filter( h=> h.conf == 2).length;
@@ -153,6 +154,14 @@ class OverpassEntry {
             return "-";
         }
     }
+}
+
+// a completed hotspot list for which the importer did not find any input data (e.g. tiles), as opposed to a list of
+// processed data without hotspots. Importers without progress info (e.g. FIRMS) are never reported as "no data"
+function isNoDataList (hs) {
+    let total = (hs.high || 0) + (hs.nominal || 0) + (hs.low || 0);
+    return hs.complete && Array.isArray( hs.progress) && hs.progress[0] === 0 && total == 0 &&
+           !(hs.hotspots && hs.hotspots.length > 0);
 }
 
 function gpSecantFromSwathWidth (s) {
@@ -1222,13 +1231,14 @@ function distSquared (p, q) {
 
 //--- true color mosaics
 
-// snapshot of all published mosaics (sent on connection or when the mosaic actor gets initialized)
-function handleMosaicsMessage (mosaics) {
-    let layers = new Set( mosaics.map( m => m.layer));
-    for (let [key,info] of mosaicInfos) { // remove mosaics that are no longer published
-        if (!layers.has( info.layer)) setOverpassMosaic( key, undefined);
+// snapshot of all published mosaics of a source (sent on connection or when the respective mosaic actor gets
+// initialized): {source, mosaics:[..]}. There can be several sources (e.g. Sentinel-2 and Sentinel-3 OLCI)
+function handleMosaicsMessage (msg) {
+    let layers = new Set( msg.mosaics.map( m => m.layer));
+    for (let [key,info] of mosaicInfos) { // remove mosaics of this source that are no longer published
+        if (info.source === msg.source && !layers.has( info.layer)) setOverpassMosaic( key, undefined);
     }
-    for (let m of mosaics) setOverpassMosaic( mosaicKey( m.satId, m.start), m);
+    for (let m of msg.mosaics) setOverpassMosaic( mosaicKey( m.satId, m.start), m);
 }
 
 function handleMosaicUpdateMessage (update) {
@@ -1342,6 +1352,8 @@ function createSnapshotTree() {
         mapName: mapSnapshotNodeName,
         annotationUrl: "./orbital-snapshot-annotation",
         removeUrl: "./orbital-snapshot-remove",
+        enhanceUrl: "./orbital-snapshot-enhance",
+        cutUrl: "./orbital-snapshot-cut",
         labelsSymbol: sc.labelsSymbol,
         attributesSymbol: sc.attributesSymbol,
         dirAttributesTemplate: sc.dirAttributesTemplate,
@@ -1389,7 +1401,8 @@ function snapshotName (e) { return e.file.split('/').pop(); }
 
 // sent by the server for each new connection (only if it supports snapshots)
 function handleSnapshotsMessage (msg) {
-    snapshotConfig = { maxSize: msg.maxSize, satIds: msg.satIds || [] };
+    snapshotConfig = { sources: msg.sources || [] };
+    snapshotTree.setEnhancements( msg.enhancements); // server side image enhancements (e.g. super resolution)
     snapshotTree.setEntries( msg.snapshots);
 }
 
@@ -1469,9 +1482,12 @@ function geoRectSize (r) {
 
 //--- capture
 
-function isSnapshotSat (satId) {
-    return snapshotConfig && snapshotConfig.satIds.includes( satId);
+// the snapshot source of the server for satellite `satId` ({name,maxSize,satIds}), undefined if there is none
+function snapshotSource (satId) {
+    return snapshotConfig ? snapshotConfig.sources.find( s => s.satIds.includes( satId)) : undefined;
 }
+
+function isSnapshotSat (satId) { return snapshotSource( satId) !== undefined; }
 
 // the fraction of the points of `area` (corners and center) that are within the swath of overpass `oe`
 function areaSwathCoverage (oe, area) {
@@ -1507,16 +1523,20 @@ function distanceToTrack (track, p) {
 async function captureSnapshot (path, filename, w) {
     let oe = selCompleted;
     if (!oe) return dialogs.alert("please select a completed overpass", "Snapshot");
-    if (!isSnapshotSat( oe.satId)) return dialogs.alert(`no true color snapshots for ${satName(oe.satId)}`, "Snapshot");
-    if (!oe.mosaic && !oe.hsList) {  // both are computed from the tiles of the overpass
+    let src = snapshotSource( oe.satId);
+    if (!src) return dialogs.alert(`no true color snapshots for ${satName(oe.satId)}`, "Snapshot");
+    if (src.name === "sentinel3_olci" || src.name === "jpss_viirs") { // OLCI and VIIRS snapshots are read from the overpass mosaic
+        let sensor = (src.name === "jpss_viirs") ? "VIIRS" : "OLCI";
+        if (!oe.mosaic) return dialogs.alert(`no ${sensor} mosaic available (yet) for the ${satName(oe.satId)} overpass ${util.toLocalMDHMString(oe.end)}`, "Snapshot");
+    } else if (!oe.mosaic && !oe.hsList) {  // both are computed from the tiles of the overpass
         return dialogs.alert(`no tiles available (yet) for the ${satName(oe.satId)} overpass ${util.toLocalMDHMString(oe.end)}`, "Snapshot");
     }
 
     let area = w.getArea();
     if (!area) return dialogs.alert("please select a capture area", "Snapshot");
     let [aw, ah] = geoRectSize( area);
-    if (aw > snapshotConfig.maxSize || ah > snapshotConfig.maxSize) {
-        return dialogs.alert(`capture area too large (max ${util.fmax_1.format(snapshotConfig.maxSize/1000)} km)`, "Snapshot");
+    if (aw > src.maxSize || ah > src.maxSize) {
+        return dialogs.alert(`capture area too large (max ${util.fmax_1.format(src.maxSize/1000)} km for ${satName(oe.satId)})`, "Snapshot");
     }
 
     let coverage = areaSwathCoverage( oe, area);
@@ -1563,6 +1583,10 @@ class SnapshotImageWindow extends wnd.AnnotationImageWindow {
                 attributesPlaceholder: snapshotAttributesTemplate,
                 attributesHeight: sc.attributesHeight,
                 saveAction: wopts.saveAction,
+                imageEnhancements: wopts.imageEnhancements,
+                imageEnhanceAction: wopts.imageEnhanceAction,
+                cutAction: wopts.cutAction,
+                nextCutSuffix: wopts.nextCutSuffix,
             },
             sc.imageWidth || 800, sc.imageHeight || 700, wopts.x, wopts.y, 0, sc.maxScale || 4.0
         );

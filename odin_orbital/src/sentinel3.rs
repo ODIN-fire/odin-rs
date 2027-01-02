@@ -28,6 +28,7 @@
 //! `<platform>_<product type>_<start>_<end>_<creation>_<duration>_<cycle>_<rel.orbit>_<frame>_<centre>_<platform>_<timeliness>_<baseline>.SEN3`,
 //! e.g. `S3A_SL_2_FRP____20261209T025625_20261209T025925_20261209T034937_0179_147_118______MAR_O_NR_003.SEN3`
 
+use odin_common::geo::GeoRect;
 use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use crate::{
@@ -82,12 +83,12 @@ fn product_creation (name: &str)->&str {
 }
 
 /// get the granules of a product type and timeliness that overlap with `overpass` (in time) and intersect with `bbox`
-/// \[west,south,east,north\] (or the overpass swath bounding box if not set). If there are several versions of the same
+/// (or the overpass swath bounding box if not set). If there are several versions of the same
 /// granule (same sensing start) we only keep the latest one. Result is ordered by sensing start time
 pub async fn get_overpass_granules (cdse: &CdseClient, overpass: &Overpass, product_type: &str, timeliness: Timeliness,
-                                    bbox: Option<[f64;4]>)->Result<Vec<CdseProduct>>
+                                    bbox: Option<&GeoRect>)->Result<Vec<CdseProduct>>
 {
-    let bbox = bbox.or_else( || overpass.swath_bbox()).ok_or_else( || op_failed!("overpass has no swath"))?;
+    let bbox = bbox.map( |r| r.to_wsen_degrees()).or_else( || overpass.swath_bbox()).ok_or_else( || op_failed!("overpass has no swath"))?;
     get_granules( cdse, overpass.sat_id, product_type, timeliness, overpass.start, overpass.end, &bbox).await
 }
 

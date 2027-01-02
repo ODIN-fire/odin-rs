@@ -1,0 +1,29 @@
+// external image processors - those need to be installed separately (not part of ODIN)
+// the xamples below make use of;
+//
+// (1) [`RePixel`](https://github.com/juansebsol/re-pixel)
+// (2) [`Upscayl`](https://upscayl.org/)
+//
+// both are open sourced but note that models are separate (you can use your own) and might come with usage restrictions
+// (e.g. non-commercial)
+[
+    ExtProcConfig(
+        cmd: "$ODIN_ROOT/bin/repixel-cli",
+        args: "upscale --format jpeg --model photo --detail full --sharpen 10 --suffix __repixel-photo {input}",
+        short_name: "repix_photo",
+        description: "super-resolution repixel with photo 4x"
+    ),
+    ExtProcConfig(
+        cmd: "$ODIN_ROOT/bin/repixel-cli",
+        args: "upscale --format jpeg --model fine-detail --fine-detail-version full
+                --detail full --sharpen 10 --suffix __repixel-fine-detail {input}",
+        short_name: "repix_full",
+        description: "super-resolution repixel with fine-detail 4x"
+    ),
+    ExtProcConfig(
+        cmd: "$ODIN_ROOT/bin/upscayl-bin",
+        args: "-i {input} -o {output} -m $ODIN_ROOT/bin/upscayl-models -n high-fidelity-4x",
+        short_name: "upscayl_standard",
+        description: "super-resolution with realesrgan-x4plus"
+    )
+]

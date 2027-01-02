@@ -198,7 +198,9 @@ Rendering follows GeoColor V2.0 (Miller et al. 2020, [doi:10.1175/JTECH-D-19-013
   plus a ~7% veggie "hybrid green" adjustment instead, which is not public. Rayleigh correction is an analytic single
   scattering path reflectance with two-stream transmittances and spherical albedo (optical depths from Hansen & Travis
   1974), reduced by up to 70% for cold cloud tops (C13 283K..233K) as in GeoColor. Sun position uses the NOAA (Spencer)
-  series, view geometry is computed from the fixed grid projection
+  series, view geometry is computed from the fixed grid projection. The sensor independent parts (geometry, Rayleigh
+  correction, log scaling and the RGBA strip writer) are in the `odin_gdal::truecolor` module, which is shared with the
+  Sentinel-3 OLCI (and future VIIRS) true color mosaics of `odin_orbital`
 - **night** - C13 IR clouds (min temperature 200-220K depending on latitude) over C13-C07 low clouds (light blue,
   BTD 1.0-4.5K, suppressed below 230K) over a constant nightscape color. City lights, terrain and the land/sea mask of
   GeoColor are not included (they need static global datasets)

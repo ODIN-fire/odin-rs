@@ -29,8 +29,8 @@ use odin_orbital::{
 define_cli! { ARGS [about="show data given orbital satellites"] =
     region: String [help="filename of region config", short, long, default_value="conus.ron"],
     data: String [help="filename of data source config", short, long, default_value="firms.ron"],
-    mosaic: Option<String> [help="filename of OrbitalMosaicConfig (e.g. sentinel2_mosaic.ron) to build true color mosaics", short, long],
-    sat_infos: Vec<String> [help="filenames of OrbitalSatelliteInfo configs"]
+    mosaic: Vec<String> [help="filename of OrbitalMosaicConfig (e.g. sentinel-2_mosaic.ron or sentinel-3_mosaic.ron) to build true color mosaics (can be repeated)", short, long],
+    sat_infos: Vec<String> [help="filenames of OrbitalSatelliteInfo configs (e.g. sentinel-2a_msi.ron)"]
 }
 
 run_actor_system!( actor_system => {
@@ -46,8 +46,9 @@ run_actor_system!( actor_system => {
 
     // spawn N OrbitalHotspotActors feeding into a single SpaServer actor
     let sats: Vec<&str> = ARGS.sat_infos.iter().map(|s| s.as_str()).collect();
-    let mosaic_config = match &ARGS.mosaic { Some(fname) => Some( load_config( fname)?), None => None };
-    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, mosaic_config, &sats)?;
+    let mut mosaic_configs = Vec::new();
+    for fname in &ARGS.mosaic { mosaic_configs.push( load_config( fname)?) }
+    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, mosaic_configs, &sats)?;
 
     // and finally spawn the SpaServer actor with a OrbitalHotspotService
     let hserver = spawn_pre_actor!( actor_system, pre_server, SpaServer::new(

@@ -249,7 +249,22 @@ The "NEXRAD Radar" window has the following panels:
   without additional server side products, while users can still exclude stations explicitly. Opacity applies to
   all layers. Initial values are set in `odin_nexrad_config.js` (`nearestOnTop`, `maxAge`, `opacity`)
 - **value** - the value of all displayed time steps at a map position can be looked up with the "pick" button or
-  shift+click (WMS GetFeatureInfo). The age column shows the age of the respective time step at the time cursor
+  shift+click (WMS GetFeatureInfo). The pick position is permanent (marked on the map) and its values are looked up
+  again whenever the display changes (new time steps, time cursor, overview), until it is reset with the "∅" button.
+  The age column shows the age of the respective time step at the time cursor. The selected value (the first one,
+  or the one of the previously selected station) shows rain estimates below the list:
+  - the rain rate in mm/h and in/h (for overview bands the rate range of the band)
+  - the accumulated rain ("Σ") over the time steps of the station up to the selected one (i.e. over up to
+    `max_downloads` time steps, about an hour for precipitation scan modes), integrated between consecutive time steps.
+    Gaps of more than 20 minutes are not integrated. Mosaic bands are too coarse for accumulations
+
+  The "Z-R" choice selects the Z = a R^b relationship (Z = 10^(dBZ/10) in mm⁶/m³, R in mm/h): "convective"
+  (WSR-88D default, Z = 300 R^1.4), "Marshall-Palmer" (200 R^1.6), "tropical" (250 R^1.2) and "cool stratiform"
+  (75 R^2.0, cool season in the West). Reflectivity is capped at 53 dBZ since higher values are mostly hail (shown as
+  "≥ 103.8 mm/h" for the default relationship), and values below 15 dBZ are counted as no rain. Rates are
+  instantaneous at the height of the radar beam, not necessarily at the surface, and Z-R estimates can be off by a
+  factor of two or more (e.g. for snow or the melting layer "bright band"). Composite reflectivity is the column
+  maximum, hence its estimates are marked as upper bounds ("≤")
 - **overview** - the "overview" checkbox (right of "latest showing") shows server mosaics of the active product
   instead of the station layers (which are hidden but kept). Selecting it checks all stations as shown since mosaics
   include all of them (unchecking a station turns the overview off). In overview mode the product tabs list the
@@ -511,11 +526,13 @@ node nexrad_clip.mjs [--scenario <file.mjs>] [--url <page-url>] [--out <file.mp4
 - `nexrad_clip.mjs` - the action sequence. All dependencies on the `odin_nexrad.js` element structure (ids, panel
   titles, button labels, list columns) are in its "UI bindings" section, which has to be updated if the user
   interface changes
-- `norcal_storm.mjs` - the scenario: server URL, regions, zoom view, storm area and volume name, a stored volume to
-  show and cut, camera views and all captions. Copy and adapt it for other locations and weather situations
+- `sacramento_storm.mjs` - the default scenario: server URL, regions, zoom view, storm area and volume name, an
+  optional stored volume to show and cut, map dimming, camera views and all captions. Copy and adapt it for other
+  locations and weather situations
+- `norcal_storm.mjs` - the scenario of the 2026-12-21 clip (storm cell south-west of Sacramento, stored Monterrey volume)
 
 The sequence is: (1) preparation (not recorded) - subscribe the scenario regions and show the layer until all
-stations have data, (2) title, (3) open the window, show the composite layer, wait for an update, toggle overview,
+stations have data, (2) title, (3) dim the map with alt+'[' (scenario `dimSteps`), open the window, show the composite layer, wait for an update, toggle overview,
 release all, (4) subscribe the scenario region with "subscribe all" and zoom in, (5) pick the storm area, compute
 and orbit its volume, then show the stored volume, (6) cut it from the top with the "volume cut" slider and orbit it.
 Waits for new station scans are cut from the recording.

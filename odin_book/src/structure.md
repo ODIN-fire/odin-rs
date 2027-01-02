@@ -7,7 +7,7 @@ The `odin-rs` project is structured as a [Cargo workspace](https://doc.rust-lang
 that contains 
 
 - system- and application domain crates (e.g. `odin_actor`)
-- tool crates (e.g. `mkslides`)
+- tool crates (e.g. `odin_mkslides`)
 - the ODIN book (`odin_book`)
 
 The primary purpose of the workspace is to ensure all crates use consistent versions of the key external dependencies
@@ -74,7 +74,7 @@ crates build on a small set of shared infrastructure crates, and everything rest
 Arrows point from a crate to its dependencies. The diagram only shows direct `odin_*` dependencies that are not implied
 by other edges (transitive reduction), e.g. `odin_orbital` also depends on `odin_server` and `odin_common` directly.
 Dashed edges are optional dependencies that are enabled by crate features (e.g. local terrain support of `odin_cesium`).
-Development and build dependencies, external crates and tool crates (`mkslides`, `servedoc`, `webrun`, `gpshub`) are not
+Development and build dependencies, external crates and tool crates (`odin_mkslides`, `odin_servedoc`, `odin_webrun`, `odin_gpshub`) are not
 shown.
 
 The diagram is created from `cargo metadata` output with [Graphviz](https://graphviz.org/) (`tred` for the transitive

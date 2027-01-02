@@ -109,10 +109,6 @@ impl <T: Num + Copy + ToPrimitive + From<f64> + Debug> BoundingBox<T> {
         [self.west,self.south,self.east,self.north]
     }
 
-    pub fn as_mimax_array_ref (&self) -> &[T;4] {
-        unsafe { std::mem::transmute(self) }
-    }
-
     // FIXME - should stay as (T,T) but how can we divide/round
     pub fn center (&self) -> (f64,f64) {
         ( (self.west + self.east).to_f64().unwrap() / 2.0, (self.south + self.north).to_f64().unwrap() / 2.0 )

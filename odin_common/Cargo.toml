@@ -1,8 +1,10 @@
 [package]
 name = "odin_common"
-version = "0.7.0"
-edition = "2024"
-build = "../build_resources.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "get_files"
@@ -50,9 +52,9 @@ hashbrown = { workspace = true }
 flate2 = { workspace = true }
 memchr = { workspace = true }
 kanal = {workspace = true }
-image = { workspace = true }
 rkyv = { workspace = true }
 bytecheck = { workspace = true }
+which = { workspace = true }
 
 keepawake = { version = "0.6" }
 

@@ -178,6 +178,11 @@ reflections (rooftops, solar farms, specular surfaces). Measured on 2026-11-29 o
 55% of the S2C hotspots. Since reflections of larger structures (solar farms) also form clusters this is complemented by
 the persistence test of `Sentinel2HotspotImporter`.
 
+The "hot" column of completed overpasses shows the number of high-confidence / total hotspots, or "no data" if the
+import of the overpass is complete but did not find any input data (e.g. no Sentinel-2 tiles because the pass was not
+acquired), as opposed to "0/0" for processed data without hotspots. This requires importers that report their progress
+(Sentinel-2, Sentinel-3), FIRMS overpasses without hotspots always show "0/0".
+
 The cluster filter only affects the display: all hotspots are stored. The "Orbiting Satellites" window has a "cluster"
 choice to select the minimum cluster size of displayed hotspots ("all", "≥2", ..), which also applies to the hotspot list
 and the hotspot counts of completed overpasses. Selectable sizes and the default are configured in
@@ -724,8 +729,8 @@ CdseConfig(
 ```
 
 The `sentinel3` module is product type independent (`get_overpass_granules(..)` finds the granules of a product type
-and timeliness that intersect an overpass, de-duplicated by sensing start), so that it can be reused for future OLCI
-true color mosaics (`OL_1_EFR___`).
+and timeliness that intersect an overpass, de-duplicated by sensing start), it is also used for the OLCI true color
+mosaics (`OL_1_EFR___`, see [Sentinel-3 OLCI Mosaics](#sentinel-3-olci-mosaics)).
 
 Measured latencies (sensing end to catalog publication) for S3A/S3B over CONUS range from 51 to 146min with a median
 of ~115min. As of Dec 2026 S3C is still in commissioning and has no public products - its overpasses are computed but
@@ -763,13 +768,18 @@ files in `output_dir`) and prints the filtered (or with `--all` unfiltered) fire
 
 ## True Color Mosaics
 
-`odin_orbital` can build true color mosaics of high resolution (10-30m) satellite overpasses, starting with
-[Sentinel-2](https://sentiwiki.copernicus.eu/web/s2-mission) MSI. The functions are split into sensor independent modules
-(so that we can add Landsat 8/9 later) and sensor specific ones:
+`odin_orbital` can build true color mosaics of satellite overpasses, currently for
+[Sentinel-2](https://sentiwiki.copernicus.eu/web/s2-mission) MSI (10m) and Sentinel-3 OLCI (300m, see
+[Sentinel-3 OLCI Mosaics](#sentinel-3-olci-mosaics)). The functions are split into sensor independent modules (so that
+we can add Landsat 8/9 and JPSS VIIRS later) and sensor specific ones:
 
 - `stac` - a minimal [STAC](https://stacspec.org) API search client to find the data products (tiles) of an overpass
 - `mosaic` - import of (UTM projected, 8 bit RGB, nodata=0) tiles and mosaic construction
+- `mosaic_actor` - the `MosaicSource` trait (sensor specific tile discovery and import) and the `OrbitalMosaicActor`
 - `sentinel2` - Sentinel-2 specific data sources and STAC search parameters
+- `sentinel3_olci` - Sentinel-3 OLCI granule import and rendering
+- `odin_gdal::truecolor` - sensor independent rendering of true color images from radiances (Rayleigh and ozone
+  correction, log scaling, swath resampling), shared with `odin_goesr` GeoColor
 
 ### Data Source
 
@@ -811,13 +821,20 @@ versions when new tiles arrive, i.e. ongoing WMS requests can still use the prev
 ### `OrbitalMosaicActor`
 
 The `OrbitalMosaicActor` builds and publishes mosaics for the completed overpasses of all satellites of a `MosaicSource`
-(the sensor specific part - `Sentinel2MosaicSource` for Sentinel-2A/B/C). It is a downstream actor of the respective
-`OverpassActor`s and ignores overpasses that can't have data (night time overpasses of passive optical instruments).
+(the sensor specific part - `Sentinel2L1cMosaicSource` for Sentinel-2A/B/C, `Sentinel3OlciMosaicSource` for Sentinel-3A/B/C,
+`JpssViirsMosaicSource` for NOAA-20/21).
+It is a downstream actor of the respective `OverpassActor`s and ignores overpasses that can't have data (night time
+overpasses of passive optical instruments). Sources find the tiles of an overpass (`get_tile_sources`) and import them
+(`import_tile`) - the default import downloads a RGB raster and converts it, sources that render tiles themselves (OLCI)
+provide their own import.
 
 Since tiles become available over several hours, possibly out of order, mosaics are published early and then updated:
 
 - polling for tiles starts `initial_delay` after the overpass end and is repeated every `poll_interval`
-- new tiles are imported and the mosaic is rebuilt (new version)
+- new tiles are imported and the mosaic is rebuilt (new version). Imports are processed in chunks of `rebuild_tiles`
+  tiles (default 20), i.e. the mosaic is also rebuilt after each chunk so that partial mosaics show up while large
+  imports are still running (a full CONUS Sentinel-2 overpass is ~150 tiles / ~20min). Rebuilding the GTI and overview
+  mosaic takes a few seconds
 - a mosaic is published once it has `min_tile_fraction` of the expected tiles (or at the end of polling), after that each
   new version is re-published
 - polling stops once the mosaic has `complete_tile_fraction` of the expected tiles and `quiet_polls` consecutive polls
@@ -826,15 +843,29 @@ Since tiles become available over several hours, possibly out of order, mosaics 
 
 The expected number of tiles is estimated by sampling the swath (or its intersection with the optional `bbox`) with the
 Sentinel-2 tiling kd-tree, which gives ~96% of the tiles found by the STAC search (it misses tiles that only overlap by a
-sliver). Imports run sequentially in a background task (one overpass at a time with concurrent tile imports) so that the
-actor stays responsive. Existing mosaics are re-used after a restart.
+sliver). Imports run sequentially in a background task (one overpass at a time with `max_jobs` concurrent tile imports)
+so that the actor stays responsive. If several imports are due (e.g. after a restart) the newest overpass goes first.
+If a newer overpass becomes due while an older one is imported (e.g. because the overpasses of several satellites
+arrive one after the other at startup), the running import stops at its next chunk boundary (`rebuild_tiles`), keeps
+the tiles it has imported, and resumes right after the newer one (this does not count as a poll).
+Tile downloads are retried up to 3 times on connection errors, interrupted transfers and server errors (5xx). Tiles
+that still fail are imported by the next poll. Sentinel-2 L1C tiles are ~120 MB JPEG2000 files that take ~7s to
+download and ~6s to convert (with the default 4 JPEG2000 decoder threads of `odin_gdal`'s `jp2_decode_threads`).
+Existing mosaics are re-used after a restart, left over temporary files of aborted imports (partial downloads and
+conversions) are removed when the next import of that mosaic starts. Existing mosaics that are past their
+`max_poll_duration` but have less than `complete_tile_fraction` of the expected tiles (e.g. because a crash interrupted
+their import) are polled once more after a restart.
 
-The configuration (`sentinel2_mosaic.ron`) has an optional `bbox` area of interest - without it whole overpasses are
+The configuration (`sentinel-2_mosaic.ron`) has an optional `bbox` area of interest (a `GeoRect` as in the hotspot
+configs, e.g. `Some( GeoRect( west: -125.0, south: 32.0, east: -114.0, north: 42.5))`) - without it whole overpasses are
 imported (~15GB download / ~2GB storage per CONUS overpass, i.e. 20-40GB of storage with `max_age: "24h"`).
 
-The actor is created by `spawn_orbital_actors(..)` if a `OrbitalMosaicConfig` is provided. The `OrbitalMosaicService` serves
-the mosaics as layers of the `<app>/orbital/wms` WMS endpoint and sends `mosaics` (snapshot) and `mosaicUpdate`
-(`{updated,removed}`) websocket messages, which include the satellite and overpass start time of each mosaic. The
+`spawn_orbital_actors(..)` creates an actor for each of its `OrbitalMosaicConfig`s whose `source` (`Sentinel2` - the
+default -, `Sentinel3Olci` or `JpssViirs`) handles any of the configured satellites (e.g. `show_orbiters -m sentinel-2_mosaic.ron -m
+sentinel-3_mosaic.ron ..`). All mosaic actors share a single WMS (configured by the first mosaic config), layer names
+are unique across sources. The `OrbitalMosaicService` serves the mosaics as layers of the `<app>/orbital/wms` WMS
+endpoint and sends `mosaics` (snapshot of one source: `{source, mosaics:[..]}`) and `mosaicUpdate` (`{updated,removed}`)
+websocket messages, which include the source, satellite and overpass start time of each mosaic. The
 "completed overpasses" list of the `odin_orbital.js` UI has an `img` column that shows a checkbox for overpasses with
 available mosaics ('-' otherwise). Checked mosaics are displayed above the base map and automatically reloaded when
 a new version is published.
@@ -863,12 +894,181 @@ Example: the S2B overpass of 2026-11-19 18:08 UTC (Mexico to Canada through AZ/U
 
 CONUS sees 3-5 Sentinel-2 overpasses with ~400-750 tiles per day, i.e. about 40-70 GB of downloads and 5-10 GB of storage.
 
-## Sentinel-2 Snapshots
+## Sentinel-3 OLCI Mosaics
 
-Snapshots are true color images of user selected areas of Sentinel-2 overpasses at native (10m) resolution that are
-stored permanently, primarily to collect labeled images for training AI models (like `odin_lookout` does for ground
-based camera images). They do not depend on mosaics - images are read directly from the L1C `TCI.jp2` tiles of the
-overpass (module `sentinel2_snapshot`):
+The OLCI (Ocean and Land Colour Instrument) of Sentinel-3A/B (S3C is still in commissioning) is a push broom
+spectrometer with 21 bands, 300m resolution and a 1270km swath, which gives daily coverage of CONUS by two satellites
+(10:00 local time descending orbits). This complements the 10m Sentinel-2 mosaics (5 day revisit per satellite) and
+GOES GeoColor (every 5-10min, but lower resolution and large view angles for the western US).
+
+### Data Source
+
+We use the near real time Level-1 full resolution product (`OL_1_EFR___`, timeliness `NR`) of the Copernicus Data
+Space, i.e. the same catalog queries (`sentinel3::get_overpass_granules`) and authorized downloads (`cdse.ron`) as the
+Sentinel-3 hotspots. Products are ~3min granules (~4865x4091 pixels, ~1270x1200km) of ~870MB, but we only download the
+files we need through the product node API (~150MB):
+
+| file | size | content |
+|---|---|---|
+| `Oa08_radiance.nc`, `Oa06_radiance.nc`, `Oa04_radiance.nc` | ~76MB | TOA radiances for red (665nm), green (560nm) and blue (490nm) |
+| `geo_coordinates.nc` | ~65MB | terrain corrected pixel coordinates |
+| `tie_geometries.nc` | ~2MB | sun and view zenith/azimuth angles (every 64 columns) |
+| `instrument_data.nc` | ~1MB | detector index per pixel, solar flux and central wavelength per detector |
+| `qualityFlags.nc` | ~2MB | invalid pixel flags |
+
+The tie point coordinates (`tie_geo_coordinates.nc`, 1MB) would save 65MB per granule but they are not terrain corrected:
+interpolated tie point coordinates are displaced by ~0.7km on average and up to 5km in mountainous terrain (`get_s3_mosaic
+--tie-geo`). NR granules are published 112-142min (median 126min) after acquisition.
+
+### Rendering
+
+Radiances are converted into TOA reflectances (`π·L / (F0·cos(sza))` with the per detector solar flux), corrected for
+ozone absorption and Rayleigh scattering (with per detector central wavelengths) and log scaled with the
+`odin_gdal::truecolor` functions that are also used by GOES GeoColor (see `odin_gdal`). Sun and view directions are
+interpolated across track from the tie point angles. Pixels with invalid flags or a sun zenith angle above
+`max_sza_deg` are transparent.
+
+The swath is then resampled (triangulation, see `odin_gdal::truecolor::resample_swath`) onto an EPSG:4326 grid with the
+mosaic cell size (300m in latitude, adjusted for the mean latitude in longitude) and cell edges aligned to multiples of
+the cell size, so that the GTI of the overpass mosaic combines the granule tiles without resampling. Tiles are stored as
+RGBA WEBP GeoTIFFs with internal overviews (factor 2-16) and use the same mosaic structure (GTI, overview mosaic) and
+`OrbitalMosaicActor` publishing as Sentinel-2.
+
+### Configuration
+
+`sentinel-3_mosaic.ron` is a `OrbitalMosaicConfig` with `source: Sentinel3Olci` and optional `true_color` parameters:
+
+```rust
+OrbitalMosaicConfig(
+    source: Sentinel3Olci,
+    bbox: None,
+    initial_delay: "1h45m",     // NR granules are published ~2h after acquisition
+    poll_interval: "15m",
+    max_poll_duration: "6h",
+    max_age: "24h",
+    min_tile_fraction: 0.5,     // expected granules are estimated from the overpass duration
+    complete_tile_fraction: 0.9,
+    quiet_polls: 2,
+    quality: 85,
+    max_jobs: 2,                // concurrent granule imports (~0.5GB of memory each)
+    rebuild_tiles: 4,           // rebuild (and re-publish) after this many new granules during an import
+    true_color: ( rayleigh: true, max_sza_deg: 85.0, ozone_du: 300.0 ),
+    wms: ( .. ),
+)
+```
+
+### Tool
+
+```shell
+$> get_overpass --date 2026-12-26T23:59:00Z -p 1 -f 0 sentinel-3b_slstr.ron   # computes <cache-dir>/S3B__SLSTR__<date>.ron overpasses
+$> get_s3_mosaic [--bbox w,s,e,n] [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--no-rayleigh] [--ozone <DU>] [--tie-geo] <overpass.ron>
+```
+
+### Data Volume
+
+Example: the S3B overpass of 2026-12-26 17:17 UTC (Canada to Baja California, 4 granules):
+
+| | |
+|---|---|
+| download | 0.50 GB (72-153 MB per granule, partial granules are smaller) |
+| stored (WEBP q85 RGBA tiles) | 10.5 MB (2-3 MB per granule in December - snow and clouds compress well) |
+| import time (2 jobs) | 73 s (20-40 s per granule, rendering takes ~1.3 s of it) |
+| peak memory (2 jobs) | 1.2 GB |
+
+CONUS (24-50N, 66-125W) is covered by 11-13 granules per satellite and day (~23 for S3A+S3B), i.e. about 3.3 GB of
+downloads per day.
+
+## JPSS VIIRS Mosaics
+
+The VIIRS (Visible Infrared Imaging Radiometer Suite) of NOAA-20 and NOAA-21 is a whisk broom scanner with 375m imagery
+(I) bands, 750m moderate resolution (M) bands and a 3060km swath (daily global coverage per satellite, 13:30 local
+time ascending orbits). At 400m it adds little resolution to OLCI, but it covers the early afternoon (OLCI: 10:00) and
+is available ~30min after acquisition (OLCI: ~2h).
+
+### Data Source
+
+We use the operational SDR products that NOAA publishes in the public AWS buckets `noaa-nesdis-n20-pds` and
+`noaa-nesdis-n21-pds` (anonymous HTTPS access, no credentials). Products are ~85s granules (48 scans, 6400x1536 I band
+pixels, ~3000x570km) in separate HDF5 files per band, of which we use (sizes of daytime granules):
+
+| file | size | content |
+|---|---|---|
+| `SVI01` (`VIIRS-I1-SDR`) | ~31MB | I1 (640nm) reflectance, 375m |
+| `SVM03`, `SVM04`, `SVM05` (`VIIRS-M3/M4/M5-SDR`) | 3 x ~11MB | M3 (488nm), M4 (555nm), M5 (672nm) reflectances, 750m |
+| `GMTCO` (`VIIRS-MOD-GEO-TC`) | ~35MB | terrain corrected geolocation, sun and view angles, 750m |
+
+Granules of an overpass are found by listing the hourly key prefixes of each product (granules are identified by the
+`d<date>_t<start>_e<end>_b<orbit>` part of their file names, the creation time `c..` differs between products). Since the
+granules have no spatial index, the optional `bbox` of the mosaic config is not used. Measured latency (2026-12-26, all
+granules) is 31min median (17-49min p10-p90). Suomi-NPP SDRs are not on AWS anymore after 2026-11-02.
+
+The 375m geolocation product (`GITCO`, ~130MB) is not needed: positions on the I band grid are interpolated within each
+scan from the 750m positions (in ECEF, high resolution pixel centers are at ±1/4 low resolution pixels, never across
+scans). Compared to `GITCO` this has a mean error of 3.5m, a 99th percentile of 35m and a max of 303m (less than a pixel).
+
+### Rendering
+
+SDR reflectances are TOA reflectances that are already divided by cos(sza) (verified by the constant ratio of
+reflectance and radiance times cos(sza) over a granule). They are ozone and Rayleigh corrected with the M band angles
+(`odin_gdal::truecolor`). Since VIIRS has no 375m green and blue bands, green (M4) and blue (M3) are ratio sharpened
+with I1/M5 (`truecolor::sharpen_ratio`, as in the NASA Worldview VIIRS true color imagery and SSEC Polar2Grid) - M5
+covers about the same wavelength as I1 at 750m, i.e. the ratio carries the 375m detail while preserving the mean color
+of each M pixel. Without sharpening the image would effectively have 750m resolution with color fringes at edges.
+
+The swath is resampled onto an aligned EPSG:4326 400m grid (`resample_swath` with 32 rows per scan, i.e. no
+interpolation between overlapping scans towards the swath edges, and scan edges extended by 3/4 rows to avoid gaps
+near nadir), bow tie deleted pixels (SDR fill values) are covered by the neighbor scans. Tiles are RGBA WEBP GeoTIFFs
+with internal overviews (factor 2-16), combined by the same mosaic structure and `OrbitalMosaicActor` as the other
+sources.
+
+### Configuration
+
+`jpss_mosaic.ron` is a `OrbitalMosaicConfig` with `source: JpssViirs` (`initial_delay: "20m"`, `poll_interval: "10m"`,
+`max_poll_duration: "3h"`, `rebuild_tiles: 3`, `max_jobs: 2` with ~0.9GB of memory per job) and the same optional
+`true_color` parameters as OLCI. VIIRS mosaics are only built for daytime (ascending) overpasses.
+
+### Tool
+
+```shell
+$> get_jpss_mosaic [-o <root-dir>] [-q <quality>] [-j <jobs>] [--list] [--no-rayleigh] [--ozone <DU>] <overpass.ron|overpass.json>
+$> get_jpss_mosaic --granule-dir <dir> [-o <dir>]   # render the SDR files of a single granule in <dir>
+```
+
+The overpass is either a `get_overpass` RON file or a cached overpass JSON file of a server.
+
+### Data Volume
+
+Example: the NOAA-20 overpasses of 2026-12-26 18:48 UTC (10min, 8 granules) and 20:29 UTC (8min, 7 granules, British
+Columbia to Baja California):
+
+| | 18:48 UTC | 20:29 UTC |
+|---|---|---|
+| download | 0.69 GB | 0.60 GB (78-90 MB per granule) |
+| stored (WEBP q85 RGBA tiles) | 17.6 MB | 15.0 MB (~2 MB per granule in December) |
+| import time (2 jobs) | 15 s | 14 s (3.3-4 s per granule, rendering ~1.1 s of it) |
+| peak memory (2 jobs) | 1.8 GB | 1.9 GB |
+
+Each satellite has 2 daytime CONUS overpasses with 7-8 granules, i.e. we expect ~30 granules or ~2.5 GB of downloads per
+day for NOAA-20 and NOAA-21.
+
+## Snapshots
+
+Snapshots are true color images of user selected areas of satellite overpasses that are stored permanently, primarily
+to collect labeled images for training AI models (like `odin_lookout` does for ground based camera images). The sensor
+independent parts (metadata, storage, hotspots, the `SnapshotSource` trait) are in module `snapshot`, the store and
+service in `snapshot_service`. There are three sources:
+
+| | Sentinel-2 (`sentinel2_snapshot`) | Sentinel-3 OLCI (`mosaic_snapshot`) | JPSS VIIRS (`mosaic_snapshot`) |
+|---|---|---|---|
+| resolution | 10m | 300m | 400m |
+| image grid | UTM zone of the area center | EPSG:4326 (the OLCI mosaic grid) | EPSG:4326 (the VIIRS mosaic grid) |
+| read from | L1C `TCI.jp2` tiles (windowed reads) | the OLCI mosaic of the overpass (window read of its GTI) | the VIIRS mosaic of the overpass |
+| tone correction | per overpass (see below) | none (rendered from radiances) | none (rendered from reflectances) |
+| config | `sentinel-2_snapshot.ron` (`max_size: 30000.0`) | `sentinel-3_snapshot.ron` (`max_size: 500000.0`) | `jpss_snapshot.ron` (`max_size: 600000.0`) |
+
+### Sentinel-2
+
+Sentinel-2 snapshots do not depend on mosaics - images are read directly from the L1C `TCI.jp2` tiles of the overpass:
 
 - tile discovery for the snapshot area (CDSE catalog, fallback swath prediction) and tile lookup (`AwsL1cSource`)
 - a windowed GDAL warp of all covering tile parts (datastrips, overlapping tiles) into the UTM grid of the zone that
@@ -879,13 +1079,26 @@ overpass (module `sentinel2_snapshot`):
 - the `ToneCorrection` of the overpass (as for mosaics). Its haze values are estimated once from the previews of all
   overpass tiles (~10s), then kept in memory and stored in the snapshot metadata (from where it is re-used after a
   restart), i.e. all snapshots of an overpass are consistent
-- the hotspots of the overpass (from the cached hotspot list) within the image, with footprints in relative image
-  coordinates
 
-Snapshots are stored in dataset directories below `$ODIN_ROOT/data/odin_orbital/snapshot/` (max
+### Sentinel-3 OLCI and JPSS VIIRS
+
+OLCI and VIIRS snapshots (`mosaic_snapshot::MosaicSnapshotSource::olci()` and `::viirs()`) are window reads of the true
+color mosaic of the overpass (see [Sentinel-3 OLCI Mosaics](#sentinel-3-olci-mosaics) and
+[JPSS VIIRS Mosaics](#jpss-viirs-mosaics)), i.e. they do not download anything and use the native mosaic grid (no
+resampling, pixels without data are black). The window is snapped outwards to mosaic cells and clipped to the mosaic
+bounds. This requires a mosaic actor of the respective source (`sentinel-3_mosaic.ron` or `jpss_mosaic.ron`, otherwise
+`spawn_orbital_actors(..)` prints a note and does not provide snapshots for these satellites) and is only possible for
+daytime overpasses while the mosaic of the overpass exists (its `max_age`). The `sources` of the snapshot metadata are
+the granule tiles that overlap the image. Suomi-NPP has no VIIRS mosaics, hence no snapshots.
+
+### Storage and Service
+
+The hotspots of the overpass (from the cached hotspot list) within the image are stored with footprints in relative
+image coordinates. Snapshots of all sources are stored in dataset directories below `$ODIN_ROOT/data/odin_orbital/snapshot/` (max
 `MAX_SNAPSHOT_PATH_DEPTH` = 2 levels, e.g. `smoke_patterns/2026-12-16__BlackButte__fire`) as `<file>.jpg` (the image)
 and `<file>.json` (`SnapshotInfo` metadata: satellite, overpass, requested area, EPSG code and geo transform of the
-image, geographic image corners, L1C source products, tone correction and hotspots). Dataset paths and filenames are
+image, geographic image corners, source products, tone correction and hotspots, plus the name of the `source` that
+created it - metadata without `source` are Sentinel-2 snapshots). Dataset paths and filenames are
 canonical relative paths (`[A-Za-z0-9_-]` names, see `odin_common::fs::is_canonical_rel_path`), i.e. they cannot contain
 whitespace or '.'. Filenames are chosen by the user and should follow the
 [data file name pattern](../conventions.md) convention (the UI suggests `<event>__<overpass-end>__<sat>`, e.g.
@@ -893,15 +1106,26 @@ whitespace or '.'. Filenames are chosen by the user and should follow the
 `<file>.txt` (label rectangles in YOLO format) and `<file>.yaml` (attributes), see `odin_common::label`. Snapshot `file`
 references in routes and messages are relative to the snapshot dir and have no extension (`<dataset-path>/<filename>`).
 
-The configuration (`sentinel2_snapshot.ron`) sets the max width/height of snapshot areas (`max_size` in meters), the JPEG
-`quality` and the max number of concurrent captures (`max_jobs`). `spawn_orbital_actors(..)` creates the snapshot store
-if there are Sentinel-2 satellites, the `OrbitalSnapshotService` provides the routes
+Each source has its own `SnapshotConfig` (`sentinel-2_snapshot.ron`, `sentinel-3_snapshot.ron`, `jpss_snapshot.ron`) that sets the max
+width/height of snapshot areas (`max_size` in meters), the JPEG `quality` and the max number of concurrent captures of
+that source (`max_jobs`). `spawn_orbital_actors(..)` creates the snapshot store if there are satellites of any source,
+the `OrbitalSnapshotService` provides the routes
 
-- POST `orbital-snapshot` (`{overpass, bbox, path, filename}`) - capture into an existing dataset `path`. Errors are
-  returned to the requester, new snapshots are broadcast to all clients (`snapshot` websocket message)
+- POST `orbital-snapshot` (`{overpass, bbox, path, filename}`) - capture into an existing dataset `path`. `bbox` is
+  `[west,south,east,north]` degrees, which are checked when the request is parsed (ranges, west < east, south < north;
+  invalid areas are rejected with 422). Errors are returned to the requester, new snapshots are broadcast to all clients (`snapshot` websocket message)
 - GET `orbital-snapshot/<file>.<jpg|json|txt|yaml>` - snapshot files
 - POST `orbital-snapshot-annotation` (`{file, rects, attributes, stamp}`) - store annotations (broadcast). Rejected
   with 409 if `stamp` is not the current annotation stamp (changed by another user since it was loaded)
+- POST `orbital-snapshot-cut` (`{file, suffix, rect, rects, attributes}`) - store the cut (sub-image) `rect`
+  (`{x, y, width, height}` in pixels) of a snapshot as new snapshot `<file><suffix>` in the same dataset path (e.g. to
+  get images that are small enough for super resolution). The suffix is one or more `__<group>` filename groups. The
+  metadata of the cut has the geo-referencing of the cut area (geo transform, corners, `bbox` as envelope of the
+  corners) and the hotspots within it (footprints relative to the cut), the sources, tone correction and JPEG quality
+  are those of the original. The label rectangles `rects` that are at least 25% within the cut and the `attributes`
+  (the annotation of the window at the time of the cut) are transferred. Existing snapshots are not replaced (409), new
+  cuts are broadcast as `snapshot` message (see `odin_server::SnapshotCutPayload` and the "✂︎" button of `SaveableImg`
+  in the [UI library](../odin_server/ui_library.md))
 - POST `orbital-snapshot-remove` (`{file}` or `{path}`) - remove a snapshot with all its files (broadcast as
   `snapshotRemoved`) or a dataset path with all its contents (broadcast as `snapshotPathRemoved`, followed by `paths`)
 - GET `get-paths/<mod-path>/snapshot` and POST `add-path/<mod-path>/snapshot` (`{path}`) - list and add dataset paths.
@@ -909,8 +1133,41 @@ if there are Sentinel-2 satellites, the `OrbitalSnapshotService` provides the ro
   `odin_server::add_snapshot_path_routes`)
 - GET `dir-attributes/<mod-path>/snapshot/<path>` and POST `dir-attributes/<mod-path>/snapshot` (`{path, attributes,
   stamp}`) - directory attributes (`<path>/_dir.yaml`), changes are broadcast as `paths` message
+- POST `orbital-snapshot-enhance` (`{file, name}`) - the url (`{url}`) of the super resolution version of a snapshot
+  image with model `name`. It is created on the first request and stored next to the snapshot as
+  `<file>__sr-<name>.jpg`, which is not a snapshot itself and is removed together with the snapshot (see
+  `odin_server::add_snapshot_super_res_route`). This route only exists if there are super resolution models for
+  `"satellite"` targets
 
-New connections get a `snapshots` message (`{maxSize, satIds, snapshots}`) and a `paths` message.
+New connections get a `snapshots` message (`{sources:[{name, maxSize, satIds}], snapshots, enhancements}`) and a `paths`
+message. `enhancements` are the available super resolution models (`[{name, label, scale, info}]`), which the
+`AnnotationImageWindow`s of snapshots offer in their "enhance" panel (see `EnhanceableImg` in the
+[UI library](../odin_server/ui_library.md)).
+
+Super resolution models are not part of the repository (see [odin_image](../odin_image/odin_image.md) for details). They are configured by `<name>.ron` files
+(`odin_image::super_res::SuperResModelConfig`: label, info, scale, targets, max output pixels and backend) in
+`$ODIN_ROOT/data/odin_image/super_res/`, together with the model files. Models are either ONNX models that run in-process
+(`odin_onnx::img2img`, tiled inference with `[1,3,H,W]` RGB float input and output in \[0,1\], e.g. Real-ESRGAN
+exports; requires the default `onnx` feature) or external programs such as `upscayl-bin` or `repixel-cli` (command
+line templates with `{input}`, `{output}`, `{scale}` and `{model_dir}`). Only models with existing model files or
+programs are announced, invalid descriptions are reported on the console. Upscaling runs one request at a time. Example
+`realesr-general-x4v3.ron` (with the BSD-3 licensed ONNX export of the Qualcomm AI Hub, which has a fixed 128x128
+input - about 0.8s for a 600x600 snapshot on an M-series CPU):
+
+```ron
+SuperResModelConfig(
+    label: "general 4x",
+    info: "4x Real-ESRGAN general v3 (BSD-3)",
+    scale: 4,
+    targets: ["webcam", "satellite"],
+    backend: Onnx( file: "real_esrgan_general_x4v3.onnx", tiling: ( overlap: 16 ) ),
+)
+```
+
+Models can be tried with the `super_res` tool of `odin_image` (`cargo run --release -p odin_image --features
+binaries,onnx --bin super_res -- --list`). Note that super resolution models are trained on photos - on satellite
+images they smooth textures and can invent detail, hence their images are only for viewing and never replace the
+snapshot images.
 
 The "snapshots" panel of the `odin_orbital.js` UI window only shows the stored snapshots as a tree of dataset paths
 (greyed, with directory attributes and annotated/total snapshot counts) and snapshot files (`ui_windows.SnapshotTree`),
@@ -923,9 +1180,9 @@ a "draw hs" checkbox and a "capture" button that opens (or raises) the transient
 - the filename (reset to a new suggestion when another overpass is selected - the `<event>` placeholder has to be
   replaced. Existing filenames are rejected)
 
-"capture" can be repeated while the window is open. It requires a selected Sentinel-2 overpass in the "completed" list
-that has tiles (i.e. a mosaic or a hotspot list), an area within the size limit and within the overpass swath (partial
-coverage has to be confirmed) - these checks are run when "capture" is clicked. Double clicking on a snapshot in the tree
+"capture" can be repeated while the window is open. It requires a selected Sentinel-2, Sentinel-3 or NOAA-20/21 overpass in the
+"completed" list that has tiles (Sentinel-2: a mosaic or a hotspot list, Sentinel-3: an OLCI mosaic, NOAA-20/21: a VIIRS mosaic), an area within the
+size limit of the respective source and within the overpass swath (partial coverage has to be confirmed) - these checks are run when "capture" is clicked. Double clicking on a snapshot in the tree
 opens an `AnnotationImageWindow` to add label rectangles and YAML attributes (template: `snapshot_template.yaml`),
 double clicking on a directory opens an `AttributesWindow` for its `_dir.yaml` (template: `dir_template.yaml`). Open windows are updated if another user
 changes the annotation, windows with unsaved changes show a notice and saving asks if the other changes should be

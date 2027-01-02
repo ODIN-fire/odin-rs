@@ -673,14 +673,18 @@ tab shows the browser "leave page" warning if any of these windows has unsaved c
 #### `ImageWindow`
 
 `new ImageWindow(title, id, closeAction, imgUri, caption, viewerWidth, viewerHeight, x, y, minScale, maxScale, scaleStep, opts)`
-shows an image in a resizable, scrollable window with an optional caption and a control row with a "scale" slider,
+shows an image in a resizable, scrollable window with a caption line and a control row with a "scale" slider,
 "fit" (scale to window size), "1x" (native image size), "reset" (initial scale and window size) and "⬇" (download
 image). Image windows are [spotlight windows](#window). The image is loaded asynchronously, i.e. the window is shown once the image is loaded. If `opts.showBelow` is
-another (open) image window the new window is placed below it.
+another (open) image window the new window is placed below it. The caption line shows the (optional) caption text
+followed by the size of the original image and - if only a part of it is visible - the visible area in pixels of the
+original image (e.g. `1454 x 814 px, view 300,200 - 1079,448 (779 x 248)`), which is updated when the image is zoomed,
+scrolled or the window is resized.
 
 - `setImage(newUri, newTitle, newCaption)` - replace the image (e.g. for image sequences) without changing window size,
   scale and scroll position (unless in "fit" mode). The new image is shown once it is loaded
-- `setCaption(caption)` - add, change or remove the caption
+- `setCaption(caption)` - set or remove (null) the caption text (e.g. a notice) in front of the size and view info
+- `viewRect()` - the visible area in pixels of the original image (`{x, y, width, height, isWhole}`)
 - `saveData()` - object passed to save actions (`{image}` plus the data of mixins, see below)
 
 Functionality is added by **mixins** (class expressions) that can be combined, e.g.
@@ -705,7 +709,37 @@ image loaded) and `windowClosed()` (release document listeners), which always ha
   settings window
 - `SaveableImg` - adds a "save" button that calls the (async) `opts.saveAction(saveData)`. Unless it returns (or
   resolves to) `false` the saved data becomes the new reference for `isModified()`. Since "save" does not close the
-  window it is followed by a "close" button, which asks for confirmation if there are unsaved changes
+  window it is followed by a "close" button, which asks for confirmation if there are unsaved changes. With
+  `opts.cutAction` there also is a "✂︎" (cut) button, a more specific save that stores the visible area of the image
+  (`viewRect()`, cuts of the whole image are rejected) as a new image. The user is prompted for a filename suffix of one
+  or more `__<group>` filename groups (`CUT_SUFFIX_RE`), initialized with `opts.nextCutSuffix()` (default a running
+  `__<n>` of the window). `cutAction({rect, suffix, data})` gets the area in pixels of the original image, the suffix
+  and the `saveData()` of the window (e.g. to transfer its annotation). Errors are shown to the user, errors with
+  `status` 409 (target exists) prompt for another suffix. The cut does not change the window.
+  `ui_windows.SnapshotTree` provides the cut action for snapshot windows if it has a `cutUrl` (see
+  `odin_server::SnapshotCutPayload`): the server stores the cut with the label rectangles that are at least 25% within
+  it (clipped and converted to relative coordinates of the cut) and the attributes, and the tree opens the new
+  snapshot in its own window
+- `EnhanceableImg` - adds an expandable (initially collapsed) "enhance" panel with sliders for display-only
+  `brightness`, `contrast`, `saturation` (factors, 1 is unchanged), `sharpness` (amount of a 3x3 sharpening kernel,
+  0 is unchanged) and `dehaze` (fraction of the estimated background haze that is removed, 0 is unchanged), plus a
+  "reset" button. Brightness, contrast, saturation and sharpness are a CSS filter on the displayed canvas, i.e. they
+  are computed by the browser without copies of the image data. Dehaze is computed on the pixels of the displayed
+  canvas (two RGBA copies of the canvas while it is set, about 35ms for the haze map and 2ms per slider change for a
+  870x490 canvas): a coarse scale dark channel prior (patches of 1/16 of the image size on a low resolution haze map,
+  refined with a guided filter) removes the large scale atmospheric (distance) haze, whereas smoke plumes that are
+  smaller than a patch are kept and get more contrast against their background. Large plumes are partially removed,
+  hence moderate values (about 0.5) work best for smoke. All enhancements are kept when the image is replaced or
+  re-scaled, and don't affect overlays, downloads, `saveData()` or `isModified()`. Opts are `enhancement` (initial
+  settings) and `enhancementChanged(settings)`, accessed with `getEnhancement()` / `setEnhancement(settings)` /
+  `isEnhanced()`.
+  With opts `imageEnhancements` (`[{name, label, info}]` server side enhancements such as super resolution models) and
+  `imageEnhanceAction(name)` (async, returns the url of the enhanced image) the panel starts with an "img" choice of
+  "original" and the enhancements. Selecting an enhancement requests it (with a progress message below the choice,
+  selecting the shown version again cancels it) and shows it with the same display size as the original (label
+  rectangles have relative coordinates). `saveData().image` stays the original, `setImage(..)` sets a new original.
+  `ui_windows.SnapshotTree` passes the enhancements of its service to the image windows it creates (`setEnhancements`
+  with the `enhancements` of the `snapshots` message, `enhanceUrl` option, see `odin_server::add_snapshot_super_res_route`)
 - `AttributedImg` - adds an expandable "attributes" panel with a `CodeInput` underneath the controls (opts `attributes`,
   `attributesTemplate` (default `"yaml-highlight"`), `attributesLang` (default `"YAML"`), `attributesHeight` (default
   `"8lh"`) and `attributesPlaceholder`, a grayed template that is turned into input with `Alt`+`Enter`). Accessed with
@@ -716,8 +750,8 @@ Concrete classes are:
 - `ViewPointImageWindow(.., scaleStep, trackAction)` - `TrackableImg`
 - `LabelImageWindow(title, id, closeAction, imgUri, caption, rects, saveAction, ..)` - `LabeledImg` + `SaveableImg`,
   `saveAction` is called with the rectangles
-- `AnnotationImageWindow(title, id, closeAction, imgUri, caption, opts, ..)` - all mixins (tracking, labels, save and
-  YAML attributes), `opts.saveAction` is called with `{image, rects, attributes}`. This is the window that is used for
+- `AnnotationImageWindow(title, id, closeAction, imgUri, caption, opts, ..)` - all mixins (tracking, labels, save,
+  enhancements and YAML attributes), `opts.saveAction` is called with `{image, rects, attributes}`. This is the window that is used for
   snapshot annotation
 
 #### `AttributesWindow`

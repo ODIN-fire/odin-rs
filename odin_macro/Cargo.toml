@@ -1,8 +1,9 @@
 [package]
 name = "odin_macro"
-version = "0.7.0"
-edition = "2024"
-license-file = "LICENSE.txt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "odin_macro"

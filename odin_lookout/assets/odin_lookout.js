@@ -863,6 +863,7 @@ function createImageWindow (ce, d, ann, closeAction, x, y, trackAction, saveActi
             attributesPlaceholder: attributesTemplate,
             attributesHeight: ca.attributesHeight,
             saveAction,
+            cutAction: (req) => showSnapshotWindow( d.image, req), // cuts of cached images are stored as dataset snapshots
             showBelow: below
         },
         config.imageWidth, config.imageHeight, x, y
@@ -922,6 +923,7 @@ var attributesTemplate = undefined; // placeholder text for attributes (loaded f
 var snapshotPaths = { root: "snapshot", maxDepth: 2, paths: [] }; // dataset paths of the server ("paths" message)
 var snapshotWindow = undefined; // the SnapshotWindow to copy annotated images to datasets
 var snapshotImage = undefined;  // the image (camera data `image` reference) the snapshot window refers to
+var snapshotCut = undefined;    // the cut request ({rect, suffix, data}, see ui_windows.SaveableImg) of snapshotImage
 loadAttributesTemplate();
 
 async function loadAttributesTemplate() {
@@ -1000,46 +1002,58 @@ async function saveAnnotation (ce, d, data) {
     showSnapshotWindow( d.image);
 }
 
-//--- snapshot window (copy annotated images to datasets)
+//--- snapshot window (copy annotated images or cuts of them to datasets)
 
-// open or raise the snapshot window for `image`. Without copying the annotation is only kept in the cache
-function showSnapshotWindow (image) {
+// open or raise the snapshot window for `image`. Without copying the annotation is only kept in the cache. If `cut` is
+// set (the cut request of an image window, see ui_windows.SaveableImg) only the cut area is stored (with the annotation
+// of the window at the time of the cut), the suggested filename is the image stem plus the cut suffix
+function showSnapshotWindow (image, cut=undefined) {
+    // title and action label differ between copy and cut windows (closing resets snapshotCut)
+    if (snapshotWindow && snapshotWindow.isOpen() && (!!snapshotCut !== !!cut)) snapshotWindow.close();
     snapshotImage = image;
-    let filename = imageStem( image);
+    snapshotCut = cut;
+    let filename = imageStem( image) + (cut ? cut.suffix : "");
 
     if (snapshotWindow && snapshotWindow.isOpen()) {
         snapshotWindow.setFilename( filename);
         snapshotWindow.raise();
     } else {
-        snapshotWindow = new wnd.SnapshotWindow( "Copy to Dataset", "lookout.snapshot", {
+        snapshotWindow = new wnd.SnapshotWindow( cut ? "Cut to Dataset" : "Copy to Dataset", "lookout.snapshot", {
             root: snapshotPaths.root,
             paths: snapshotPaths.paths,
             maxDepth: snapshotPaths.maxDepth,
             filename,
-            actionLabel: "copy",
+            actionLabel: cut ? "store cut" : "copy",
             action: copySnapshot,
             addPath: (path) => wnd.addSnapshotPath( MOD_PATH, snapshotPaths.root, path),
             removePath: (path) => snapshotTree.requestRemovePath( path),
             countFiles: (path) => snapshotTree.countFiles( path),
             validateFilename: (path, filename) => snapshotTree.hasFile( `${path}/${filename}`) ? "file exists" : null,
-            closeAction: () => { snapshotWindow = undefined; }
+            closeAction: () => { snapshotWindow = undefined; snapshotCut = undefined; }
         });
     }
 }
 
-// action of the snapshot window: copy the image with its annotation files. Existing snapshots are never replaced (other
-// users might have annotated them), the server rejects them with 409
+// action of the snapshot window: copy the image with its annotation files (or store the cut area of it with the
+// annotation of the cut request). Existing snapshots are never replaced (other users might have annotated them), the
+// server rejects them with 409. Stored cuts are opened in their own window
 async function copySnapshot (path, filename, w) {
     if (!snapshotImage) return;
-    w.setActionMsg( "copying..");
+    let c = snapshotCut;
+    let req = { image: snapshotImage, path, filename };
+    if (c) req.cut = { rect: c.rect, rects: c.data.rects, attributes: c.data.attributes };
+
+    w.setActionMsg( c ? "storing cut.." : "copying..");
     try {
-        let entry = await postJson( "./lookout-snapshot", { image: snapshotImage, path, filename });
-        console.log("copied annotated image to dataset: ", entry.file);
+        let entry = await postJson( "./lookout-snapshot", req);
+        console.log( c ? "stored cut in dataset: " : "copied annotated image to dataset: ", entry.file);
         snapshotTree.updateEntry( entry); // don't wait for the broadcast
         snapshotTree.selectFile(entry.file);
+        let r = ui.getWindowRect("lookout.snapshot");
         w.close();
+        if (c) snapshotTree.openImageWindow( entry, r ? r.left : undefined, r ? r.top : undefined);
     } catch (e) {
-        dialogs.alert( `failed to copy to dataset: ${e.message}`, "Copy to Dataset");
+        dialogs.alert( `failed to ${c ? "store cut" : "copy to dataset"}: ${e.message}`, c ? "Cut to Dataset" : "Copy to Dataset");
     } finally {
         w.clearActionMsg();
     }
@@ -1090,6 +1104,8 @@ function createSnapshotTree() {
         rows: config.snapshotRows || 8,
         annotationUrl: "./lookout-snapshot-annotation",
         removeUrl: "./lookout-snapshot-remove",
+        enhanceUrl: "./lookout-snapshot-enhance",
+        cutUrl: "./lookout-snapshot-cut",
         labelsSymbol: config.annotation.labelsSymbol,
         attributesSymbol: config.annotation.attributesSymbol,
         dirAttributesTemplate: config.annotation.dirAttributesTemplate,
@@ -1102,7 +1118,11 @@ function createSnapshotTree() {
                 attributes: wopts.attributes,
                 attributesPlaceholder: attributesTemplate,
                 attributesHeight: config.annotation.attributesHeight,
-                saveAction: wopts.saveAction
+                saveAction: wopts.saveAction,
+                imageEnhancements: wopts.imageEnhancements,
+                imageEnhanceAction: wopts.imageEnhanceAction,
+                cutAction: wopts.cutAction,
+                nextCutSuffix: wopts.nextCutSuffix
             },
             config.imageWidth, config.imageHeight, wopts.x, wopts.y
         )
@@ -1557,7 +1577,7 @@ function handleWsMessages(msgType, msg) {
         case "viewshed": handleViewshedMsg(msg); break;
         case "annotation": handleAnnotationMsg(msg); break;
         case "paths": handlePathsMsg(msg); break;
-        case "snapshots": snapshotTree.setEntries(msg.snapshots); break;
+        case "snapshots": snapshotTree.setEnhancements(msg.enhancements); snapshotTree.setEntries(msg.snapshots); break;
         case "snapshot": snapshotTree.updateEntry(msg); break;
         case "snapshotRemoved": snapshotTree.removeFile(msg.file); break;
         case "snapshotPathRemoved": snapshotTree.removePath(msg.path); break;

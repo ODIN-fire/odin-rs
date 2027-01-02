@@ -81,6 +81,10 @@ This step uses a build script of the resource crate to generate embedded resourc
  }
 ```
 
+This is the standard build script of resource crates, which is provided as `odin_build::build_resources()`, i.e. the
+`build.rs` of most resource crates is just `fn main () { odin_build::build_resources() }`. Build scripts have to be
+inside of the crate directory (otherwise the crate cannot be packaged).
+
 Note that using embedded resources requires the `embedded_resources` [feature](https://doc.rust-lang.org/cargo/reference/features.html) when building resource crates since it involves conditional compilation (more specifically feature-gated `import!(❬embedded-resource-fragment❭)` calls).
 
 ODIN stores all embedded resource data in compressed format. Depending on resource file type data might be minified before compression.

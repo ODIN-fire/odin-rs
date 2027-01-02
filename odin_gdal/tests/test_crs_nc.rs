@@ -45,8 +45,11 @@ fn test_crs_transform ()->Result<()> {
     Ok(())
 }
 
-/// create a netCDF file with a scaled 2-dim i16 variable `Band1` and a global `title` attribute
-fn create_nc_file (path: &Path) {
+/// create a (classic) netCDF file with a scaled 2-dim i16 variable `Band1` and a global `title` attribute
+fn create_nc_file (path: &Path) { create_nc_file_with( path, &[]) }
+
+/// create a netCDF file with the given netCDF driver creation options (e.g. `FORMAT=NC4` for a HDF5 based file)
+fn create_nc_file_with (path: &Path, opts: &[&str]) {
     let mem = DriverManager::get_driver_by_name("MEM").unwrap();
     let mut ds = mem.create_with_band_type::<i16,_>( "", 4, 3, 1).unwrap();
     ds.set_geo_transform( &[0.0, 1.0, 0.0, 3.0, 0.0, -1.0]).unwrap();
@@ -58,7 +61,7 @@ fn create_nc_file (path: &Path) {
     band.write( (0,0), (4,3), &mut Buffer::new( (4,3), values)).unwrap();
 
     let nc = DriverManager::get_driver_by_name("netCDF").unwrap();
-    ds.create_copy( &nc, path, &RasterCreationOptions::new()).unwrap();
+    ds.create_copy( &nc, path, &RasterCreationOptions::from_iter( opts.iter().copied())).unwrap();
 }
 
 fn check_nc (nc: &NcFile)->Result<()> {
@@ -97,5 +100,31 @@ fn test_nc_file ()->Result<()> {
         check_nc( &nc2)?;
     }
     assert!( NcFile::from_bytes( "garbage.nc", vec![1,2,3]).is_err());
+    Ok(())
+}
+
+/// concurrent reads of the same netCDF-4 data through the GDAL netCDF driver (`.nc` names) and the GDAL HDF5 driver
+/// (`.h5` names, as for JPSS VIIRS SDRs). Both end up in libhdf5, which is usually not built thread-safe. Without the
+/// odin_gdal HDF5 lock this crashed (SIGSEGV in `H5I__register`)
+#[test]
+fn test_concurrent_nc_hdf5 ()->Result<()> {
+    let tmp = TestDir::new( "nc_hdf5_concurrent");
+    let path = tmp.join( "test4.nc");
+    create_nc_file_with( &path, &["FORMAT=NC4"]);
+    let data = std::sync::Arc::new( std::fs::read( &path)?);
+
+    let threads: Vec<_> = (0..8).map( |i| {
+        let data = data.clone();
+        std::thread::spawn( move || {
+            let name = if i % 2 == 0 { "test4.nc" } else { "test4.h5" };
+            for _ in 0..50 {
+                let nc = NcFile::from_bytes( name, data.as_ref().clone()).expect( name);
+                let v: Vec<i16> = nc.read_var( "Band1").expect( name);
+                assert_eq!( v.len(), 12, "{name}");
+                let _ = nc.attribute_string( "title");
+            }
+        })
+    }).collect();
+    for t in threads { assert!( t.join().is_ok()) }
     Ok(())
 }

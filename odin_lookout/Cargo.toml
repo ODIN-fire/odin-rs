@@ -1,9 +1,11 @@
 [package]
 name = "odin_lookout"
-version = "0.7.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
-build = "../build_resources.rs"
+build = "build.rs"
 
 [dependencies]
 # our ODIN crates
@@ -41,10 +43,12 @@ lazy_static = { workspace = true }
 odin_build = { workspace = true }
 
 [features]
-default = ["ocr"]
+default = ["ocr", "onnx"]
 embedded_resources = []
 ## text recognition of image overlays (overlay::read_image_overlay). Requires the models in $ODIN_ROOT/data/odin_image/ocr
 ocr = ["odin_image/ocr"]
+## run ONNX super resolution models of snapshots in-process (see odin_image::super_res)
+onnx = ["odin_image/onnx"]
 
 [[bin]]
 name = "normalize_files"

@@ -14,7 +14,7 @@
  */
 
 use std::path::Path;
-use odin_common::{fs::{is_canonical_rel_path, sanitize_filename}, label::{annotation_paths, annotation_status, parse_yolo_labels, store_annotation, yolo_labels, LabelRect}};
+use odin_common::{fs::{is_canonical_rel_path, sanitize_filename}, label::{annotation_paths, annotation_status, cut_label_rects, parse_yolo_labels, store_annotation, yolo_labels, ImageRect, LabelRect}};
 
 #[test]
 fn test_sanitize_filename () {
@@ -78,4 +78,38 @@ async fn test_store_annotation () {
     assert!( store_annotation( &img, None, Some(&too_long)).await.is_err());
 
     std::fs::remove_dir_all( &dir).unwrap();
+}
+
+#[test]
+fn test_image_rect () {
+    let r = ImageRect { x: 80, y: 50, width: 40, height: 100 };
+    assert_eq!( r.clipped( 100, 100), Some( ImageRect { x: 80, y: 50, width: 20, height: 50 }));
+    assert_eq!( ImageRect { x: 100, y: 0, width: 10, height: 10 }.clipped( 100, 100), None);
+    assert!( ImageRect { x: 0, y: 0, width: 100, height: 100 }.is_whole( 100, 100));
+    assert!( !r.is_whole( 100, 100));
+}
+
+#[test]
+fn test_cut_label_rects () {
+    let lr = |x0, y0, x1, y1, cls| LabelRect { x0, y0, x1, y1, cls };
+    let rects = vec![
+        lr( 0.30, 0.30, 0.40, 0.40, 1), // inside
+        lr( 0.70, 0.40, 0.50, 0.60, 2), // half inside (x1 < x0)
+        lr( 0.10, 0.10, 0.20, 0.20, 3), // outside
+        lr( 0.58, 0.20, 0.68, 0.30, 4), // 20% inside
+    ];
+    let cut = ImageRect { x: 200, y: 100, width: 400, height: 400 }; // [0.2,0.1]..[0.6,0.5] of 1000x1000
+    let res = cut_label_rects( &rects, 1000, 1000, &cut, 0.25);
+    println!("{res:?}");
+    assert_eq!( res.len(), 2);
+
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let r = &res[0];
+    assert_eq!( r.cls, 1);
+    assert!( near( r.x0, 0.25) && near( r.y0, 0.5) && near( r.x1, 0.5) && near( r.y1, 0.75));
+    let r = &res[1];
+    assert_eq!( r.cls, 2);
+    assert!( near( r.x0, 0.75) && near( r.y0, 0.75) && near( r.x1, 1.0) && near( r.y1, 1.0)); // clipped and normalized
+
+    assert!( cut_label_rects( &rects, 0, 1000, &cut, 0.25).is_empty());
 }

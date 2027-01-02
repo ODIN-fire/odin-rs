@@ -13,9 +13,8 @@
  */
 
 #![allow(unused)]
+#![doc = include_str!("../doc/odin_image.md")]
 
-/// classic image processing module of ODIN
-/// this mostly wraps and extends the external 'image' crate (and related)
 
 use std::{fs::File, io::{Read, Write}, ops::{Deref,Add, Div, Mul, Sub}, path::{Path,PathBuf}};
 use flate2::{write::{GzEncoder,DeflateEncoder}, Compression};
@@ -53,6 +52,8 @@ mod tile_data;
 pub use tile_data::TileData;
 
 pub mod smoke;
+
+pub mod super_res;
 
 #[cfg(feature = "ocr")]
 pub mod ocr;
@@ -1509,4 +1510,50 @@ pub fn overlay_imgs<P> (in_fnames: &[&P], out_fname: &P)->Result<()> where P: As
 
 
 
+}
+
+//--- cuts (sub-images) of image files
+
+/// JPEG quality of stored cuts (if the caller has no configured quality)
+pub const CUT_JPEG_QUALITY: u8 = 95;
+
+/// the result of [`cut_image_file`]: the size of the source image and the (clipped) area that was stored
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct ImageCut {
+    pub src_width: u32,
+    pub src_height: u32,
+    pub rect: odin_common::label::ImageRect,
+}
+
+/// store the area `rect` (pixels, clipped to the image) of image file `src` as new image file `dst`. The format of
+/// `dst` is determined by its extension (JPEG with `jpeg_quality`, other formats are lossless). Cuts of the whole image
+/// or empty cuts are rejected. `dst` is created exclusively, i.e. this fails with an [`std::io::ErrorKind::AlreadyExists`]
+/// IO error if it exists. The image is encoded before `dst` is created so that `dst` is not left incomplete if encoding
+/// fails. This is blocking
+pub fn cut_image_file (src: &Path, dst: &Path, rect: &odin_common::label::ImageRect, jpeg_quality: u8)->Result<ImageCut> {
+    let img = image::open( src)?;
+    let (src_width, src_height) = img.dimensions();
+    let rect = rect.clipped( src_width, src_height)
+        .ok_or_else( || OdinImageError::InvalidRegion( format!("cut {rect:?} is outside of {src_width}x{src_height} image")))?;
+    if rect.is_whole( src_width, src_height) {
+        return Err( OdinImageError::InvalidRegion( "cut is the whole image".into()))
+    }
+
+    let sub = img.crop_imm( rect.x, rect.y, rect.width, rect.height);
+    let format = image::ImageFormat::from_path( dst)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    if format == image::ImageFormat::Jpeg {
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality( &mut bytes, jpeg_quality.clamp(1,100));
+        DynamicImage::ImageRgb8( sub.to_rgb8()).write_with_encoder( enc)?;
+    } else {
+        sub.write_to( &mut std::io::Cursor::new( &mut bytes), format)?;
+    }
+
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open( dst)?;
+    if let Err(e) = file.write_all( &bytes).and_then( |_| file.sync_all()) {
+        drop( file);
+        let _ = std::fs::remove_file( dst);
+        return Err( e.into())
+    }
+    Ok( ImageCut { src_width, src_height, rect })
 }

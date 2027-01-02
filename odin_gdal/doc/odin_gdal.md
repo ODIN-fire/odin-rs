@@ -11,16 +11,37 @@ dependency graph) through a infrequently updated interface crate is problematic.
 ### process wide GDAL settings
 
 `odin_gdal` applies its `GdalConfig` (`configs/gdal.ron`) when the crate is loaded (before `main`, i.e. before GDAL
-allocates its block cache). Currently this is the max size of the GDAL raster block cache (`GDAL_CACHEMAX`):
+allocates its block cache). Currently these are the max size of the GDAL raster block cache (`GDAL_CACHEMAX`), the
+default number of internal GDAL threads (`GDAL_NUM_THREADS`) and the number of JPEG2000 decoder threads
+(`OPJ_NUM_THREADS`):
 
 ```ron
-GdalConfig( cache_max: Some(Mb(256)) ) // or Some(Percent(<% of RAM>)), None for the GDAL default (5% of RAM)
+GdalConfig(
+    cache_max: Some(Mb(256)),  // or Some(Percent(<% of RAM>)), None for the GDAL default (5% of RAM)
+    num_threads: Some(1),      // default (also without gdal.ron), None for the GDAL default (all CPUs for some drivers)
+    jp2_decode_threads: Some(4), // default (also without gdal.ron), None to use num_threads
+)
 ```
 
 The cache holds blocks of all open datasets, e.g. tiles of WMS layers and of written GeoTIFFs until they are closed. The
 GDAL default can be very large on servers, which causes memory spikes when large rasters are written (e.g. 1.43GB instead
 of 1.07GB peak memory for an `odin_goesr` 500m GeoColor mosaic). An explicit `GDAL_CACHEMAX` environment variable takes
 precedence over the config value. Invalid configs are reported on the console.
+
+`num_threads` only applies to operations that don't set their thread count explicitly. ODIN functions that benefit from
+threads set them (e.g. COG and overview creation, warps), i.e. the main effect is that JPEG2000 decoding (Sentinel-2 L1C
+tiles) is single threaded. The GDAL JPEG2000 driver decodes the blocks of a read in parallel threads by default, which is
+not safe while other threads of the process write rasters (the driver flushes the dirty blocks of all open datasets
+before it starts its threads, which its source calls "a workaround to a design defect of the block cache"). Servers
+that concurrently import Sentinel-2 tiles and write other rasters crashed with SIGSEGV in
+`GDALRasterBand::UnreferenceBlock`. An explicit `GDAL_NUM_THREADS` environment variable takes precedence.
+
+Single threaded GDAL reads would make JPEG2000 decoding very slow (12.2s instead of 1.6s for a 10980x10980 Sentinel-2
+`TCI.jp2` tile). `jp2_decode_threads` therefore sets the number of threads the OpenJPEG codec uses internally to decode
+an image or block. These threads don't touch the GDAL block cache, i.e. they are safe. GDAL leaves the codec thread count
+to OpenJPEG only if the `OPJ_NUM_THREADS` environment variable is set, which `odin_gdal` does at load time (an explicit
+`OPJ_NUM_THREADS` environment variable takes precedence). With 4 threads a tile decodes in 4.0s, with 8 threads in 2.3s.
+The value should take the number of concurrent JPEG2000 reads into account (e.g. `max_jobs` of Sentinel-2 mosaics).
 
 
 ### WMS Server
@@ -57,6 +78,36 @@ GetFeatureInfo responses are GeoJSON FeatureCollections with one Point feature p
 from the original datasets, i.e. they do not depend on any rendering parameters.
 
 The pixel buffer colorization functions are in the `cmap` module.
+
+### True Color Imagery
+
+The `truecolor` module has the sensor independent functions to render true color images from top of atmosphere (TOA)
+reflectances of passive optical instruments. It is shared by geostationary (`odin_goesr` GeoColor) and polar orbiting
+sensors (`odin_orbital` Sentinel-3 OLCI and JPSS VIIRS mosaics), so that all of them use the same corrections and
+color scaling:
+
+- geometry: `SunPosition` (NOAA/Spencer series), `sat_enu` (direction to a satellite at a given ECEF position),
+  `enu_from_zenith_azimuth` (for products that provide per pixel angles) and `cos_scatter`
+- corrections: `rayleigh_correct` (single scattering path reflectance with two-stream transmittances and spherical albedo,
+  `rayleigh_optical_depth` from Hansen & Travis 1974) and an ozone absorption correction (`ozone_optical_depth` from
+  tabulated Chappuis band cross sections and a configured total column ozone, 300DU by default). Without ozone correction
+  green channels are noticeably too dark at low sun (magenta cast)
+- display values: `log_scale` (GeoColor scaling, Miller et al. 2020) and `true_color_value` (ozone and Rayleigh corrected,
+  log scaled channel value), configured with `TrueColorConfig { rayleigh, max_sza_deg, ozone_du }`. Operations that combine
+  channels before display scaling use `corrected_reflectance` (the value before `log_scale`)
+- ratio sharpening: `sharpen_ratio(rho_hi, rho_lo)` is the factor for low resolution channels that gives them the spatial
+  detail of a high resolution channel of about the same wavelength (e.g. VIIRS green/blue M bands with I1/M5)
+- swath resampling: `resample_swath` maps a swath (sensor geometry) RGBA image with per pixel `Swath` geolocation onto a
+  north-up grid (`RgbaTarget`, e.g. `RgbaTarget::aligned_lat_lon(..)` with cell edges aligned to the resolution so that
+  tiles can be combined without resampling). Each quad of valid neighbor pixels is split into two triangles that are
+  rasterized with barycentric color interpolation, i.e. this works for any ratio of swath and target pixel size.
+  `Swath::rows_per_scan` prevents interpolation between scans of whisk broom scanners (VIIRS/MODIS bow tie effect). To
+  avoid gaps between scans that don't overlap (near nadir) the first and last row of each scan are extended outwards by
+  3/4 of a row (with the color of the edge row, scan interiors win where they overlap),
+  `Swath::clip_antimeridian()` keeps the hemisphere with most pixels of swaths that cross the antimeridian
+- output: `write_rgba_strips` renders and writes large tiled RGBA GeoTIFFs with overviews in strips of 512 rows (rows are
+  rendered in parallel, interleaved RGBA strips are written with a single call to avoid recompression losses of WEBP
+  tiles), `write_rgba_image` writes a complete RGBA buffer
 
 ### Building GDAL from Source
 
@@ -187,7 +238,12 @@ The raster value API currently consists of:
 - `CrsTransform` - point and bounds transformation between two `Crs`s (always in x=east/lon, y=north/lat order)
 - `NcFile` - netCDF/HDF5 reader for files (`open(path)`) or in-memory data (`from_bytes(name,data)`, e.g. downloaded
   from S3). It provides global and variable attributes, variable shapes, raw values (`read_var::<T>`) and physical
-  values with CF `scale_factor`/`add_offset` applied (`read_var_scaled`). It also applies the temporary HDF5 silencing workaround
+  values with CF `scale_factor`/`add_offset` applied (`read_var_scaled`). Variables in nested (HDF5) groups are
+  referenced by their group path, e.g. `/All_Data/VIIRS-I1-SDR_All/Reflectance`. All `NcFile` operations (and those of
+  `RasterReader::open_nc_var` readers) hold a process wide HDF5 lock - native HDF5 packages are usually not thread-safe
+  (homebrew HDF5 2.3.1 is not), and the GDAL netCDF and HDF5 drivers don't share a lock, i.e. concurrent netCDF-4 and
+  HDF5 reads (e.g. OLCI and VIIRS imports) would otherwise crash in libhdf5. NetCDF/HDF5 data must not be opened through
+  other `odin_gdal` functions. It also applies the temporary HDF5 silencing workaround
   (`silence_hdf5_current_thread()`, for bogus HDF5-DIAG messages of in-memory reads), i.e. clients don't have to
 - `OdinGdalError` - errors of the GDAL backend are reported as text (`OdinGdalError::Gdal`), i.e. the error type does
   not contain `gdal` crate types

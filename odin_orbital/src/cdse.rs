@@ -218,8 +218,19 @@ impl CdseClient {
     /// get the contents of a single file within a product (e.g. "FRP_MWIR1km_standard.nc"). Returns `None` if the
     /// product does not contain such a file
     pub async fn get_product_file (&self, product: &CdseProduct, file: &str)->Result<Option<Vec<u8>>> {
-        let url = format!("{}({})/Nodes({})/Nodes({})/$value", self.config.download_url, product.id, product.name, file);
-        self.get_authorized( &url).await
+        self.get_node_file( &self.product_node_url( product), file).await
+    }
+
+    /// the URL of the root node (the SAFE directory) of a product, which can be used as a (string) product reference
+    /// for [`get_node_file`](Self::get_node_file)
+    pub fn product_node_url (&self, product: &CdseProduct)->String {
+        format!("{}({})/Nodes({})", self.config.download_url, product.id, product.name)
+    }
+
+    /// get the contents of a file within a product node (see [`product_node_url`](Self::product_node_url)). Returns
+    /// `None` if there is no such file
+    pub async fn get_node_file (&self, node_url: &str, file: &str)->Result<Option<Vec<u8>>> {
+        self.get_authorized( &format!("{node_url}/Nodes({file})/$value")).await
     }
 
     /// get the whole (zipped) product

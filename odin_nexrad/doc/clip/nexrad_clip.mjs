@@ -18,7 +18,7 @@
 //
 //   node nexrad_clip.mjs [--scenario <file.mjs>] [--url <page-url>] [--out <file.mp4>] [--web <file.mp4>] [--port <cdp-port>] [--skip-prep]
 //
-// Location/weather specific values and all captions are in the scenario file (default: norcal_storm.mjs).
+// Location/weather specific values and all captions are in the scenario file (default: sacramento_storm.mjs).
 // All dependencies on the odin_nexrad.js user interface are in the "UI bindings" section below.
 //
 // script:
@@ -26,7 +26,8 @@
 //       all stations have data and mosaics, then hide it again, uncheck overview, collapse all panels but
 //       "subscribed stations" and close the window
 //   (2) title card
-//   (3) open the window, show the layer and the composite tab, wait for an update, toggle overview, release all
+//   (3) dim the map (scenario dimSteps), open the window, show the layer and the composite tab, wait for an update,
+//       toggle overview, release all
 //   (4) subscribe the scenario region with "subscribe all", zoom into the scenario view and wait for an update
 //   (5) pick the storm area, compute a volume, turn off the station layers, zoom/tilt to the volume and orbit it,
 //       hide it and show/zoom to a stored volume (west face)
@@ -47,6 +48,7 @@ const PANEL = { stations: "subscribed stations", volume: "volume", catalog: "ava
 const BUTTON = { release: "release all", subscribeAll: "subscribe all", compute: "compute", pick: "pick" };
 const TAB_COMPOSITE = "composite";
 const NO_REGION = "-";
+const DIM_KEY = ["BracketLeft", "["];  // alt+'[' decreases the brightness of the globe imagery (odin_cesium)
 const STATION_LATEST_COL = 7;         // "latest" column of the subscribed stations list
 const VOLUME_NAME_COL = 1;            // "name" column of the volume list (newest first)
 const LIST_SPOT = { x: 240, y: 900 }; // cursor position while scrolling the volume list
@@ -61,7 +63,7 @@ const isVolumeShown = (name) => `__odin.isRowChecked(${volumeRow(name)})`; // co
 /* #endregion UI bindings */
 
 await runClip({
-    scenario: new URL("./norcal_storm.mjs", import.meta.url).pathname,
+    scenario: new URL("./sacramento_storm.mjs", import.meta.url).pathname,
     out: "odin_nexrad.mp4",
     ready: `!!document.getElementById("${ID.region}")`,
 
@@ -108,6 +110,13 @@ await runClip({
         c.log("step 3");
         await c.showCursor();
         await c.caption("intro");
+        if (S.dimSteps > 0) {
+            await sleep(2500);
+            await c.caption("dim", 3000);
+            await c.toMap();
+            for (let i = 0; i < S.dimSteps; i++) { await c.page.key(DIM_KEY[0], DIM_KEY[1], 1); await sleep(400); }
+            await sleep(1500);
+        }
         await c.openWindow(ICON);
         await sleep(1500);
         await c.caption("subscribed", 3500);

@@ -1,8 +1,10 @@
 [package]
 name = "odin_adsb"
-version = "0.7.0"
-edition = "2024"
-build = "../build_resources.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
 
 
 [dependencies]

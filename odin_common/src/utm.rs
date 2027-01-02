@@ -56,6 +56,16 @@ impl UtmZone {
     pub fn utm_band_id (&self)->&'static str {
         if self.is_north() { "N" } else { "S" }
     }
+
+    /// the zone of a WGS84 UTM EPSG code (326xx north, 327xx south), None for other codes. Since EPSG codes only
+    /// distinguish between north and south the band is set to 'N' or 'M' (the MGRS bands next to the equator)
+    pub fn from_epsg (epsg: u32)->Option<UtmZone> {
+        match epsg {
+            32601..=32660 => Some( UtmZone { zone: epsg - 32600, band: 'N' }),
+            32701..=32760 => Some( UtmZone { zone: epsg - 32700, band: 'M' }),
+            _ => None
+        }
+    }
 }
 
 impl std::fmt::Display for UtmZone {

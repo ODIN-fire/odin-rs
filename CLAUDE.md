@@ -43,6 +43,18 @@ without exposing `gdal` types in its public signatures. This keeps the GDAL 3.12
 lets us replace the GDAL backend later (e.g. with a pure Rust crate). Within `odin_gdal`, version dependent GDAL
 constants (e.g. `GDT_Byte`/`GDT_UInt8`) must not be used directly.
 
+### semantic types
+
+Use Rust's "zero cost abstraction" principle to enforce semantic consistency with the type system wherever
+possible/appropriate (see "semantic types" in `odin_book/src/conventions.md`). Exported types and functions (public
+fields, parameters, return values, config fields) use `odin_common` geo types (`GeoPoint`, `GeoRect`, `BoundingBox`,
+`Latitude`, `Longitude`), `uom` quantities (`Length`, ..) and `chrono`/`std::time::Duration` instead of
+non-descriptive built-in types such as `f64` or `[f64;4]`. Built-in types are OK for module internal code, and where the
+abstraction would imply significant runtime overhead (e.g. per-pixel raster functions, copying of large aggregates) or
+does not fit the semantics (e.g. raster grid coordinates/geo transforms in arbitrary CRS units). Keep existing
+serialized formats with serde adapters (e.g. `odin_common::geo::wsen_degrees`, `odin_common::uom::ser_length_as_meters`)
+and check untrusted input when it is parsed.
+
 ### general
 
 - External dependencies (crates) fall into three tiers (see also `odin_book/src/design_principles.md`):
@@ -77,7 +89,10 @@ constants (e.g. `GDT_Byte`/`GDT_UInt8`) must not be used directly.
   with an entry in `odin_book/src/SUMMARY.md` (see e.g. odin_goesr), i.e. it becomes part of the odin_book.
   Exception: utility crates that hold unrelated shared modules (odin_common, odin_image, odin_job, odin_macro,
   odin_onnx) are documented with rustdoc comments. They only get `doc/*.md` files once stabilized, mainly as rustdoc
-  source and not primarily as odin_book chapters.
+  source (`#![doc = include_str!("../doc/<crate>.md")]`) and not primarily as odin_book chapters - unless the docs of
+  other crates explicitly refer to them (e.g. for configuration or data directory structure, such as odin_image for
+  the super resolution models of odin_lookout and odin_orbital). Such referenced utility crates have to be in the book
+  as well, and the referring docs link to their chapter.
 - Update the crate doc and the relevant odin_book chapter when changing behavior or UI.
 - Don't commit unless asked. Assess and propose before large changes.
 
@@ -104,3 +119,6 @@ Cesium Ion). Never print, log, echo or quote their values, and never commit them
   netCDF file. These are not read or S3 download failures. Read netCDF data with `odin_gdal::NcFile`, which calls
   `odin_gdal::silence_hdf5_current_thread()` before opening (temporary workaround, see the "GDAL NetCDF-HDF5
   silencing" region in `odin_gdal/src/lib.rs`).
+- Native HDF5 packages are not thread-safe (homebrew HDF5 2.3.1), and concurrent netCDF-4/HDF5 reads crash in libhdf5.
+  Open netCDF and HDF5 data only through `odin_gdal::NcFile` or `RasterReader::open_nc_var`, which hold a process wide
+  HDF5 lock.

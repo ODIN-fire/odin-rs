@@ -1,9 +1,13 @@
 [package]
 name = "odin_orbital"
-version = "0.7.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# the Sentinel-2 tiling grid (input of create_s2_kdt, ~10MB) exceeds the crates.io package size limit
+exclude = ["resources/s2a-tiles.kmz"]
 
-build = "../build_resources.rs"
+build = "build.rs"
 
 
 [dependencies]
@@ -19,6 +23,7 @@ odin_macro = { workspace = true }
 odin_share = { workspace = true }
 odin_dem = { workspace = true }
 odin_gdal = { workspace = true }
+odin_image = { workspace = true }
 
 axum = { workspace = true }
 serde = { workspace = true }
@@ -52,4 +57,7 @@ kml = "0.14"
 odin_build = { workspace = true }
 
 [features]
+default = ["onnx"]
 embedded_resources = []
+## run ONNX super resolution models of snapshots in-process (see odin_image::super_res)
+onnx = ["odin_image/onnx"]

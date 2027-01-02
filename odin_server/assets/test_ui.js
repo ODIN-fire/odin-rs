@@ -347,7 +347,7 @@ function toggleAnnotationWindow(event) {
                     console.log("saved annotation: ", JSON.stringify(data));
                 }
             },
-            800, 750, event.clientX + 30, event.clientY + 30
+            820, 750, event.clientX + 30, event.clientY + 30
         );
     }
 }

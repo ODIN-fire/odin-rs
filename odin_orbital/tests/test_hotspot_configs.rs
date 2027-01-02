@@ -37,7 +37,7 @@ fn test_firms_dem() {
 
 #[test]
 fn test_sentinel2_dem() {
-    let src = config_src( "sentinel2_hotspots.ron");
+    let src = config_src( "sentinel-2_hotspots.ron");
     let config: Sentinel2HotspotConfig = ron::from_str( &src).unwrap();
     assert!( config.dem.is_none());
 
@@ -55,7 +55,7 @@ fn test_bbox() {
     assert!( config.bbox.is_none());
 
     // the commented S2 bbox example has to be valid and use the same type
-    let src = config_src( "sentinel2_hotspots.ron");
+    let src = config_src( "sentinel-2_hotspots.ron");
     let line = src.lines().find( |l| l.trim_start().starts_with( "bbox:")).unwrap();
     let example = line.split( "// e.g. ").nth(1).unwrap();
     let config: Sentinel2HotspotConfig = ron::from_str( &src.replace( line, &format!("    bbox: {example},"))).unwrap();

@@ -18,6 +18,7 @@
 //! Data Space (CDSE), with their availability latency, and to retrieve and show their fire pixels. Requires CDSE
 //! credentials in `cdse.ron`
 
+use odin_common::geo::GeoRect;
 use std::{path::PathBuf, time::Instant};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -37,7 +38,7 @@ define_cli! { ARGS [about="list and retrieve Sentinel-3 SLSTR NRT FRP granules (
     bbox: Option<String> [help="area 'west,south,east,north' (degrees), default is the bbox of the region config", long, allow_hyphen_values=true],
     region: String [help="filename of region config", short, long, default_value="conus.ron"],
     list: bool [help="only list granules (no download)", short, long],
-    all: bool [help="show all fire pixels (default: only those passing the sentinel3_hotspots.ron filters)", short, long],
+    all: bool [help="show all fire pixels (default: only those passing the sentinel-3_hotspots.ron filters)", short, long],
     output_dir: Option<PathBuf> [help="store retrieved netCDF files in this directory", short, long]
 }
 
@@ -52,11 +53,11 @@ async fn main()->Result<()> {
     let end = match &ARGS.end { Some(s) => parse_dt( s)?, None => Utc::now() };
     let start = match &ARGS.start { Some(s) => parse_dt( s)?, None => end - TimeDelta::seconds( (ARGS.hours * 3600.0) as i64) };
     let bbox = match &ARGS.bbox {
-        Some(s) => parse_bbox( s)?,
+        Some(s) => parse_bbox( s)?.to_wsen_degrees(),
         None => load_region_config( &ARGS.region)?.bounds().to_wsen_degrees()
     };
 
-    let config: Sentinel3HotspotConfig = load_config( "sentinel3_hotspots.ron")?;
+    let config: Sentinel3HotspotConfig = load_config( "sentinel-3_hotspots.ron")?;
     let excluded_mask = config.excluded_class_mask()?;
     let cdse = CdseClient::new( load_config::<CdseConfig>( "cdse.ron")?)?;
 
@@ -118,9 +119,4 @@ fn parse_dt (s: &str)->Result<DateTime<Utc>> {
     Ok( DateTime::parse_from_rfc3339( s).map_err( |e| anyhow!("invalid date '{s}': {e}"))?.with_timezone( &Utc))
 }
 
-fn parse_bbox (s: &str)->Result<[f64;4]> {
-    let vs: Vec<f64> = s.split(',').map( |v| v.trim().parse::<f64>()).collect::<std::result::Result<_,_>>()
-        .map_err( |e| anyhow!("invalid bbox '{s}': {e}"))?;
-    if vs.len() != 4 || vs[0] >= vs[2] || vs[1] >= vs[3] { return Err( anyhow!("invalid bbox '{s}' (expected west,south,east,north)")) }
-    Ok( [vs[0], vs[1], vs[2], vs[3]])
-}
+fn parse_bbox (s: &str)->Result<GeoRect> { GeoRect::parse_wsen_degrees( s).map_err( |e| anyhow!(e)) }

@@ -1,7 +1,9 @@
 [package]
 name = "odin_image"
-version = "0.7.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 odin_build = { workspace = true }
@@ -20,6 +22,7 @@ image = { workspace = true }
 bit-set = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ron = { workspace = true }
 imageproc = { workspace = true }
 
 image-compare = { workspace = true }
@@ -28,11 +31,16 @@ ab_glyph = { version = "0.2.32" }
 linreg = { workspace = true }
 tiff = { workspace = true }
 
+# optional in-process ONNX inference (super_res module)
+odin_onnx = { workspace = true, optional = true }
+
 # optional OCR support (text recognition with PP-OCR models and MNN inference)
 ocr-rs = { version = "2.4.1", optional = true }
 
 
 [features]
+## run ONNX super resolution models in-process (see super_res module). Without it only external programs are supported
+onnx = ["dep:odin_onnx"]
 ## text recognition (see ocr module). Requires the models in $ODIN_ROOT/data/odin_image/ocr
 ocr = ["dep:ocr-rs"]
 ## use Metal GPU acceleration for OCR inference (macOS)
@@ -118,6 +126,10 @@ required-features = ["binaries"]
 
 [[bin]]
 name = "set_mask"
+required-features = ["binaries"]
+
+[[bin]]
+name = "super_res"
 required-features = ["binaries"]
 
 [[bin]]

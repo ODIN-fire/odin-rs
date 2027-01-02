@@ -23,6 +23,7 @@ use anyhow::{Result, anyhow};
 use clap::Parser;
 
 use odin_goesr::{load_config, geo_clr::*};
+use odin_gdal::truecolor::STRIP_ROWS;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "render GOES-R GeoColor images from ABI CMIP/MCMIP products")]

@@ -503,7 +503,7 @@ impl<'a> U8Readable<'a, &'a str> for &'a str {
             }
 
             if b == b'"' {
-                unsafe { return Some((str::from_utf8_unchecked(&buf[i0..i]), i-i0)) }
+                return str::from_utf8( &buf[i0..i]).ok().map( |s| (s, i-i0))
             }
 
             i += 1;
@@ -614,10 +614,7 @@ impl<'a> U8Readable<'a, CsvStr<'a>> for CsvStr<'a> {
         loop {
             if i >= buf.len() {
                 if i>i0 {
-                    unsafe {
-                        let s = str::from_utf8_unchecked(&buf[i0..i]);
-                        return Some( (CsvStr::<'a>(s), i-i0) )
-                    }
+                    return str::from_utf8( &buf[i0..i]).ok().map( |s| (CsvStr::<'a>(s), i-i0))
                 } else {
                     return None
                 }
@@ -636,10 +633,7 @@ impl<'a> U8Readable<'a, CsvStr<'a>> for CsvStr<'a> {
             }
 
             if b == sep || b == b'\n' || i == buf.len()-1 {
-                unsafe {
-                    let s = str::from_utf8_unchecked(&buf[i0..i]);
-                    return Some( (CsvStr::<'a>(s), i-i0) )
-                }
+                return str::from_utf8( &buf[i0..i]).ok().map( |s| (CsvStr::<'a>(s), i-i0))
             }
 
             i += 1;

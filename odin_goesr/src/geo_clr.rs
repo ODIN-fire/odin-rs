@@ -42,7 +42,10 @@ use tokio::task::{AbortHandle, JoinHandle};
 use odin_actor::prelude::*;
 use odin_actor::{error, warn, info, debug};
 use odin_common::{datetime::deserialize_duration, fname::{FilenameBuilder, FilenameParser}, s3::{S3Client, S3Object, create_s3_client, download_s3_object, list_s3_objects}};
-use odin_gdal::{ColorInterp, Compression, Crs, GeoGrid, RasterReader, RasterWriter, Resampling, WriteOptions, wms_srv::WmsConfig};
+use odin_gdal::{Crs, RasterReader, wms_srv::WmsConfig, truecolor::{
+    EQ_RADIUS, RenderTiming, RgbaTarget, RgbaWriteOptions, SunPosition, log_scale, norm, rayleigh_correct, rayleigh_optical_depth,
+    sat_enu, to_u8, write_rgba_strips
+}};
 
 use crate::{Result, misc_error, parse_goesr_dtg, geo::GoesrProjection};
 
@@ -383,9 +386,6 @@ impl BandGrid {
     }
 }
 
-const EQ_RADIUS: f64 = 6378137.0;
-const POL_RADIUS: f64 = 6356752.31414;
-
 /// read a CMI variable of a CMIP or MCMIP file (opened without GDAL warnings about the fixed grid axis units)
 fn read_band (path: &Path, var: &str, band: u8)->Result<(BandGrid,GoesrProjection,Crs)> {
     let reader = RasterReader::open_nc_var( path, var)?;
@@ -473,90 +473,13 @@ impl GeoClrScene {
 
 /* #endregion band data */
 
-/* #region geometry **************************************************************************************************/
-
-/// solar declination and equation of time for a given time (NOAA general solar position, Spencer 1971 series),
-/// accurate to about 0.01°, which is more than enough for illumination purposes
-#[derive(Debug,Clone,Copy)]
-pub struct SunPosition {
-    sin_decl: f64,
-    cos_decl: f64,
-    utc_minutes: f64, // UTC time of day plus equation of time [min]
-}
-
-impl SunPosition {
-    pub fn new (dt: DateTime<Utc>)->Self {
-        let hour = dt.hour() as f64 + dt.minute() as f64 / 60.0 + dt.second() as f64 / 3600.0;
-        let g = 2.0 * std::f64::consts::PI / 365.0 * (dt.ordinal() as f64 - 1.0 + (hour - 12.0) / 24.0);
-        let eqtime = 229.18 * (0.000075 + 0.001868*g.cos() - 0.032077*g.sin() - 0.014615*(2.0*g).cos() - 0.040849*(2.0*g).sin());
-        let decl = 0.006918 - 0.399912*g.cos() + 0.070257*g.sin() - 0.006758*(2.0*g).cos() + 0.000907*(2.0*g).sin()
-                   - 0.002697*(3.0*g).cos() + 0.00148*(3.0*g).sin();
-        SunPosition { sin_decl: decl.sin(), cos_decl: decl.cos(), utc_minutes: hour * 60.0 + eqtime }
-    }
-
-    /// unit vector towards the sun in local (east, north, up) coordinates of a geodetic position \[deg\]
-    pub fn enu (&self, lat_deg: f64, lon_deg: f64)->[f64;3] {
-        let ha = ((self.utc_minutes + 4.0 * lon_deg) / 4.0 - 180.0).to_radians(); // hour angle
-        let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
-        let (sin_ha, cos_ha) = ha.sin_cos();
-        [ -self.cos_decl * sin_ha,
-          cos_lat * self.sin_decl - sin_lat * self.cos_decl * cos_ha,
-          sin_lat * self.sin_decl + cos_lat * self.cos_decl * cos_ha ]
-    }
-}
-
-/// unit vector towards the satellite in local (east, north, up) coordinates of a geodetic position \[deg\] on the
-/// ellipsoid surface
-pub fn sat_enu (sat_ecef: &[f64;3], lat_deg: f64, lon_deg: f64)->[f64;3] {
-    let e2 = 1.0 - (POL_RADIUS*POL_RADIUS)/(EQ_RADIUS*EQ_RADIUS);
-    let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
-    let (sin_lon, cos_lon) = lon_deg.to_radians().sin_cos();
-    let n = EQ_RADIUS / (1.0 - e2 * sin_lat*sin_lat).sqrt();
-    let p = [ n * cos_lat * cos_lon, n * cos_lat * sin_lon, n * (1.0 - e2) * sin_lat ];
-
-    let d = [ sat_ecef[0] - p[0], sat_ecef[1] - p[1], sat_ecef[2] - p[2] ];
-    let len = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
-    let d = [ d[0]/len, d[1]/len, d[2]/len ];
-
-    let east = [ -sin_lon, cos_lon, 0.0 ];
-    let north = [ -sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat ];
-    let up = [ cos_lat * cos_lon, cos_lat * sin_lon, sin_lat ];
-    let dot = |a: &[f64;3], b: &[f64;3]| a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-    [ dot( &d, &east), dot( &d, &north), dot( &d, &up) ]
-}
-
-/* #endregion geometry */
-
 /* #region GeoColor pixel computation ********************************************************************************/
-
-/// Rayleigh optical depth at sea level for a wavelength \[µm\] (Hansen & Travis 1974)
-pub fn rayleigh_optical_depth (lambda_um: f64)->f64 {
-    let l2 = 1.0 / (lambda_um * lambda_um);
-    0.008569 * l2 * l2 * (1.0 + 0.0113 * l2 + 0.00013 * l2 * l2)
-}
 
 lazy_static! {
     static ref TAU_BLUE: f64 = rayleigh_optical_depth( 0.47);
     static ref TAU_RED: f64 = rayleigh_optical_depth( 0.64);
     static ref TAU_NIR: f64 = rayleigh_optical_depth( 0.865);
 }
-
-/// Rayleigh corrected surface (or cloud top) reflectance from a TOA reflectance (already divided by mu_s). `f` scales
-/// the Rayleigh path reflectance (1.0 for a clear line of sight to the surface)
-pub fn rayleigh_correct (rho_toa: f64, tau: f64, mu_s: f64, mu_v: f64, cos_scatter: f64, f: f64)->f64 {
-    let phase = 0.75 * (1.0 + cos_scatter * cos_scatter);
-    let rho_r = phase / (4.0 * (mu_s + mu_v)) * (1.0 - (-tau * (1.0/mu_s + 1.0/mu_v)).exp()); // single scattering
-    let trans = |mu: f64| ((2.0/3.0 + mu) + (2.0/3.0 - mu) * (-tau/mu).exp()) / (4.0/3.0 + tau);  // two-stream total transmittance
-    let s_alb = tau / (4.0/3.0 + tau);                                                           // two-stream spherical albedo
-
-    let x = (rho_toa - f * rho_r) / (trans( mu_s) * trans( mu_v));
-    x / (1.0 + s_alb * x)
-}
-
-#[inline] fn norm (v: f32, lo: f32, hi: f32)->f32 { ((v - lo) / (hi - lo)).clamp( 0.0, 1.0) }
-
-/// GeoColor log scaling of reflectance (Miller et al. 2020): truncated to \[0.025, 1.2\], log10, normalized over \[-1.6, 0.176\]
-#[inline] fn log_scale (rho: f32)->f32 { norm( rho.clamp( 0.025, 1.2).log10(), -1.6, 0.176) }
 
 /// the input values of a pixel
 #[derive(Debug,Clone,Copy)]
@@ -615,50 +538,6 @@ pub fn geoclr_rgba (p: &GeoClrPixel, cfg: &GeoClrRenderConfig)->[f32;4] {
 
 /* #region rendering *************************************************************************************************/
 
-/// size and georeference of an output image
-#[derive(Debug,Clone)]
-pub struct GeoClrTarget {
-    pub width: usize,
-    pub height: usize,
-    pub geo_transform: [f64;6],
-    pub crs: Crs,
-}
-
-/// time spent in rendering (pixel computation) and writing (compression, overviews) of an image
-#[derive(Debug,Default,Clone,Copy)]
-pub struct GeoClrTiming {
-    pub render_secs: f64,
-    pub write_secs: f64,
-}
-
-/// number of rows we render and write at a time. This is the GeoTIFF block height, i.e. each strip completes a row of
-/// tiles (which is required for lossy compression, see `write_rgba_strip`) and memory for the image is bounded by
-/// width * STRIP_ROWS * 4 bytes
-pub const STRIP_ROWS: usize = 512;
-
-/// render the rows of a strip buffer in parallel (`f` gets the image row index and the RGBA row slice)
-fn render_rows<F> (rgba: &mut [u8], width: usize, y0: usize, f: &F) where F: Fn(usize, &mut [u8]) + Sync {
-    rgba.fill(0);
-    let height = rgba.len() / (width * 4);
-    let n_threads = thread::available_parallelism().map( |n| n.get()).unwrap_or(4);
-    let rows_per_chunk = height.div_ceil( n_threads * 4).max(1);
-    let chunks: Vec<(usize, &mut [u8])> = rgba.chunks_mut( rows_per_chunk * width * 4).enumerate().collect();
-    let chunks = std::sync::Mutex::new( chunks.into_iter());
-    thread::scope( |s| {
-        for _ in 0..n_threads {
-            s.spawn( || {
-                loop {
-                    let item = chunks.lock().unwrap().next();
-                    let Some((ci, chunk)) = item else { break };
-                    for (k, row) in chunk.chunks_mut( width * 4).enumerate() { f( y0 + ci * rows_per_chunk + k, row) }
-                }
-            });
-        }
-    });
-}
-
-#[inline] fn to_u8 (v: f32)->u8 { (v * 255.0).round().clamp( 0.0, 255.0) as u8 }
-
 /// pixel inputs of a scene at instrument angles (x,y) and geodetic position (lat,lon)
 fn scene_pixel (scene: &GeoClrScene, sun: &SunPosition, sat_ecef: &[f64;3], x: f64, y: f64, lat: f64, lon: f64, sharpen: bool)->GeoClrPixel {
     let mut blue = scene.blue.sample( x, y);
@@ -685,22 +564,22 @@ fn scene_pixel (scene: &GeoClrScene, sun: &SunPosition, sat_ecef: &[f64;3], x: f
 fn scene_time (scene: &GeoClrScene)->DateTime<Utc> { scene.start + TimeDelta::seconds( 75) }
 
 /// the native fixed grid output image of a scene (the band grid closest to `cfg.resolution_m`)
-pub fn native_target (scene: &GeoClrScene, cfg: &GeoClrRenderConfig)->GeoClrTarget {
+pub fn native_target (scene: &GeoClrScene, cfg: &GeoClrRenderConfig)->RgbaTarget {
     let grid = scene.grid_for_resolution( cfg.resolution_m);
     let pph = scene.proj.sat_distance() - EQ_RADIUS;
     let geo_transform = [ (grid.x0 - grid.dx/2.0) * pph, grid.dx * pph, 0.0, (grid.y0 - grid.dy/2.0) * pph, 0.0, grid.dy * pph ];
-    GeoClrTarget { width: grid.width, height: grid.height, geo_transform, crs: scene.crs.clone() }
+    RgbaTarget { width: grid.width, height: grid.height, geo_transform, crs: scene.crs.clone() }
 }
 
 /// render a scene on its native fixed grid into a GeoTIFF
-pub fn render_native (scene: &GeoClrScene, cfg: &GeoClrRenderConfig, path: &Path)->Result<GeoClrTiming> {
+pub fn render_native (scene: &GeoClrScene, cfg: &GeoClrRenderConfig, path: &Path)->Result<RenderTiming> {
     let grid = scene.grid_for_resolution( cfg.resolution_m);
     let target = native_target( scene, cfg);
     let sun = SunPosition::new( scene_time( scene));
     let sat_ecef = scene.proj.sat_ecef();
     let sharpen = cfg.sharpen && grid.band == scene.red.band && scene.red_lo.is_some();
 
-    write_geotiff_strips( path, &target, &cfg.compress, cfg.quality, |j, row| {
+    Ok( write_rgba_strips( path, &target, &RgbaWriteOptions::from_name( &cfg.compress, cfg.quality)?, |j, row| {
         let y = grid.y0 + j as f64 * grid.dy;
         for i in 0..target.width {
             let x = grid.x0 + i as f64 * grid.dx;
@@ -710,7 +589,7 @@ pub fn render_native (scene: &GeoClrScene, cfg: &GeoClrRenderConfig, path: &Path
                 row[i*4..i*4+4].copy_from_slice( &[ to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3]) ]);
             }
         }
-    })
+    })? )
 }
 
 /// a lat/lon (EPSG:4326) output grid. Coordinates are cell edges
@@ -721,22 +600,22 @@ impl LatLonGrid {
     pub fn width (&self)->usize { ((self.east - self.west) / self.res_deg).round() as usize }
     pub fn height (&self)->usize { ((self.north - self.south) / self.res_deg).round() as usize }
 
-    pub fn target (&self)->Result<GeoClrTarget> {
+    pub fn target (&self)->Result<RgbaTarget> {
         let geo_transform = [ self.west, self.res_deg, 0.0, self.north, 0.0, -self.res_deg ];
-        Ok( GeoClrTarget { width: self.width(), height: self.height(), geo_transform, crs: Crs::WGS84 } )
+        Ok( RgbaTarget { width: self.width(), height: self.height(), geo_transform, crs: Crs::WGS84 } )
     }
 }
 
 /// render one or more scenes onto a lat/lon grid into a GeoTIFF. Where scenes overlap we blend them by view zenith
 /// angle difference (the scene with the smaller view zenith angle is preferred, with a linear transition over
 /// `cfg.blend_vza_deg`)
-pub fn render_lat_lon (scenes: &[&GeoClrScene], grid: &LatLonGrid, cfg: &GeoClrRenderConfig, path: &Path)->Result<GeoClrTiming> {
+pub fn render_lat_lon (scenes: &[&GeoClrScene], grid: &LatLonGrid, cfg: &GeoClrRenderConfig, path: &Path)->Result<RenderTiming> {
     let target = grid.target()?;
     let suns: Vec<SunPosition> = scenes.iter().map( |s| SunPosition::new( scene_time( s))).collect();
     let sats: Vec<[f64;3]> = scenes.iter().map( |s| s.proj.sat_ecef()).collect();
     let blend = cfg.blend_vza_deg.max( 1e-3);
 
-    write_geotiff_strips( path, &target, &cfg.compress, cfg.quality, |j, row| {
+    Ok( write_rgba_strips( path, &target, &RgbaWriteOptions::from_name( &cfg.compress, cfg.quality)?, |j, row| {
         let lat = grid.north - (j as f64 + 0.5) * grid.res_deg;
         let mut cs: Vec<([f32;4],f64)> = Vec::with_capacity( scenes.len());
         for i in 0..target.width {
@@ -765,48 +644,7 @@ pub fn render_lat_lon (scenes: &[&GeoClrScene], grid: &LatLonGrid, cfg: &GeoClrR
             };
             row[i*4..i*4+4].copy_from_slice( &[ to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3]) ]);
         }
-    })
-}
-
-/// render and write a tiled RGBA GeoTIFF with overviews in strips of STRIP_ROWS rows (`render_row` gets the image row
-/// index and the RGBA row slice, it is called in parallel). The file is written to a temporary path first and then
-/// renamed. `quality` is used for lossy compression (WEBP_LEVEL). Compression and overview generation use all CPUs
-pub fn write_geotiff_strips<F> (path: &Path, target: &GeoClrTarget, compress: &str, quality: u8, render_row: F)->Result<GeoClrTiming>
-    where F: Fn(usize, &mut [u8]) + Sync
-{
-    let mut timing = GeoClrTiming::default();
-    let compression = Compression::from_name( compress).ok_or_else( || misc_error( format!("unknown compression {compress}")))?;
-    let mut opts = WriteOptions::gtiff().with_compression( compression).with_tiles( STRIP_ROWS)
-        .with_overview_levels( Resampling::Average, &[2, 4, 8, 16, 32, 64]); // zoomed out WMS requests use the coarse levels
-    if compression.is_lossy() { opts = opts.with_quality( quality) } else { opts = opts.with_predictor() }
-
-    let grid = GeoGrid::new( target.width, target.height, target.geo_transform, Some( target.crs.clone()));
-    let mut writer = RasterWriter::<u8>::create( path, &grid, 4, None, &opts)?;
-    writer.set_color_interpretation( &[ColorInterp::Red, ColorInterp::Green, ColorInterp::Blue, ColorInterp::Alpha])?;
-    {
-        let mut strip = vec![ 0u8; target.width * STRIP_ROWS.min( target.height) * 4];
-        for y0 in (0..target.height).step_by( STRIP_ROWS) {
-            let rows = STRIP_ROWS.min( target.height - y0);
-            let buf = &mut strip[ ..target.width * rows * 4];
-
-            let t = Instant::now();
-            render_rows( buf, target.width, y0, &render_row);
-            timing.render_secs += t.elapsed().as_secs_f64();
-
-            // interleaved RGBA rows are written with a single dataset level call. Writing band by band would be wrong
-            // for lossy pixel interleaved compression (WEBP): if tiles get flushed from the block cache before all
-            // bands are written they are re-read and re-compressed, i.e. they accumulate compression losses
-            let t = Instant::now();
-            writer.write_interleaved_rows( y0, rows, buf).map_err( |e| misc_error( format!("writing RGBA rows failed: {e}")))?;
-            timing.write_secs += t.elapsed().as_secs_f64();
-        }
-    }
-
-    // overviews inherit the compression settings (quality and threads are set by the writer)
-    let t = Instant::now();
-    writer.finish()?;
-    timing.write_secs += t.elapsed().as_secs_f64();
-    Ok(timing)
+    })? )
 }
 
 /// timing and size statistics of a conversion

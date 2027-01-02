@@ -26,6 +26,7 @@ pub mod cmap;
 pub mod colorize;
 pub mod draw;
 pub mod viewshed;
+pub mod truecolor;
 
 use lazy_static::lazy_static;
 use static_init::{constructor};
@@ -108,13 +109,37 @@ static GLOB_GDAL_MUTEX: Mutex<usize> = Mutex::new(0);
 define_load_config!{}
 
 /// process wide GDAL settings (`gdal.ron`), which are applied when this crate is loaded (before `main`)
-#[derive(serde::Deserialize,Debug,Clone,Default)]
+#[derive(serde::Deserialize,Debug,Clone)]
 pub struct GdalConfig {
     /// max size of the GDAL raster block cache (`GDAL_CACHEMAX`). None keeps the GDAL default (5% of RAM). Note the
     /// cache holds blocks of all open datasets (e.g. tiles of written GeoTIFFs until they are closed), i.e. large
     /// caches can cause memory spikes in servers
     #[serde(default)]
     pub cache_max: Option<GdalCacheMax>,
+
+    /// default number of threads GDAL uses internally (`GDAL_NUM_THREADS`) if an operation does not specify it
+    /// explicitly. Default is 1. None keeps the GDAL default, which means all CPUs for some drivers (esp. JPEG2000
+    /// decoding of Sentinel-2 data). Multi-threaded JPEG2000 block reads are not safe in processes that concurrently
+    /// write other rasters (GDAL block cache defect, observed as SIGSEGV in `GDALRasterBand::UnreferenceBlock`).
+    /// ODIN functions that benefit from threads (e.g. COG and overview creation) set their thread count explicitly
+    #[serde(default="default_num_threads")]
+    pub num_threads: Option<u32>,
+
+    /// number of threads the OpenJPEG codec uses to decode a JPEG2000 image or block (`OPJ_NUM_THREADS`), e.g. for
+    /// Sentinel-2 L1C tiles. Default is 4. These threads are internal to OpenJPEG and do not use the GDAL block cache,
+    /// i.e. they are safe with `num_threads: Some(1)` (8 threads decode a 10980x10980 TCI tile in 2.3s, 1 thread in
+    /// 12.2s). None leaves the decoder thread count to GDAL, i.e. `num_threads`
+    #[serde(default="default_jp2_decode_threads")]
+    pub jp2_decode_threads: Option<u32>,
+}
+
+fn default_num_threads ()->Option<u32> { Some(1) }
+fn default_jp2_decode_threads ()->Option<u32> { Some(4) }
+
+impl Default for GdalConfig {
+    fn default ()->Self {
+        GdalConfig { cache_max: None, num_threads: default_num_threads(), jp2_decode_threads: default_jp2_decode_threads() }
+    }
 }
 
 /// GDAL block cache size specification
@@ -134,14 +159,35 @@ impl GdalCacheMax {
     }
 }
 
-/// apply a GdalConfig. An explicit GDAL_CACHEMAX environment variable takes precedence over the config value. This
-/// has to be called before GDAL allocates its block cache, i.e. before any raster IO (normally it is called from our
-/// crate initializer)
+/// apply a GdalConfig. Explicit GDAL_CACHEMAX, GDAL_NUM_THREADS and OPJ_NUM_THREADS environment variables take
+/// precedence over the config values. This has to be called before GDAL allocates its block cache, i.e. before any
+/// raster IO, and while the process is still single threaded since it sets the (process) environment variable
+/// OPJ_NUM_THREADS (normally it is called from our crate initializer)
 pub fn apply_gdal_config (config: &GdalConfig) {
     if let Some(cache_max) = &config.cache_max {
         if std::env::var("GDAL_CACHEMAX").is_err() {
             if let Err(e) = gdal::config::set_config_option( "GDAL_CACHEMAX", &cache_max.spec()) {
                 odin_common::report_config_error( format!("failed to set GDAL_CACHEMAX to {}: {e}", cache_max.spec()));
+            }
+        }
+    }
+    if let Some(n) = config.num_threads {
+        if std::env::var("GDAL_NUM_THREADS").is_err() {
+            if n == 0 {
+                odin_common::report_config_error( "invalid gdal.ron num_threads: 0 (has to be > 0)".to_string());
+            } else if let Err(e) = gdal::config::set_config_option( "GDAL_NUM_THREADS", &n.to_string()) {
+                odin_common::report_config_error( format!("failed to set GDAL_NUM_THREADS to {n}: {e}"));
+            }
+        }
+    }
+    if let Some(n) = config.jp2_decode_threads {
+        if std::env::var("OPJ_NUM_THREADS").is_err() {
+            if n == 0 {
+                odin_common::report_config_error( "invalid gdal.ron jp2_decode_threads: 0 (has to be > 0)".to_string());
+            } else {
+                // GDAL only leaves the OpenJPEG thread count to the codec if this env var is set (it is not a GDAL
+                // config option). SAFETY: see function doc - called before other threads are started
+                unsafe { std::env::set_var( "OPJ_NUM_THREADS", n.to_string()) }
             }
         }
     }
@@ -190,7 +236,7 @@ extern "C" fn _initialize_gdal() {
     let res = std::panic::catch_unwind( || load_config::<GdalConfig>( "gdal.ron"));
     match res {
         Ok(Ok(config)) => apply_gdal_config( &config),
-        Ok(Err(odin_build::OdinBuildError::ResourceNotFoundError(_))) => {}
+        Ok(Err(odin_build::OdinBuildError::ResourceNotFoundError(_))) => apply_gdal_config( &GdalConfig::default()),
         Ok(Err(e)) => odin_common::report_config_error( format!("invalid gdal.ron: {e}")),
         Err(_) => odin_common::report_config_error( "loading gdal.ron failed"),
     }
@@ -2743,8 +2789,21 @@ impl CrsTransform {
 
 static NC_MEM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// process wide lock for all GDAL operations that (directly or through the netCDF library) use libhdf5. Native HDF5
+/// packages are usually not built thread-safe (e.g. homebrew HDF5 2.3.1 has no `H5_HAVE_THREADSAFE`), and the GDAL
+/// netCDF and HDF5 drivers use different internal locks (the HDF5 driver does not lock multidim reads at all), i.e.
+/// concurrent reads of netCDF-4 and HDF5 files (e.g. Sentinel-3 OLCI and JPSS VIIRS imports) can crash in libhdf5.
+/// All [`NcFile`] and netCDF [`RasterReader`] operations (open, read, close) hold this lock. They are short compared to
+/// what clients do with the data, so serializing them costs little throughput
+static HDF5_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hdf5_lock ()->std::sync::MutexGuard<'static,()> {
+    HDF5_LOCK.lock().unwrap_or_else( |e| e.into_inner()) // a panic in another holder does not invalidate libhdf5 state
+}
+
 /// read access to netCDF (and HDF5) files with groups, variables (multi-dimensional arrays) and attributes, either as
-/// files or from memory (e.g. data that was downloaded from S3). Variable values are returned as flat (row-major) vectors
+/// files or from memory (e.g. data that was downloaded from S3). Variables in nested groups are referenced by their
+/// group path (e.g. `/All_Data/VIIRS-I1-SDR_All/Reflectance`). Variable values are returned as flat (row-major) vectors
 pub struct NcFile {
     ds: Option<Dataset>,
     mem_path: Option<String>,
@@ -2753,6 +2812,11 @@ pub struct NcFile {
 impl NcFile {
     /// open a netCDF file
     pub fn open (path: impl AsRef<Path>)->Result<Self> {
+        let _lock = hdf5_lock();
+        Self::open_locked( path)
+    }
+
+    fn open_locked (path: impl AsRef<Path>)->Result<Self> {
         silence_hdf5_current_thread(); // TODO - remove when the GDAL NetCDF driver is fixed (see silence_hdf5_current_thread)
         let opts = DatasetOptions { open_flags: GdalOpenFlags::GDAL_OF_MULTIDIM_RASTER, ..Default::default() };
         let ds = Dataset::open_ex( path.as_ref(), opts)?;
@@ -2764,8 +2828,9 @@ impl NcFile {
         let n = NC_MEM_COUNTER.fetch_add( 1, std::sync::atomic::Ordering::Relaxed);
         let name = name.rsplit('/').next().unwrap_or( name);
         let mem_path = format!("/vsimem/odin_nc_{n}_{name}");
+        let _lock = hdf5_lock();
         gdal::vsi::create_mem_file( &mem_path, data)?;
-        match Self::open( &mem_path) {
+        match Self::open_locked( &mem_path) {
             Ok(mut nc) => { nc.mem_path = Some(mem_path); Ok(nc) }
             Err(e) => { let _ = gdal::vsi::unlink_mem_file( &mem_path); Err(e) }
         }
@@ -2775,19 +2840,29 @@ impl NcFile {
         Ok( self.ds.as_ref().ok_or( misc_error( "netCDF file closed".into()))?.root_group()? )
     }
 
+    /// variable `var` is either the name of a root group variable or a group path such as
+    /// `/All_Data/VIIRS-I1-SDR_All/Reflectance` (HDF5 files often store their arrays in nested groups)
     fn with_var<R> (&self, var: &str, f: impl FnOnce(&gdal::raster::MDArray)->Result<R>)->Result<R> {
-        let root = self.root()?;
-        let a = root.open_md_array( var, CslStringList::new()).map_err( |e| misc_error( format!("no variable {var}: {e}")))?;
+        let _lock = hdf5_lock();
+        let mut group = self.root()?;
+        let mut elems: Vec<&str> = var.split('/').filter( |e| !e.is_empty()).collect();
+        let name = elems.pop().ok_or_else( || misc_error( format!("invalid variable name '{var}'")))?;
+        for g in elems {
+            group = group.open_group( g, CslStringList::new()).map_err( |e| misc_error( format!("no group {g} for variable {var}: {e}")))?;
+        }
+        let a = group.open_md_array( name, CslStringList::new()).map_err( |e| misc_error( format!("no variable {var}: {e}")))?;
         f( &a)
     }
 
     /// string value of a global (root group) attribute
     pub fn attribute_string (&self, name: &str)->Result<String> {
+        let _lock = hdf5_lock();
         Ok( self.root()?.attribute( name).map_err( |e| misc_error( format!("no attribute {name}: {e}")))?.read_as_string() )
     }
 
     /// numeric value of a global (root group) attribute
     pub fn attribute_f64 (&self, name: &str)->Result<f64> {
+        let _lock = hdf5_lock();
         Ok( self.root()?.attribute( name).map_err( |e| misc_error( format!("no attribute {name}: {e}")))?.read_as_f64() )
     }
 
@@ -2843,6 +2918,7 @@ fn read_all<T: Pixel> (a: &gdal::raster::MDArray)->Result<Vec<T>> {
 
 impl Drop for NcFile {
     fn drop (&mut self) {
+        let _lock = hdf5_lock();
         self.ds.take(); // close before we unlink the memory file
         if let Some(mem_path) = self.mem_path.take() { let _ = gdal::vsi::unlink_mem_file( &mem_path); }
     }
@@ -2957,32 +3033,35 @@ pub fn warp_file (src: impl AsRef<Path>, dst: impl AsRef<Path>, tgt: &WarpTarget
 /// VRTs). Resampled reads use overviews if the file has them. A reader is `Send` but not `Sync`, i.e. concurrent
 /// clients need a reader per thread (or a pool of readers)
 pub struct RasterReader {
-    ds: Dataset,
+    ds: Option<Dataset>, // only None while dropping
     grid: GeoGrid,
     band_info: Vec<BandInfo>,
     metadata: Vec<(String,String)>,
+    is_hdf5: bool, // netCDF variable, operations have to hold the HDF5_LOCK
 }
 
 impl RasterReader {
     pub fn open (path: impl AsRef<Path>)->Result<Self> {
         let path = path.as_ref();
         let ds = Dataset::open( path).map_err( |e| misc_error( format!("failed to open raster {path:?}: {e}")))?;
-        Self::from_dataset( ds)
+        Self::from_dataset( ds, false)
     }
 
     /// open variable `var` of a netCDF file as a (2D) raster. This suppresses the GDAL warnings for grids that don't
     /// conform to CF-1 (e.g. GOES-R fixed grid in radians), i.e. clients have to know the grid of such variables
     pub fn open_nc_var (nc_path: impl AsRef<Path>, var: &str)->Result<Self> {
         let path = format!("NETCDF:{:?}:{:?}", nc_path.as_ref(), var);
+        let _lock = hdf5_lock();
+        silence_hdf5_current_thread();
         let ds = run_quiet( || Dataset::open( &path).map_err( |e| misc_error( format!("failed to open netCDF variable {path}: {e}"))))?;
-        Self::from_dataset( ds)
+        Self::from_dataset( ds, true)
     }
 
-    fn from_dataset (ds: Dataset)->Result<Self> {
+    fn from_dataset (ds: Dataset, is_hdf5: bool)->Result<Self> {
         let grid = GeoGrid::from_dataset( &ds)?;
         let band_info = (1..=ds.raster_count()).map( |b| ds.rasterband(b).map( |band| read_band_info( &band))).collect::<std::result::Result<Vec<_>,_>>()?;
         let metadata = dataset_metadata( &ds);
-        Ok( RasterReader { ds, grid, band_info, metadata })
+        Ok( RasterReader { ds: Some(ds), grid, band_info, metadata, is_hdf5 })
     }
 
     pub fn grid (&self)->&GeoGrid { &self.grid }
@@ -3013,10 +3092,19 @@ impl RasterReader {
                                             buf_width: usize, buf_height: usize, resampling: Resampling)->Result<Vec<T>> {
         let (w, h) = (self.grid.width, self.grid.height);
         if x0 + width > w || y0 + height > h { return Err( misc_error( format!("window {x0},{y0} {width}x{height} outside of {w}x{h} raster"))) }
-        let band = self.ds.rasterband( band)?;
+        let _lock = self.is_hdf5.then( hdf5_lock);
+        let ds = self.ds.as_ref().ok_or_else( || misc_error( "raster closed".into()))?;
+        let band = ds.rasterband( band)?;
         let alg = resampling.to_rio_alg()?;
         let buf = band.read_as::<T>( (x0 as isize, y0 as isize), (width, height), (buf_width, buf_height), Some(alg))?;
         Ok( buf.into_shape_and_vec().1 )
+    }
+}
+
+impl Drop for RasterReader {
+    fn drop (&mut self) {
+        let _lock = self.is_hdf5.then( hdf5_lock);
+        self.ds.take();
     }
 }
 

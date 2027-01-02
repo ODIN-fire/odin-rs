@@ -56,6 +56,17 @@ pub fn init_build() {
     }
 }
 
+/// the standard build script of ODIN resource crates (crates that provide configs and assets), which is called from
+/// the `build.rs` of the crate:
+/// ```ignore
+/// fn main () { odin_build::build_resources() }
+/// ```
+pub fn build_resources () {
+    init_build();
+    if let Err(e) = create_config_data() { panic!("failed to create config_data: {e}") }
+    if let Err(e) = create_asset_data() { panic!("failed to create asset_data: {e}") }
+}
+
 /* #region logging and debugging *********************************************************/
 
 #[macro_export]

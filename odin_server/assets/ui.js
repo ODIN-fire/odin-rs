@@ -1206,13 +1206,13 @@ export function Label (text, eid=null, minWidth=0, maxWidth=0) {
     e.innerText = text;
 
     setWidthStyle(e, minWidth, maxWidth);
-    setLineHeight(e);
+    setLineHeight(e, true); // labels should always have height
 
     return e;
 }
 
-function setLineHeight (e){
-    if (e.innerText) {
+function setLineHeight(e, forceHeight=false) {
+    if (e.innerText || forceHeight) {
         let h = getRootVar("--field-height");
         e.style.height = h;
         e.style.lineHeight = h;
@@ -1234,7 +1234,7 @@ export function VarText (text=null, eid=null, minWidth=0, maxWidth=0, opts={}) {
     if (opts.alignRight) e.classList.add("align_right");
 
     if (text) e.innerText = text;
-    setLineHeight(e);
+    setLineHeight(e, false); // VarText only has height if it has content
 
     return e;
 }

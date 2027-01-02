@@ -148,8 +148,12 @@ run_actor_system!( actor_system => {
         "sentinel-3a_slstr.ron", "sentinel-3b_slstr.ron",
         //"otc-1.ron", "otc-2.ron", "otc-3.ron", "otc-4.ron", "otc-5.ron", "otc-6.ron", "otc-7.ron", "otc-8.ron",
     ];
-    let mosaic_config = odin_orbital::load_config( "sentinel2_mosaic.ron")?; // true color mosaics for Sentinel-2 overpasses
-    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, Some(mosaic_config), &orbital_sat_configs)?;
+    let mosaic_configs = vec![ // true color mosaics for Sentinel-2, Sentinel-3 (OLCI) and JPSS (VIIRS) overpasses
+        odin_orbital::load_config( "sentinel-2_mosaic.ron")?,
+        odin_orbital::load_config( "sentinel-3_mosaic.ron")?,
+        odin_orbital::load_config( "jpss_mosaic.ron")?,
+    ];
+    let orbital_actors = spawn_orbital_actors( &mut actor_system, pre_server.to_actor_handle(), region, data, mosaic_configs, &orbital_sat_configs)?;
     let svc_list = orbital_actors.add_services( svc_list);
 
     //--- spawn LookoutActor (web cameras)

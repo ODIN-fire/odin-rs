@@ -357,6 +357,26 @@ annotation files) or dataset path (with all its contents) after confirmation (`P
 `{file}` or `{path}`, broadcast as `snapshotRemoved` / `snapshotPathRemoved` plus new `paths`). Removals only update
 the tree, open image windows of removed snapshots stay open
 
+The "enhance" panel of these windows has display-only enhancements (brightness, contrast, saturation, sharpness and
+dehaze, see `EnhanceableImg` in the [UI library](../odin_server/ui_library.md)). If there are super resolution models
+for `"webcam"` targets in `$ODIN_ROOT/data/odin_image/super_res/` (see [odin_image](../odin_image/odin_image.md) for the model configuration and the data directory structure) they are announced in the `snapshots`
+message (`enhancements`) and can be selected in the "img" choice of the panel. Super resolution images are created on
+the first request (`POST lookout-snapshot-enhance` with `{file, name}`, returns `{url}`) and stored next to the
+snapshot as `<file>__sr-<name>.<ext>` (served as `lookout-snapshot/..`, removed together with the snapshot)
+
+Image windows have a "✂︎" (cut) button that stores the visible area of the image (the caption line shows the image size
+and the visible area in pixels) as a new snapshot, e.g. to get images that are small enough for super resolution or to
+collect training images of a smoke plume. The user is prompted for a filename suffix (one or more `__<group>` filename
+groups, default `__<n>`). The label rectangles that are at least 25% within the cut (clipped and converted to relative
+coordinates of the cut) and the attributes of the window are transferred to the cut, which is a new snapshot, i.e.
+unsaved changes of the original window stay unsaved. Cuts of stored snapshots are stored in the same dataset path as
+`<file><suffix>.<ext>` (`POST lookout-snapshot-cut` with `{file, suffix, rect, rects, attributes}`, `rect` being
+`{x, y, width, height}` in pixels, see `odin_server::SnapshotCutPayload`). Cuts of cached camera images are always
+stored as dataset snapshots - they open the "Cut to Dataset" `SnapshotWindow` with the image name plus suffix as
+filename suggestion ("store cut" sends `POST lookout-snapshot` with an additional `cut: {rect, rects, attributes}`).
+Existing snapshots are never replaced (409). New cuts are broadcast like other new snapshots and opened in their own
+window
+
 `show_lookout` can be used as a stand-alone labeling server for large numbers of stored snapshots: with a `LookoutConfig`
 that has no pre-configured cameras and an `odin_lookout_config.js` (e.g. in `$ODIN_ROOT/assets/odin_lookout/`) that
 sets the initial panel states (`panels: {subscribedCameras, data, snapshots}`) and an enlarged snapshot tree
@@ -485,7 +505,7 @@ Remaining exposure:
 | server    | `viewshed`       | `{key, status, url?, reason?, date?}` |
 | server    | `annotation`     | `{date, image, labels, attributes}` - broadcast to all connections |
 | server    | `paths`          | `{root, maxDepth, paths: [..], attributes: {path: stamp}}` - snapshot dataset paths and directory attribute stamps, on connection and broadcast if changed |
-| server    | `snapshots`      | `{snapshots: [{file, url, labels, attributes, stamp}]}` - stored snapshots, sent for each new connection |
+| server    | `snapshots`      | `{snapshots: [{file, url, labels, attributes, stamp}], enhancements: [{name, label, scale, info}]}` - stored snapshots and super resolution models, sent for each new connection |
 | server    | `snapshot`       | `{file, url, labels, attributes, stamp}` - new or updated stored snapshot, broadcast to all connections |
 | server    | `snapshotRemoved` | `{file}` - removed stored snapshot, broadcast to all connections |
 | server    | `snapshotPathRemoved` | `{path}` - removed dataset path (with all its contents), broadcast to all connections |

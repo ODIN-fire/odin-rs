@@ -1,0 +1,8 @@
+// SnapshotConfig - true color snapshots of user selected areas of JPSS (NOAA-20/21) overpasses at VIIRS (400m)
+// resolution, stored in $ODIN_ROOT/data/odin_orbital/snapshot/ (see odin_orbital::mosaic_snapshot). Snapshots are read
+// from the VIIRS mosaic of the overpass, i.e. they require jpss_mosaic.ron and are only available while the mosaic exists
+SnapshotConfig(
+    max_size: 600000.0, // [m] max width and height of snapshot areas (600km is a ~1500x1500 pixel image)
+    quality: 95,        // JPEG quality of stored images (snapshots are meant to be used as training data)
+    max_jobs: 2,        // concurrently processed snapshot requests
+)

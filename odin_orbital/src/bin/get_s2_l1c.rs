@@ -17,6 +17,7 @@
 //! compares tile discovery through the CDSE catalog with the swath prediction of the tiling kd-tree and resolves the
 //! tiles (including all datastrips) that are available in the AWS `sentinel-s2-l1c` bucket
 
+use odin_common::geo::GeoRect;
 use std::{collections::BTreeSet, fs::File, path::PathBuf, time::Instant};
 use anyhow::{Result, anyhow};
 use odin_common::define_cli;
@@ -48,13 +49,13 @@ async fn main()->Result<()> {
     let client = reqwest::Client::new();
 
     let kdtree = load_kdtree()?;
-    let predicted: BTreeSet<String> = get_swath_tiles_with_margin( &kdtree, &overpass, bbox, EXPECTED_TILES_STEP_KM, ARGS.margin)
+    let predicted: BTreeSet<String> = get_swath_tiles_with_margin( &kdtree, &overpass, bbox.as_ref(), EXPECTED_TILES_STEP_KM, ARGS.margin)
         .into_iter().collect();
     println!("swath prediction ({} km margin): {} tiles", ARGS.margin, predicted.len());
 
     let cataloged: Option<BTreeSet<String>> = if ARGS.no_cdse { None } else {
         let t0 = Instant::now();
-        let tiles: BTreeSet<String> = get_cdse_overpass_tiles( &client, &overpass, bbox).await?.into_iter().collect();
+        let tiles: BTreeSet<String> = get_cdse_overpass_tiles( &client, &overpass, bbox.as_ref()).await?.into_iter().collect();
         println!("CDSE catalog: {} tiles in {:.1} s", tiles.len(), t0.elapsed().as_secs_f64());
         Some(tiles)
     };
@@ -88,9 +89,4 @@ fn report_diff (name: &str, expected: &BTreeSet<String>, available: &BTreeSet<St
     println!("{name}: missed {} available tiles {:?}, {} not available {:?}", missed.len(), missed, extra.len(), extra);
 }
 
-fn parse_bbox (s: &str)->Result<[f64;4]> {
-    let vs: Vec<f64> = s.split(',').map( |v| v.trim().parse::<f64>()).collect::<std::result::Result<_,_>>()
-        .map_err( |e| anyhow!("invalid bbox '{s}': {e}"))?;
-    if vs.len() != 4 || vs[0] >= vs[2] || vs[1] >= vs[3] { return Err( anyhow!("invalid bbox '{s}' (expected west,south,east,north)")) }
-    Ok( [vs[0], vs[1], vs[2], vs[3]])
-}
+fn parse_bbox (s: &str)->Result<GeoRect> { GeoRect::parse_wsen_degrees( s).map_err( |e| anyhow!(e)) }

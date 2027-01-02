@@ -31,12 +31,13 @@
 //!
 //! The GTI can be used as the dataset of a WMS layer with [`odin_gdal::wms_srv::WmsStyleConfig::Rgba`] style
 
+use uom::si::{f64::Length, length::meter};
+use odin_common::angle::Latitude;
 use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet};
-use odin_common::net::download_url;
 use odin_gdal::{GeoGrid, read_raster_info, apps::{tile_index_file, translate_file, warp_files}};
-use crate::errors::{Result, OdinOrbitalError, op_failed};
+use crate::{errors::{Result, OdinOrbitalError, op_failed}, mosaic_actor::MosaicSource, download_with_retry};
 
 /// file name of the GDAL Raster Tile Index of a mosaic version
 pub fn gti_name (version: u32)->String { format!("mosaic_{version}.gti.gpkg") }
@@ -80,11 +81,12 @@ const OVERVIEW_FACTOR: usize = 32;
 
 const M_PER_DEG_LAT: f64 = 111_320.0;
 
-/// RGB source tile of a mosaic
+/// source tile of a mosaic
 #[derive(Debug, Clone)]
 pub struct MosaicTileSource {
     pub id: String, // unique tile id - used as the file name of the imported tile
-    pub url: String, // URL of the (RGB, 8 bit, nodata=0) source raster (e.g. GeoTIFF or JPEG2000)
+    pub url: String, // URL of the (RGB, 8 bit, nodata=0) source raster (e.g. GeoTIFF or JPEG2000) or of the source product
+    pub name: Option<String>, // optional product name (if different from id)
     pub tone: Option<ToneCorrection>, // optional color correction applied during import
 }
 
@@ -156,18 +158,19 @@ pub struct TileImport {
     pub secs: f64,
 }
 
-/// the EPSG:4326 cell size in degrees (x,y) that corresponds to `res_m` meters at latitude `lat_deg`
-pub fn res_deg (res_m: f64, lat_deg: f64)->(f64,f64) {
-    let dy = res_m / M_PER_DEG_LAT;
-    (dy / lat_deg.to_radians().cos(), dy)
+/// the EPSG:4326 cell size in degrees (x,y) that corresponds to `res` at latitude `lat`
+pub fn res_deg (res: Length, lat: Latitude)->(f64,f64) {
+    let dy = res.get::<meter>() / M_PER_DEG_LAT;
+    (dy / lat.cos(), dy)
 }
 
-/// import all `sources` into `dir` (concurrently), skipping tiles that already exist. Each result is either a
-/// successful [`TileImport`] or the error for the respective source (failing tiles do not abort the import).
+/// import all `sources` into `dir` (concurrently) with the [`MosaicSource::import_tile`] function of `source`, skipping
+/// tiles that already exist. `res` is the (dx,dy) cell size \[deg\] of the mosaic (see [`res_deg`]). Each result is
+/// either a successful [`TileImport`] or the error for the respective source (failing tiles do not abort the import).
 /// `on_done` is called whenever a tile import has completed (e.g. to report progress)
-pub async fn import_tiles<F> (client: &Client, sources: &[MosaicTileSource], dir: &Path, opts: &MosaicOptions, on_done: F)
-    ->Vec<(MosaicTileSource,Result<TileImport>)>
-    where F: Fn(&MosaicTileSource,&Result<TileImport>)
+pub async fn import_tiles<S,F> (source: &Arc<S>, client: &Client, sources: &[MosaicTileSource], dir: &Path, opts: &MosaicOptions,
+                              res: (f64,f64), on_done: F)->Vec<(MosaicTileSource,Result<TileImport>)>
+    where S: MosaicSource + ?Sized, F: Fn(&MosaicTileSource,&Result<TileImport>)
 {
     let semaphore = Arc::new( Semaphore::new( opts.max_jobs.max(1)));
     let mut join_set = JoinSet::new();
@@ -178,11 +181,12 @@ pub async fn import_tiles<F> (client: &Client, sources: &[MosaicTileSource], dir
         let src = src.clone();
         let dir = dir.to_path_buf();
         let opts = opts.clone();
+        let source = source.clone();
 
         join_set.spawn( async move {
             let _permit = semaphore.acquire_owned().await;
-            let res = import_tile( &client, &src, &dir, &opts).await;
-            (i, src, res)
+            let result = source.import_tile( &client, &src, &dir, &opts, res).await;
+            (i, src, result)
         });
     }
 
@@ -197,8 +201,10 @@ pub async fn import_tiles<F> (client: &Client, sources: &[MosaicTileSource], dir
     results.into_iter().map( |(_,src,res)| (src,res)).collect()
 }
 
-/// download the source tile and convert it into a RGBA WEBP COG. The source is downloaded completely before
-/// conversion (instead of GDAL /vsicurl/ range requests) so that we can retry and report separately
+/// download the (RGB, 8 bit, nodata=0) source tile and convert it into a RGBA WEBP COG. The source is downloaded
+/// completely before conversion (instead of GDAL /vsicurl/ range requests) so that we can retry (see
+/// [`download_with_retry`]) and report separately.
+/// This is the default [`MosaicSource::import_tile`] implementation
 pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, opts: &MosaicOptions)->Result<TileImport> {
     let t0 = Instant::now();
     let path = dir.join( format!("{}.tif", src.id));
@@ -207,7 +213,7 @@ pub async fn import_tile (client: &Client, src: &MosaicTileSource, dir: &Path, o
     }
 
     let src_path = dir.join( format!("{}.src.tif", src.id));
-    let downloaded = download_url( client, &src.url, None::<&Vec<(String,String)>>, &src_path).await?;
+    let downloaded = download_with_retry( client, &src.url, &src_path).await?;
 
     let tmp_path = dir.join( format!("{}.tif.tmp", src.id));
     let (quality, threads) = (opts.quality, opts.gdal_threads);
@@ -320,13 +326,31 @@ fn create_gti (gti_path: &Path, tile_names: &[&str], res: (f64,f64), meta: &[Str
     Ok(())
 }
 
+/// is `fname` a temporary file of a tile import (download, conversion or atomic write)
+fn is_temp_file (fname: &str)->bool {
+    fname.ends_with(".src.tif") || fname.ends_with(".tmp.tif") || fname.ends_with(".tif.tmp") || fname.ends_with(".vrt")
+}
+
 /// the sorted paths of all imported tiles in `dir`
 pub fn get_tile_paths (dir: &Path)->Result<Vec<PathBuf>> {
     let mut tiles: Vec<PathBuf> = fs::read_dir( dir)?
         .filter_map( |e| e.ok().map( |e| e.path()))
         .filter( |p| p.is_file() && p.file_name().and_then( |n| n.to_str())
-                     .map( |n| n.ends_with(".tif") && !n.ends_with(".src.tif") && !is_mosaic_file( n)).unwrap_or(false))
+                     .map( |n| n.ends_with(".tif") && !is_temp_file( n) && !is_mosaic_file( n)).unwrap_or(false))
         .collect();
     tiles.sort();
     Ok(tiles)
+}
+
+/// remove temporary files of aborted tile imports from mosaic dir `dir`. Only call this if no import into `dir` is
+/// running. Returns the number of removed files
+pub fn remove_temp_files (dir: &Path)->usize {
+    let mut n = 0;
+    if let Ok(rd) = fs::read_dir( dir) {
+        for e in rd.filter_map( |e| e.ok()) {
+            let is_temp = e.file_name().to_str().map( is_temp_file).unwrap_or(false);
+            if is_temp && e.path().is_file() && fs::remove_file( e.path()).is_ok() { n += 1 }
+        }
+    }
+    n
 }

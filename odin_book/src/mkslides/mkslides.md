@@ -1,1 +1,0 @@
-../../../mkslides/doc/mkslides.md

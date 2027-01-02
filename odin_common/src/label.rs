@@ -120,3 +120,51 @@ pub async fn write_or_remove (path: &Path, content: &str)->std::io::Result<()> {
         tokio::fs::write( path, content).await
     }
 }
+
+//--- cuts (sub-images) of annotated images
+
+/// a rectangular area of an image in pixel coordinates (origin is the top left corner)
+#[derive(Deserialize,Serialize,Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ImageRect {
+    pub x: u32, pub y: u32, pub width: u32, pub height: u32
+}
+
+impl ImageRect {
+    /// the part of the rectangle that is within an image of `img_width` x `img_height` pixels (None if it is empty)
+    pub fn clipped (&self, img_width: u32, img_height: u32)->Option<ImageRect> {
+        let (x0, y0) = (self.x.min( img_width), self.y.min( img_height));
+        let (x1, y1) = (self.x.saturating_add( self.width).min( img_width), self.y.saturating_add( self.height).min( img_height));
+        (x1 > x0 && y1 > y0).then( || ImageRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+    }
+
+    /// is this the whole image of `img_width` x `img_height` pixels
+    pub fn is_whole (&self, img_width: u32, img_height: u32)->bool {
+        self.x == 0 && self.y == 0 && self.width >= img_width && self.height >= img_height
+    }
+}
+
+/// the min fraction of the area of a label rectangle that has to be within a cut (sub-image) so that it is kept
+pub const MIN_CUT_LABEL_FRACTION: f64 = 0.25;
+
+/// the label rectangles of a cut `cut` (pixels) of an image with `img_width` x `img_height` pixels: rectangles are
+/// clipped to the cut and converted into relative coordinates of the cut. Rectangles with less than `min_fraction` of
+/// their area inside of the cut are dropped
+pub fn cut_label_rects (rects: &[LabelRect], img_width: u32, img_height: u32, cut: &ImageRect, min_fraction: f64)->Vec<LabelRect> {
+    if img_width == 0 || img_height == 0 || cut.width == 0 || cut.height == 0 { return Vec::new() }
+    let (iw, ih) = (img_width as f64, img_height as f64);
+    let (cx0, cy0) = (cut.x as f64 / iw, cut.y as f64 / ih);
+    let (cx1, cy1) = ((cut.x + cut.width) as f64 / iw, (cut.y + cut.height) as f64 / ih);
+    let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+
+    rects.iter().filter_map( |r| {
+        let (x0, x1) = (r.x0.min( r.x1), r.x0.max( r.x1));
+        let (y0, y1) = (r.y0.min( r.y1), r.y0.max( r.y1));
+        let area = (x1 - x0) * (y1 - y0);
+        let (ix0, ix1) = (x0.max( cx0), x1.min( cx1));
+        let (iy0, iy1) = (y0.max( cy0), y1.min( cy1));
+        if ix1 <= ix0 || iy1 <= iy0 || area <= 0.0 { return None }
+        if (ix1 - ix0) * (iy1 - iy0) < min_fraction * area { return None }
+        let rel = |v: f64, o: f64, s: f64| ((v - o) / s).clamp( 0.0, 1.0);
+        Some( LabelRect { x0: rel( ix0, cx0, cw), y0: rel( iy0, cy0, ch), x1: rel( ix1, cx0, cw), y1: rel( iy1, cy0, ch), cls: r.cls })
+    }).collect()
+}

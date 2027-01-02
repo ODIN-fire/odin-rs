@@ -76,7 +76,7 @@ pub const FRP_CLASSES: [(&str,u8); 6] = [
     ("vegetation_fire", 1), ("onshore_gas_flare", 2), ("offshore_gas_flare", 4), ("volcanic", 8), ("industrial", 16), ("solar_panel", 32)
 ];
 
-/// configuration of Sentinel-3 SLSTR hotspot import (`sentinel3_hotspots.ron`)
+/// configuration of Sentinel-3 SLSTR hotspot import (`sentinel-3_hotspots.ron`)
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Sentinel3HotspotConfig {
     /// optional area of interest - if not set we import the hotspots of all granules that intersect the overpass swath
@@ -327,7 +327,7 @@ impl Sentinel3HotspotImporter {
     /// process the new granules of an overpass. Returns true if the hotspot list has changed
     async fn process_overpass (&mut self, cop: &mut CompletedOverpass<HotspotList>, too_old: bool)->Result<bool> {
         let overpass = cop.overpass.clone();
-        let bbox = self.config.bbox.as_ref().map( |r| r.to_wsen_degrees());
+        let bbox = self.config.bbox.as_ref();
 
         let granules = get_overpass_granules( &self.cdse, &overpass, SLSTR_FRP, Timeliness::NearRealTime, bbox).await?;
         let state = self.states.entry( overpass.start).or_default();

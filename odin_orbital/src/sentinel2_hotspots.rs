@@ -37,7 +37,7 @@ use crate::{set_hotspot_heights,
     sentinel2_l1c::{get_cdse_overpass_tiles, get_swath_tiles_with_margin, AwsL1cSource, L1cSource, L1cTile},
 };
 
-/// configuration of Sentinel-2 hotspot detection (`sentinel2_hotspots.ron`)
+/// configuration of Sentinel-2 hotspot detection (`sentinel-2_hotspots.ron`)
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Sentinel2HotspotConfig {
     /// optional area of interest - if not set we process the whole overpass swath
@@ -117,7 +117,7 @@ impl Sentinel2HotspotImporter {
     /// process the new tiles of an overpass. Returns true if the hotspot list has changed
     async fn process_overpass (&mut self, cop: &mut CompletedOverpass<HotspotList>)->Result<bool> {
         let overpass = cop.overpass.clone();
-        let bbox = self.config.bbox.as_ref().map( |r| r.to_wsen_degrees());
+        let bbox = self.config.bbox.as_ref();
         let state = self.states.entry( overpass.start).or_default();
 
         let tile_ids = match get_cdse_overpass_tiles( &self.client, &overpass, bbox).await {

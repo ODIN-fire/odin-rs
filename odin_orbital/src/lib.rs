@@ -78,15 +78,19 @@ pub mod sentinel2_l1c;
 pub mod biome;
 pub mod sentinel2_fire;
 pub mod sentinel2_hotspots;
+pub mod snapshot;
 pub mod sentinel2_snapshot;
 pub mod snapshot_service;
 pub mod edge_hotspots;
 pub mod sentinel2_edge;
 pub mod mosaic_actor;
 pub mod mosaic_service;
+pub mod sentinel3_olci;
 pub mod cdse;
 pub mod sentinel3;
 pub mod sentinel3_hotspots;
+pub mod mosaic_snapshot;
+pub mod jpss_viirs;
 
 define_load_config!{}
 define_load_asset!{}
@@ -780,3 +784,70 @@ macro_rules! cart3 {
         Cartesian3::new( $m[(0,0)], $m[(1,0)], $m[(2,0)])
     }
 }
+
+/* #region HTTP helpers *********************************************************************************************/
+
+/// max number of attempts for HTTP GET requests (transient connection errors are not uncommon for large downloads)
+pub const MAX_ATTEMPTS: usize = 3;
+
+/// GET `url` with up to [`MAX_ATTEMPTS`] attempts on connection errors and server errors (5xx)
+pub async fn get_with_retry (client: &reqwest::Client, url: &str)->Result<Vec<u8>> {
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 { tokio::time::sleep( std::time::Duration::from_secs( 2 * attempt as u64)).await }
+        match client.get( url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => return Ok( bytes.to_vec()),
+                Err(e) => last_err = e.to_string()
+            },
+            Ok(resp) if resp.status().is_server_error() => last_err = resp.status().to_string(),
+            Ok(resp) => return Err( op_failed!("retrieving {url} failed: {}", resp.status())),
+            Err(e) => last_err = error_chain( &e)
+        }
+    }
+    Err( op_failed!("retrieving {url} failed after {MAX_ATTEMPTS} attempts: {last_err}"))
+}
+
+/// download `url` into the file `path` with up to [`MAX_ATTEMPTS`] attempts on connection errors, interrupted
+/// transfers and server errors (5xx). Returns the number of downloaded bytes. Partial files are removed on failure
+pub async fn download_with_retry (client: &reqwest::Client, url: &str, path: &Path)->Result<u64> {
+    use std::io::Write;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 { tokio::time::sleep( std::time::Duration::from_secs( 2 * attempt as u64)).await }
+        match client.get( url).send().await {
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut file = fs::File::create( path)?;
+                let mut len: u64 = 0;
+                let res: std::result::Result<(),String> = loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            len += chunk.len() as u64;
+                            if let Err(e) = file.write_all( &chunk) { let _ = fs::remove_file( path); return Err( e.into()) }
+                        }
+                        Ok(None) => break Ok(()),
+                        Err(e) => break Err( e.to_string())
+                    }
+                };
+                match res {
+                    Ok(()) => { file.flush()?; return Ok(len) }
+                    Err(e) => { drop(file); let _ = fs::remove_file( path); last_err = e }
+                }
+            }
+            Ok(resp) if resp.status().is_server_error() => last_err = resp.status().to_string(),
+            Ok(resp) => return Err( op_failed!("retrieving {url} failed: {}", resp.status())),
+            Err(e) => last_err = error_chain( &e)
+        }
+    }
+    Err( op_failed!("retrieving {url} failed after {MAX_ATTEMPTS} attempts: {last_err}"))
+}
+
+/// the error message including its sources (reqwest connection errors only say "error sending request" at top level)
+fn error_chain (e: &dyn std::error::Error)->String {
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src { msg.push_str( ": "); msg.push_str( &s.to_string()); src = s.source() }
+    msg
+}
+
+/* #endregion HTTP helpers */

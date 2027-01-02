@@ -93,6 +93,15 @@ var overviewFile = new Map();   // region id -> file of the displayed (or loadin
 var stationView = undefined;
 var entryViews = {}; // product name -> list
 var valueView = undefined;
+var rainText = undefined;   // estimated rain rate of the selected valueView item
+var accumText = undefined;  // estimated rain accumulation of the selected valueView item
+var zrChoice = undefined;   // Z-R relationship for rain estimates
+var pickPos = undefined;    // permanent value lookup position { lon, lat } (degrees), undefined if none
+var pickEntity = undefined; // Cesium.Entity marking pickPos
+var valueSeq = 0;           // sequence number of value lookups (results of superseded ones are ignored)
+var valueTimer = undefined; // pending (coalesced) value lookup
+var dbzCache = new Map();   // layer name -> Promise<dBZ|null> at pickPos (cleared when pickPos changes)
+var overviewData = new Map(); // region id -> GeoJSON FeatureCollection of the displayed mosaic (for value lookup)
 var cursorText = undefined;
 var showLatestCb = undefined;
 var overviewCb = undefined;
@@ -115,6 +124,23 @@ var isVolumePending = false;      // computation requested, waiting for server r
 var pendingVolume = undefined;    // placeholder list item of the pending computation { name, isPending: true }
 var volumeMinDbz = volumeConfig.minDbz;
 var volumeOpacity = volumeConfig.opacity;
+
+// rain estimates from reflectivity with a Z-R relationship Z = a R^b (Z = 10^(dBZ/10) in mm^6/m^3, R in mm/h). The
+// default is the WSR-88D convective relationship. Reflectivity above ZR_MAX_DBZ is capped since it is mostly caused by
+// hail, which would result in unrealistic rates. Echoes below ZR_MIN_DBZ are not counted as rain (clear air returns,
+// drizzle). Rates are instantaneous at the beam height, i.e. not necessarily the rate at the surface. Composite
+// reflectivity is the column maximum, i.e. its estimates are upper bounds
+const ZR_RELATIONS = [
+    { label: "convective", a: 300, b: 1.4 },     // WSR-88D default
+    { label: "Marshall-Palmer", a: 200, b: 1.6 }, // general stratiform
+    { label: "tropical", a: 250, b: 1.2 },       // Rosenfeld tropical
+    { label: "cool stratiform", a: 75, b: 2.0 }  // cool season stratiform (West)
+];
+const ZR_MAX_DBZ = 53;
+const ZR_MIN_DBZ = 15;
+const MM_PER_INCH = 25.4;
+const ACCUM_MAX_GAP = 20 * 60000; // [ms] time step gaps above this are not integrated
+
 const VOLUME_CUT_SIDES = ["west", "south", "east", "north", "top", "bottom"];
 var volumeCutSide = "west";       // the side from which shown volumes are cut (display only)
 var volumeCutPercent = 0;         // how much of the volume is cut away from that side [0-100]
@@ -138,6 +164,7 @@ initValueView();
 initCatalogView();
 initVolumeView();
 ui.setChoiceItems( WID + ".volume.cutSide", VOLUME_CUT_SIDES, VOLUME_CUT_SIDES.indexOf( volumeCutSide));
+ui.setChoiceItems( zrChoice, ZR_RELATIONS, 0);
 
 odinCesium.initLayerPanel( WID, config, showNexrad);
 odinCesium.setEntitySelectionHandler( stationSelection);
@@ -184,8 +211,14 @@ function createWindow() {
                 ),
                 ui.HorizontalSpacer(0.5),
                 ui.ColumnContainer()(
-                    (pickBtn = ui.Button("pick", togglePickMode)),
-                    (valueView = ui.List( WID + ".values", 6))
+                    ui.RowContainer()(
+                        (pickBtn = ui.Button("pick", togglePickMode)),
+                        ui.Button("∅", clearPick)
+                    ),
+                    (valueView = ui.List( WID + ".values", 6, selectValue)),
+                    (rainText = ui.VarText( null, WID + ".rain", "9rem")),
+                    (accumText = ui.VarText( null, WID + ".accum", "9rem")),
+                    (zrChoice = ui.Choice( "Z-R", WID + ".zr", zrChanged, "9rem"))
                 )
             )
         ),
@@ -461,7 +494,6 @@ function setStationEnabled (s, isEnabled) {
     updateEntryViews();
     if (isShowLatest()) showLatestOfAll(); // the newest time step of the shown stations might have changed
 
-    clearValues();
     updateViews();
     odinCesium.requestRender();
 }
@@ -778,7 +810,6 @@ function showTimeSlice (t) {
         let e = entryAt( s, activeProduct, t);
         if (e) show( s, activeProduct, e); else hide( s);
     }
-    clearValues();
     updateCursor();
 }
 
@@ -805,7 +836,6 @@ function toggleShowEntry (event) {
         } else {
             let r = regions.get( e.region);
             if (r) setRegionMosaic( r, undefined);
-            clearValues();
             updateCursor();
         }
         return;
@@ -815,7 +845,6 @@ function toggleShowEntry (event) {
         ui.setCheckBox( showLatestCb, false); // explicit selection resets "show latest" (other stations keep their time steps)
         cursorTime = undefined;
         if (ui.isCheckBoxSelected(cb)) show( s, e.product, e); else hide( s);
-        clearValues();
         updateCursor();
     }
 }
@@ -847,7 +876,6 @@ function clearEntry() {
     cursorTime = undefined;
     hideAll();
     if (isOverview) showMosaicsAt( undefined);
-    clearValues();
     updateCursor();
 }
 
@@ -946,6 +974,7 @@ function updateViews() {
     Object.values( entryViews).forEach( v => ui.updateListItems( v));
     ui.updateListItems( valueView); // ages might have changed
     updateStationEntities();
+    scheduleValueUpdate(); // displayed time steps might have changed
 }
 
 function toggleNearestOnTop (event) {
@@ -1041,7 +1070,7 @@ function setOverview (cond) {
 
     updateEntryViews();
     exitPickMode();
-    clearValues();
+    scheduleValueUpdate();
     updateCursor();
     odinCesium.requestRender();
 }
@@ -1068,7 +1097,7 @@ function newestShownMosaic() {
 function showLatestMosaics() {
     overviewTime = undefined;
     for (let r of regions.values()) setRegionMosaic( r, (r.mosaics[activeProduct] || [])[0]);
-    clearValues();
+    scheduleValueUpdate();
     updateCursor();
 }
 
@@ -1076,7 +1105,7 @@ function showLatestMosaics() {
 function showMosaicsAt (t) {
     overviewTime = t;
     for (let r of regions.values()) setRegionMosaic( r, (t !== undefined) ? regionMosaicAt( r, activeProduct, t) : undefined);
-    clearValues();
+    scheduleValueUpdate();
     updateCursor();
 }
 
@@ -1117,6 +1146,7 @@ async function loadOverview (rid, m) {
         ds.show = isLayerVisible;
         let prev = overviewDs.get( rid);
         overviewDs.set( rid, ds);
+        overviewData.set( rid, data);
         await odinCesium.addDataSource( ds);
         if (prev) odinCesium.removeDataSource( prev);
         console.log("NEXRAD overview", m.file, ":", ds.entities.values.length, "polygons");
@@ -1129,6 +1159,7 @@ async function loadOverview (rid, m) {
 }
 
 function hideOverview (rid) {
+    overviewData.delete( rid);
     let ds = overviewDs.get( rid);
     if (ds) odinCesium.removeDataSource( ds);
     overviewDs.delete( rid);
@@ -1158,24 +1189,39 @@ function setOverviewColors (ds) {
     }
 }
 
-// value lookup in overview mode: the reflectivity bands at the screen position (regions don't overlap, but their
-// mosaics can since mosaics cover the station ranges)
-function lookupOverviewAt (x, y) {
-    let viewer = odinCesium.viewer;
-    let picked = viewer.scene.drillPick( new Cesium.Cartesian2(x, y));
+// value lookup in overview mode: the reflectivity bands of the displayed mosaics at `pos` (regions don't overlap, but
+// their mosaics can since mosaics cover the station ranges)
+function overviewValuesAt (pos) {
     let values = [];
-    for (let [rid,ds] of overviewDs.entries()) {
-        let e = picked.map( p => p.id).find( e => e && ds.entities.contains( e));
-        if (e && e.properties) {
-            let lo = e.properties.lo.getValue();
-            let hi = e.properties.hi ? e.properties.hi.getValue() : null;
-            let m = overviewShown.get( rid);
+    for (let [rid,data] of overviewData.entries()) {
+        let f = (data.features || []).find( f => f.properties && geometryContains( f.geometry, pos.lon, pos.lat));
+        if (f) {
+            let lo = f.properties.lo;
+            let hi = f.properties.hi;
+            let hasHi = (hi !== null && hi !== undefined);
             let r = regions.get( rid);
-            values.push( { id: r ? util.maxString( r.label, 8) : "ovw", entry: m, value: (hi !== null && hi !== undefined) ? `${lo}-${hi}` : `>${lo}` });
+            values.push( { id: r ? util.maxString( r.label, 8) : "ovw", entry: overviewShown.get( rid), value: hasHi ? `${lo}-${hi}` : `>${lo}`,
+                           product: activeProduct, dbz: lo, dbzHi: hasHi ? hi : null, isBand: true });
         }
     }
-    if (values.length == 0) values.push( { id: "ovw", entry: undefined, value: "-" });
-    ui.setListItems( valueView, values);
+    if (values.length == 0) values.push( { id: "ovw", entry: undefined, value: "-", dbz: null });
+    return values;
+}
+
+// GeoJSON (Multi)Polygon contains point (degrees). Rings are [[lon,lat],..], the first ring of a polygon is the outer one
+function geometryContains (g, x, y) {
+    if (!g) return false;
+    let polys = (g.type === "Polygon") ? [g.coordinates] : (g.type === "MultiPolygon") ? g.coordinates : [];
+    return polys.some( rings => rings.length > 0 && ringContains( rings[0], x, y) && !rings.slice(1).some( r => ringContains( r, x, y)));
+}
+
+function ringContains (ring, x, y) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        let [xi, yi] = ring[i], [xj, yj] = ring[j];
+        if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
 }
 
 /* #endregion overview */
@@ -1214,50 +1260,216 @@ function handleKeyDown (event) {
 function handleMouseClick (event) {
     if (isPicking || (event.shiftKey && ui.isTopWindow( nexradWindow))) {
         exitPickMode(); // picks are single shot
-        if (isOverview) lookupOverviewAt( event.clientX, event.clientY); else lookupAt( event.clientX, event.clientY);
+        let pos = globePosition( event.clientX, event.clientY);
+        if (pos) setPickPos( pos);
     }
 }
 
-// value lookup of all displayed time steps (shown, of enabled stations) through WMS GetFeatureInfo (does not depend
-// on rendering parameters such as opacity)
-function lookupAt (x, y) {
-    let layers = displayedLayers();
-    if (layers.size == 0 || !isLayerVisible) return;
-
+// geographic position { lon, lat } (degrees) of a screen position on the globe (undefined if there is none)
+function globePosition (x, y) {
     let viewer = odinCesium.viewer;
     let ray = viewer.camera.getPickRay( new Cesium.Cartesian2(x, y));
-    // Cesium only picks shown imagery layers, i.e. disabled stations are not queried
-    let promise = ray ? viewer.imageryLayers.pickImageryLayerFeatures( ray, viewer.scene) : undefined;
-    if (!promise) { clearValues(); return; }
-
-    promise.then( (features) => {
-        // features of other pickable layers are ignored. Stations can overlap, i.e. we can have several values
-        let valueEntries = (features || []).filter( f => layers.has( f.imageryLayer) && f.data && f.data.properties).map( f => {
-            let v = layers.get( f.imageryLayer);
-            return { id: v.id, entry: v.entry, value: getValue( f.data.properties.name) };
-        });
-        ui.setListItems(valueView, valueEntries);
-    }).catch( (err) => {
-        console.log("NEXRAD value lookup failed: ", err);
-        clearValues();
-    });
+    let p = ray ? viewer.scene.globe.pick( ray, viewer.scene) : undefined;
+    if (!p) return undefined;
+    let c = Cesium.Cartographic.fromCartesian( p);
+    return { lon: Cesium.Math.toDegrees( c.longitude), lat: Cesium.Math.toDegrees( c.latitude) };
 }
 
-function getValue(propName) {
-    if (propName === "nodata") {
-        return "-";
-    } else {
-        let s = propName.split(' ')[0];
-        let n = parseFloat(s);
-        return (isNaN(n)) ? '?' : util.f_1.format(n);
+// the pick position is permanent, i.e. its values are looked up again whenever the display changes
+function setPickPos (pos) {
+    pickPos = pos;
+    dbzCache.clear();
+    setPickEntity( pos);
+    ui.clearSelectedListItem( valueView);
+    updateValues();
+}
+
+function clearPick() {
+    exitPickMode();
+    pickPos = undefined;
+    dbzCache.clear();
+    setPickEntity( undefined);
+    valueSeq++; // ignore pending lookups
+    clearValues();
+}
+
+function setPickEntity (pos) {
+    if (pickEntity) { odinCesium.viewer.entities.remove( pickEntity); pickEntity = undefined; }
+    if (pos) {
+        pickEntity = odinCesium.viewer.entities.add( {
+            id: "nexrad.pick",
+            position: Cesium.Cartesian3.fromDegrees( pos.lon, pos.lat),
+            point: {
+                pixelSize: 7,
+                color: Cesium.Color.WHITE,
+                outlineColor: Cesium.Color.BLACK,
+                outlineWidth: 2,
+                heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }
+        });
     }
+    odinCesium.requestRender();
+}
+
+// coalesce lookups of several display changes (e.g. time slices of all stations)
+function scheduleValueUpdate() {
+    if (pickPos && !valueTimer) valueTimer = setTimeout( () => { valueTimer = undefined; updateValues(); }, 200);
+}
+
+// value lookup of the displayed time steps (shown, of enabled stations) or mosaics at the pick position
+async function updateValues() {
+    if (!pickPos) return;
+    let seq = ++valueSeq;
+    let values = isOverview ? overviewValuesAt( pickPos) : await stationValuesAt( pickPos);
+    if (seq === valueSeq) setValues( values);
+}
+
+async function stationValuesAt (pos) {
+    let queries = [...shown.entries()]
+        .filter( ([id,v]) => !disabledStations.has( id) && stationCovers( stations.get( id), pos))
+        .map( async ([id,v]) => {
+            let dbz = await dbzAt( v.entry.layer, pos);
+            return { id, entry: v.entry, value: (dbz === null) ? "-" : util.f_1.format( dbz), product: v.product, dbz };
+        });
+    return Promise.all( queries);
+}
+
+function stationCovers (s, pos) {
+    if (!s) return false;
+    if (!s.extent) return true;
+    let [w, south, e, n] = s.extent;
+    return pos.lon >= w && pos.lon <= e && pos.lat >= south && pos.lat <= n;
+}
+
+// reflectivity [dBZ] of a layer at `pos` (null for nodata) through WMS GetFeatureInfo, which does not depend on
+// rendering parameters (opacity) or on the view (the pick position can be outside of it). Values are cached per pick position
+function dbzAt (layer, pos) {
+    let p = dbzCache.get( layer);
+    if (!p) {
+        p = fetchDbz( layer, pos);
+        dbzCache.set( layer, p);
+    }
+    return p;
+}
+
+async function fetchDbz (layer, pos) {
+    const d = 1e-5; // a single pixel centered on pos
+    let params = new URLSearchParams( {
+        SERVICE: "WMS", VERSION: "1.1.1", REQUEST: "GetFeatureInfo", LAYERS: layer, QUERY_LAYERS: layer, STYLES: "",
+        SRS: "EPSG:4326", BBOX: `${pos.lon - d},${pos.lat - d},${pos.lon + d},${pos.lat + d}`, WIDTH: 1, HEIGHT: 1, X: 0, Y: 0,
+        FORMAT: "image/png", TRANSPARENT: "true", INFO_FORMAT: "application/json"
+    });
+    try {
+        let response = await fetch( `nexrad/wms?${params}`);
+        if (!response.ok) throw new Error( response.statusText);
+        let fc = await response.json();
+        let f = (fc.features || [])[0];
+        let dbz = f && f.properties ? getDbz( f.properties.name) : NaN;
+        return isNaN( dbz) ? null : dbz;
+    } catch (err) {
+        console.log("NEXRAD value lookup failed: ", layer, err);
+        dbzCache.delete( layer); // retry with the next lookup
+        return null;
+    }
+}
+
+// the numeric reflectivity [dBZ] of a GetFeatureInfo value name (e.g. "35.5 dBZ"), NaN for nodata
+function getDbz (propName) {
+    return (propName === "nodata") ? NaN : parseFloat( propName.split(' ')[0]);
+}
+
+// keeps the selected station/region (if it still has a value), otherwise selects the first value
+function setValues (values) {
+    let sel = ui.getSelectedListItem( valueView);
+    ui.setListItems( valueView, values);
+    let next = (sel && values.find( v => v.id === sel.id)) || values[0];
+    if (next) ui.setSelectedListItem( valueView, next); else clearRainTexts(); // selection shows the rain estimates
 }
 
 function clearValues() {
     ui.clearList(valueView);
+    clearRainTexts();
+}
+
+// list selection: show the estimated rain rate and accumulation of the selected reflectivity value
+function selectValue (event) {
+    let v = ui.getSelectedListItem( valueView);
+    if (v) showRain( v); else clearRainTexts();
+}
+
+function zrChanged (event) {
+    let v = ui.getSelectedListItem( valueView);
+    if (v) showRain( v);
+}
+
+function clearRainTexts() {
+    ui.setVarText( rainText, "");
+    ui.setVarText( accumText, "");
 }
 
 /* #endregion value lookup */
+
+/* #region rain rate ************************************************************************************************/
+
+function zrRelation() {
+    return ui.getSelectedChoiceValue( zrChoice) || ZR_RELATIONS[0];
+}
+
+// rain rate [mm/h] of reflectivity value `dbz`
+function rainRate (dbz, zr) {
+    if (dbz === null || dbz < ZR_MIN_DBZ) return 0;
+    let z = Math.pow( 10, Math.min( dbz, ZR_MAX_DBZ) / 10);
+    return Math.pow( z / zr.a, 1 / zr.b);
+}
+
+function rateString (dbz, zr) {
+    return ((dbz > ZR_MAX_DBZ) ? "≥" : "") + util.f_1.format( rainRate( dbz, zr));
+}
+
+// show the rate of the selected value and the accumulation over the time steps of its station up to the selected one
+function showRain (v) {
+    if (v.dbz === null || v.dbz === undefined) { clearRainTexts(); return; }
+    let zr = zrRelation();
+    let bound = (v.product === "cref") ? "≤" : ""; // column maximum
+
+    if (v.dbzHi !== null && v.dbzHi !== undefined) { // overview band
+        ui.setVarText( rainText, `${bound}${rateString( v.dbz, zr)}-${rateString( v.dbzHi, zr)} mm/h`);
+    } else {
+        let gt = v.isBand ? ">" : bound;
+        let inh = util.f_2.format( rainRate( v.dbz, zr) / MM_PER_INCH);
+        ui.setVarText( rainText, `${gt}${rateString( v.dbz, zr)} mm/h (${inh} in/h)`);
+    }
+
+    if (v.isBand || !v.entry) {
+        ui.setVarText( accumText, ""); // mosaic bands are too coarse to integrate
+    } else {
+        showAccumulation( v, zr, bound);
+    }
+}
+
+async function showAccumulation (v, zr, bound) {
+    let s = stations.get( v.id);
+    let entries = (s ? (s.products[v.product] || []) : []).filter( e => e.date <= v.entry.date).reverse(); // oldest first
+    if (entries.length < 2) { ui.setVarText( accumText, ""); return; }
+
+    let seq = valueSeq;
+    let dbzs = await Promise.all( entries.map( e => dbzAt( e.layer, pickPos)));
+    if (seq !== valueSeq || ui.getSelectedListItem( valueView) !== v) return; // superseded
+
+    let mm = 0, ms = 0;
+    for (let i = 1; i < entries.length; i++) { // trapezoidal integration of the rates between time steps
+        let dt = entries[i].date - entries[i-1].date;
+        if (dt > 0 && dt <= ACCUM_MAX_GAP) {
+            mm += 0.5 * (rainRate( dbzs[i-1], zr) + rainRate( dbzs[i], zr)) * dt / 3600000;
+            ms += dt;
+        }
+    }
+    let min = Math.round( ms / 60000);
+    ui.setVarText( accumText, (ms > 0) ? `Σ ${bound}${util.f_1.format( mm)} mm (${util.f_2.format( mm / MM_PER_INCH)} in) ${min}min` : "");
+}
+
+/* #endregion rain rate */
 
 /* #region volume ***************************************************************************************************/
 

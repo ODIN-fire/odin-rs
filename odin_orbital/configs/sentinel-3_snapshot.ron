@@ -1,0 +1,8 @@
+// SnapshotConfig - true color snapshots of user selected areas of Sentinel-3 overpasses at OLCI (300m) resolution,
+// stored in $ODIN_ROOT/data/odin_orbital/snapshot/ (see odin_orbital::mosaic_snapshot). Snapshots are read from the
+// OLCI mosaic of the overpass, i.e. they require sentinel-3_mosaic.ron and are only available while the mosaic exists
+SnapshotConfig(
+    max_size: 500000.0, // [m] max width and height of snapshot areas (500km is a ~1700x1700 pixel image)
+    quality: 95,        // JPEG quality of stored images (snapshots are meant to be used as training data)
+    max_jobs: 2,        // concurrently processed snapshot requests
+)

@@ -29,8 +29,10 @@ use serde::{Serialize,Deserialize};
 use ron;
 use odin_common::fs::EnvPathBuf;
 
-mod errors;
+pub mod errors;
 use errors::Result;
+
+pub mod img2img;
 
 use crate::errors::OdinOnnxError;
 

@@ -15,12 +15,14 @@
 
 //! offline tests for STAC search serialization, STAC item parsing and Sentinel-2 mosaic helpers
 
+use uom::si::{f64::Length, length::meter};
+use odin_common::angle::Latitude;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 use std::fs;
 use odin_orbital::{
-    mosaic::{res_deg, gti_name, overview_name, find_latest_mosaic, remove_old_versions, get_tile_paths, ToneCorrection},
-    mosaic_actor::OrbitalMosaicConfig,
+    mosaic::{res_deg, gti_name, overview_name, find_latest_mosaic, remove_old_versions, remove_temp_files, get_tile_paths, ToneCorrection},
+    mosaic_actor::{MosaicSourceKind, OrbitalMosaicConfig},
     sentinel2::{mgrs_tile, nodata_percentage, platform_for_sat_id, tci_sources},
     stac::{StacItem, StacSearch}
 };
@@ -84,7 +86,7 @@ fn test_sentinel2_helpers() {
     assert_eq!( platform_for_sat_id( 60989), Some("sentinel-2c"));
     assert_eq!( platform_for_sat_id( 39084), None); // Landsat-8
 
-    let (dx, dy) = res_deg( 10.0, 60.0);
+    let (dx, dy) = res_deg( Length::new::<meter>( 10.0), Latitude::from_degrees( 60.0));
     assert!( (dy - 10.0/111_320.0).abs() < 1e-12);
     assert!( (dx - 2.0*dy).abs() < 1e-9); // cos(60) = 0.5
 }
@@ -118,22 +120,44 @@ fn test_mosaic_versions() {
     assert!( dir.join( overview_name(10)).exists());
     assert_eq!( get_tile_paths( &dir).unwrap().len(), 2); // tiles are not touched
 
+    // left over files of aborted imports are not tiles and are removed by remove_temp_files
+    let temps = ["S2B_12SVD_20261119_0_L2A.tif.tmp", "S3B__olci__2026-12-26-171831z.tmp.tif", "S2B_12SVE_20261119_0_L2A.src.vrt"];
+    for f in temps { fs::write( dir.join( f), b"x").unwrap(); }
+    assert_eq!( get_tile_paths( &dir).unwrap().len(), 2);
+    assert_eq!( remove_temp_files( &dir), 4); // including the partial download
+    assert!( !dir.join( "S2B_12SVC_20261119_0_L2A.src.tif").exists());
+    assert_eq!( get_tile_paths( &dir).unwrap().len(), 2);
+    assert!( dir.join( gti_name(10)).exists());
+
     fs::remove_dir_all( &dir).unwrap();
 }
 
 #[test]
 fn test_mosaic_config() {
-    let path = concat!( env!("CARGO_MANIFEST_DIR"), "/configs/sentinel2_mosaic.ron");
-    let config: OrbitalMosaicConfig = ron::de::from_bytes( &fs::read( path).unwrap()).unwrap();
-    assert!( config.bbox.is_none());
-    assert_eq!( config.initial_delay.as_secs(), 2 * 3600);
-    assert_eq!( config.poll_interval.as_secs(), 30 * 60);
-    assert!( config.min_tile_fraction < config.complete_tile_fraction);
+    // the shipped configs have to parse (we don't assert their values)
+    for fname in ["sentinel-2_mosaic.ron", "sentinel-3_mosaic.ron", "jpss_mosaic.ron"] {
+        let path = format!("{}/configs/{fname}", env!("CARGO_MANIFEST_DIR"));
+        let _config: OrbitalMosaicConfig = ron::de::from_bytes( &fs::read( &path).unwrap()).unwrap_or_else( |e| panic!("{fname}: {e}"));
+    }
 
-    // area of interest
-    let config: OrbitalMosaicConfig = ron::de::from_str( &fs::read_to_string( path).unwrap()
-        .replace( "bbox: None", "bbox: Some((-125.0, 32.0, -114.0, 42.5))")).unwrap();
-    assert_eq!( config.bbox, Some([-125.0, 32.0, -114.0, 42.5]));
+    let src = r#"OrbitalMosaicConfig(
+        bbox: Some( GeoRect( west: -125.0, south: 32.0, east: -114.0, north: 42.5)),
+        initial_delay: "2h", poll_interval: "15m", max_poll_duration: "12h", max_age: "24h",
+        min_tile_fraction: 0.1, complete_tile_fraction: 0.9, quiet_polls: 2,
+        quality: 85, max_jobs: 6,
+        wms: ( title: "test mosaics", max_cache: 1000000, max_renders: 2, max_downsample: 64.0 ),
+    )"#;
+    let config: OrbitalMosaicConfig = ron::de::from_str( src).unwrap();
+    assert_eq!( config.bbox.map( |r| r.to_wsen_degrees()), Some([-125.0, 32.0, -114.0, 42.5]));
+    assert_eq!( config.initial_delay.as_secs(), 2 * 3600);
+    assert_eq!( config.poll_interval.as_secs(), 15 * 60);
+    assert_eq!( config.max_jobs, 6);
+    assert_eq!( config.source, MosaicSourceKind::Sentinel2); // defaults
+    assert_eq!( config.rebuild_tiles, 20);
+
+    let config: OrbitalMosaicConfig = ron::de::from_str( &src.replace( "max_jobs: 6,", "max_jobs: 6, rebuild_tiles: 5, source: Sentinel3Olci,")).unwrap();
+    assert_eq!( config.rebuild_tiles, 5);
+    assert_eq!( config.source, MosaicSourceKind::Sentinel3Olci);
 }
 
 #[test]

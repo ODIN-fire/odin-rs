@@ -47,6 +47,7 @@
     - [odin_share](odin_share/odin_share.md)
     - [odin_dem](odin_dem/odin_dem.md)
     - [odin_gdal](odin_gdal/odin_gdal.md)
+    - [odin_image](odin_image/odin_image.md)
     - [odin_wx](odin_wx/odin_wx.md)
     - [odin_scrub](odin_scrub/odin_scrub.md)
 
@@ -76,6 +77,6 @@
     - [odin_live_fire](odin_live_fire/odin_live_fire.md)
 
 - [7. ODIN Tool Crates](tool-crates.md)
-    - [mkslides](mkslides/mkslides.md)
+    - [odin_mkslides](odin_mkslides/odin_mkslides.md)
 
 [Glossary](glossary.md)

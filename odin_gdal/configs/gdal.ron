@@ -5,4 +5,16 @@ GdalConfig(
     // The cache holds blocks of all open datasets (e.g. tiles of WMS layers and of written GeoTIFFs until they are
     // closed), i.e. a large cache causes memory spikes when writing large rasters
     cache_max: Some(Mb(256)),
+
+    // default number of internal GDAL threads (GDAL_NUM_THREADS) for operations that don't set it explicitly, or None
+    // for the GDAL default (all CPUs for JPEG2000 decoding). Multi-threaded JPEG2000 reads are not safe while other
+    // threads write rasters (GDAL block cache defect, e.g. Sentinel-2 tile conversions crashed the server). An explicit
+    // GDAL_NUM_THREADS environment variable takes precedence
+    num_threads: Some(1),
+
+    // number of threads the OpenJPEG codec uses to decode JPEG2000 images (OPJ_NUM_THREADS), or None to use
+    // num_threads. These threads are internal to OpenJPEG and don't have the block cache problem. Consider the number
+    // of concurrent JPEG2000 reads (e.g. max_jobs of Sentinel-2 mosaics). An explicit OPJ_NUM_THREADS environment
+    // variable takes precedence
+    jp2_decode_threads: Some(4),
 )

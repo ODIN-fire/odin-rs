@@ -1,7 +1,9 @@
 [package]
 name = "odin_onnx"
-version = "0.7.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 
 [dependencies]
@@ -22,4 +24,4 @@ thiserror = { workspace = true }
 ndarray = { workspace = true }
 image = { workspace = true }
 
-ort = { version="2.0.0-rc.14", features = ["ndarray"] }
+ort = { workspace = true }

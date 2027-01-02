@@ -1,0 +1,33 @@
+// OrbitalMosaicConfig - true color mosaics of JPSS (NOAA-20, NOAA-21) VIIRS overpasses (see odin_orbital::jpss_viirs)
+// a CONUS overpass is ~7-8 granules of ~85MB download (~2.5GB/day for both satellites) and ~2MB stored tile each
+OrbitalMosaicConfig(
+    source: JpssViirs,
+
+    bbox: None,                 // not used (granules can't be filtered by area without downloading their geolocation)
+
+    initial_delay: "20m",       // SDR granules are published ~30min (17-49min) after acquisition
+    poll_interval: "10m",
+    max_poll_duration: "3h",    // after overpass end
+    max_age: "24h",             // mosaics are removed this long after their overpass ended
+
+    min_tile_fraction: 0.25,    // publish once we have a quarter of the expected granules
+    complete_tile_fraction: 0.9,
+    quiet_polls: 2,             // polls without new granules (and complete) after which a mosaic is final
+
+    quality: 85,                // lossy WEBP quality of stored tiles
+    max_jobs: 2,                // concurrent granule imports (~0.9GB of memory each)
+    rebuild_tiles: 3,           // rebuild (and re-publish) the mosaic after this many new granules during an import
+
+    true_color: (
+        rayleigh: true,         // Rayleigh correction
+        max_sza_deg: 85.0,      // max sun zenith angle of rendered pixels
+        ozone_du: 300.0,        // total column ozone for ozone absorption correction (0: none)
+    ),
+
+    wms: (                      // only used if this is the first mosaic config (all mosaic actors share one WMS)
+        title: "ODIN orbital true color mosaics",
+        max_cache: 536870912,   // 512MB of cached GetMap images
+        max_renders: 4,
+        max_downsample: 1024.0, // mosaics have overviews up to 128x
+    ),
+)

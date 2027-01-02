@@ -132,7 +132,7 @@ fn test_aggregate() {
 
 #[test]
 fn test_hotspot_config() {
-    let path = concat!( env!("CARGO_MANIFEST_DIR"), "/configs/sentinel2_hotspots.ron");
+    let path = concat!( env!("CARGO_MANIFEST_DIR"), "/configs/sentinel-2_hotspots.ron");
     let config: odin_orbital::sentinel2_hotspots::Sentinel2HotspotConfig = ron::de::from_bytes( &std::fs::read( path).unwrap()).unwrap();
     assert!( config.bbox.is_none());
     assert_eq!( config.initial_delay.as_secs(), 2*3600 + 1800);

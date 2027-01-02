@@ -17,7 +17,8 @@
 //! Mosaics are served as layers of a WMS endpoint (`<app>/orbital/wms`). This service requires the
 //! [`crate::overpass_service::OrbitalOverpassService`] (JS module, satellites and overpasses).
 //!
-//! Websocket messages: "mosaics" (all published mosaics), "mosaicUpdate" (`{updated:[..],removed:[..]}`)
+//! Websocket messages: "mosaics" (all published mosaics of a source: `{source:..,mosaics:[..]}`), "mosaicUpdate"
+//! (`{updated:[..],removed:[..]}`)
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, any::type_name};
 use async_trait::async_trait;
@@ -27,19 +28,21 @@ use odin_server::prelude::*;
 use odin_gdal::wms_srv::WmsService;
 use crate::mosaic_actor::{ExecMosaicSnapshotAction, MosaicStore, OrbitalMosaicActorMsg};
 
-/// the mosaic actor and the WMS it adds its layers to
+/// a mosaic actor, the WMS it adds its layers to and the satellites it builds mosaics for
 #[derive(Clone)]
 pub struct OrbitalMosaic {
     pub hactor: ActorHandle<OrbitalMosaicActorMsg>,
     pub wms: Arc<WmsService>,
+    pub sat_ids: Vec<u32>,
 }
 
+/// the service for (possibly several) mosaic actors. All actors have to use the same WMS (layer names are unique)
 pub struct OrbitalMosaicService {
-    mosaic: OrbitalMosaic,
+    mosaics: Vec<OrbitalMosaic>,
 }
 
 impl OrbitalMosaicService {
-    pub fn new (mosaic: OrbitalMosaic)->Self { OrbitalMosaicService { mosaic } }
+    pub fn new (mosaics: Vec<OrbitalMosaic>)->Self { OrbitalMosaicService { mosaics } }
 }
 
 #[async_trait]
@@ -47,7 +50,7 @@ impl SpaService for OrbitalMosaicService {
 
     fn add_components (&self, spa: &mut SpaComponents) -> OdinServerResult<()>  {
         // the JS module is provided by the OrbitalOverpassService
-        let wms = self.mosaic.wms.clone();
+        let Some(wms) = self.mosaics.first().map( |m| m.wms.clone()) else { return Ok(()) };
         spa.add_route( |router, spa_server_state| {
             router.route( &format!("/{}/orbital/wms", spa_server_state.name.as_str()), get({
                 move |Query(q): Query<HashMap<String,String>>, headers: HeaderMap, uri: Uri| {
@@ -60,26 +63,29 @@ impl SpaService for OrbitalMosaicService {
     }
 
     async fn data_available (&mut self, hself: &ActorHandle<SpaServerMsg>, has_connections: bool, sender_id: &str, data_type: &str) -> OdinServerResult<bool> {
-        if data_type != type_name::<MosaicStore>() || *self.mosaic.hactor.id != sender_id { return Ok(false) }
+        if data_type != type_name::<MosaicStore>() { return Ok(false) }
+        let Some(mosaic) = self.mosaics.iter().find( |m| *m.hactor.id == sender_id) else { return Ok(false) };
 
         if has_connections {
             let action = dyn_dataref_action!(
                 let hself: ActorHandle<SpaServerMsg> = hself.clone() =>
                 |store: &MosaicStore| { send_mosaics( hself, None, store).await }
             );
-            self.mosaic.hactor.send_msg( ExecMosaicSnapshotAction(action)).await?;
+            mosaic.hactor.send_msg( ExecMosaicSnapshotAction(action)).await?;
         }
         Ok(true)
     }
 
     async fn init_connection (&mut self, hself: &ActorHandle<SpaServerMsg>, is_data_available: bool, conn: &mut WsConnection) -> OdinServerResult<()> {
         if is_data_available {
-            let action = dyn_dataref_action!{
-                let hself: ActorHandle<SpaServerMsg> = hself.clone(),
-                let remote_addr: SocketAddr = conn.remote_addr =>
-                |store: &MosaicStore| { send_mosaics( hself, Some(*remote_addr), store).await }
-            };
-            self.mosaic.hactor.send_msg( ExecMosaicSnapshotAction(action)).await?;
+            for mosaic in &self.mosaics {
+                let action = dyn_dataref_action!{
+                    let hself: ActorHandle<SpaServerMsg> = hself.clone(),
+                    let remote_addr: SocketAddr = conn.remote_addr =>
+                    |store: &MosaicStore| { send_mosaics( hself, Some(*remote_addr), store).await }
+                };
+                mosaic.hactor.send_msg( ExecMosaicSnapshotAction(action)).await?;
+            }
         }
         Ok(())
     }

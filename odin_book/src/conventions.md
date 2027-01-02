@@ -5,12 +5,13 @@ This page describes naming and structure conventions used througout the whole `o
 
 ### crate names
 
-There are two main categories of crates within `odin-rs`:
+All crates within `odin-rs` are named with a `odin_` prefix (e.g. `odin_actor`). This also applies to the two main
+categories of crates:
 
-- system- and application domain crates - those should be named with a `odin_` prefix (e.g. `odin_actor`)
-- common tools - those are not necessarily restricted to `odin-rs` and hence should be named after
-  their purpose. In most cases they contain just a single executable and hence should be named after it
-  (e.g. `mkslides` for the slide deck generator tool)
+- system- and application domain crates (e.g. `odin_actor`, `odin_orbital`)
+- common tools - those are not necessarily restricted to `odin-rs`. In most cases they contain just a single executable,
+  i.e. the crate is named after it (e.g. `odin_mkslides` for the `mkslides` slide deck generator tool). The executable
+  keeps the tool name (declared as `[[bin]] name = "mkslides"` in the crate manifest)
 
 
 ### Rust guidelines
@@ -22,6 +23,31 @@ For starters this means:
 
 - upper *CamelCase* names for types, enum variants and traits
 - lower *snake_case* names for functions and modules
+
+
+### semantic types
+
+We use Rust's "zero cost abstraction" principle to enforce semantic consistency by means of the type system wherever
+possible and appropriate (see also [Design Principles](design_principles.md)). Exported types and functions (public
+struct fields, function parameters and return values, config fields) should not use non-descriptive built-in types such
+as `f64` or `[f64;4]` for values that have units or domain semantics. Instead use
+
+- `odin_common` geo types such as `GeoPoint`, `GeoRect`, `BoundingBox`, `Latitude` and `Longitude` for geographic
+  positions and areas
+- [uom](https://docs.rs/uom/latest/uom/) quantities such as `Length`, `Velocity` or `Area` for physical values
+- `chrono::DateTime<Utc>` and `std::time::Duration` for times and time intervals
+
+These types add value- and consistency- checks (e.g. range checks of latitudes or ordered bounds) and make APIs self
+documenting, mostly without runtime cost. Built-in types are OK for module internal code, and where the type
+would carry significant runtime overhead, e.g. in per-pixel functions of raster processing that are called millions
+of times, or for raster grid coordinates in arbitrary coordinate reference systems (e.g. GDAL geo transforms or UTM
+eastings, which must not be normalized like longitudes). Keep an eye on implied copying of aggregates and collections.
+
+Serialized formats don't have to change because of this. If JSON that is exchanged with browser clients or stored in
+files uses compact representations (e.g. `[west,south,east,north]` degree arrays) use serde adapters such as
+`odin_common::geo::wsen_degrees` and `odin_common::geo::lon_lat_degrees`, or the `odin_common::uom` (de)serializers
+(e.g. `ser_length_as_meters` and `de_length_from_meters`), which also check values when they are read. Untrusted input
+(e.g. client requests) should be checked when it is parsed (e.g. `GeoRect::try_from_wsen_degrees`).
 
 
 ### function size

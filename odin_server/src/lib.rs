@@ -276,9 +276,11 @@ pub const SNAPSHOT_ROOT: &str = "snapshot";
 
 /// the snapshot dir relative `<path>/<filename>` (without extension) of a snapshot if `path` is a canonical relative
 /// directory path with max `max_path_depth` levels and `filename` is a canonical filename stem (see
-/// [`odin_common::fs::is_canonical_rel_path`]) other than the reserved [`DIR_ATTRIBUTES_STEM`], None otherwise
+/// [`odin_common::fs::is_canonical_rel_path`]) other than the reserved [`DIR_ATTRIBUTES_STEM`] that does not contain
+/// the [`SUPER_RES_TAG`] of derived images, None otherwise
 pub fn snapshot_file (path: &str, filename: &str, max_path_depth: usize)->Option<String> {
-    (fs::is_canonical_rel_path( path, max_path_depth) && fs::is_canonical_rel_path( filename, 1) && filename != DIR_ATTRIBUTES_STEM)
+    (fs::is_canonical_rel_path( path, max_path_depth) && fs::is_canonical_rel_path( filename, 1) && filename != DIR_ATTRIBUTES_STEM
+     && !filename.contains( SUPER_RES_TAG))
         .then( || format!("{path}/{filename}"))
 }
 
@@ -333,6 +335,143 @@ pub fn list_snapshot_files (dir: &Path, max_path_depth: usize, exts: &[&str])->V
     collect( dir, "", 0, max_path_depth, exts, &mut list);
     list.sort();
     list
+}
+
+//--- super resolution versions of snapshot images (see odin_image::super_res)
+
+/// the filename tag of super resolution versions of snapshot images: `<path>/<filename>__sr-<model>.<ext>` is the
+/// version of snapshot `<path>/<filename>` that was upscaled with model `<model>`. These files are not snapshots (see
+/// [`snapshot_file`]), they are removed together with their snapshot (see [`remove_super_res_files`])
+pub const SUPER_RES_TAG: &str = "__sr-";
+
+/// the snapshot dir relative file (without extension) of the super resolution version `model` of snapshot `file`
+pub fn super_res_file (file: &str, model: &str)->String { format!("{file}{SUPER_RES_TAG}{model}") }
+
+/// is `model` a valid model name of super resolution files (see [`SUPER_RES_TAG`])
+pub fn is_super_res_model_name (model: &str)->bool {
+    fs::is_canonical_rel_path( model, 1) && !model.contains("__") && !model.starts_with('_') && !model.ends_with('_')
+}
+
+/// is `file_ext` a super resolution version (`<path>/<filename>__sr-<model>.<ext>`) of a snapshot file with one of the
+/// extensions `exts`
+pub fn is_super_res_file_with_ext (file_ext: &str, max_path_depth: usize, exts: &[&str])->bool {
+    let Some((file, ext)) = file_ext.rsplit_once('.') else { return false };
+    let Some((base, model)) = file.rsplit_once( SUPER_RES_TAG) else { return false };
+    exts.contains( &ext) && is_snapshot_file( base, max_path_depth) && is_super_res_model_name( model)
+}
+
+/// remove all super resolution versions (including incomplete temporary files) of snapshot `file` below `dir`
+pub async fn remove_super_res_files (dir: &Path, file: &str)->std::io::Result<()> {
+    let Some((path, filename)) = file.rsplit_once('/') else { return Ok(()) };
+    let prefix = format!("{filename}{SUPER_RES_TAG}");
+    let mut rd = match tokio::fs::read_dir( dir.join( path)).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e)
+    };
+    while let Some(e) = rd.next_entry().await? {
+        if e.file_name().to_string_lossy().starts_with( &prefix) { tokio::fs::remove_file( e.path()).await? }
+    }
+    Ok(())
+}
+
+/// a function that creates the super resolution version of snapshot image `src` with model `name` as `dst` (blocking).
+/// `dst` must only exist once it is complete
+pub type SuperResFn = std::sync::Arc<dyn Fn(&str,&Path,&Path)->std::result::Result<(),String> + Send + Sync>;
+
+#[derive(Deserialize)]
+struct SuperResPayload { file: String, name: String }
+
+/// requests that are currently processed (output path -> lock), so that concurrent requests for the same output wait
+/// for the first one instead of computing it again
+static SUPER_RES_JOBS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf,std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new( || std::sync::Mutex::new( std::collections::HashMap::new()));
+
+/// add a POST `<route>` with `{file, name}` that returns `{url}` of the super resolution version of snapshot image
+/// `file` (`<path>/<filename>`, see [`snapshot_file`]) with model `name` (one of `names`). The image is created with
+/// `super_res` (in a blocking task) if it does not exist yet and stored next to the snapshot image as
+/// `<path>/<filename>__sr-<name>.<ext>` (with the extension of the snapshot image, see [`SUPER_RES_TAG`]). The returned
+/// url is `<url_prefix>/<path>/<filename>__sr-<name>.<ext>` (the file route of the service has to accept it, see
+/// [`is_super_res_file_with_ext`]). Snapshot images have one of the extensions `img_exts`
+pub fn add_snapshot_super_res_route (spa: &mut spa::SpaComponents, route: &str, url_prefix: &str, dir: PathBuf, max_depth: usize,
+                                     img_exts: &'static [&'static str], names: Vec<String>, super_res: SuperResFn) {
+    let (route, url_prefix) = (route.to_string(), url_prefix.to_string());
+    spa.add_route( move |router, spa_server_state| {
+        router.route( &format!("/{}/{}", spa_server_state.name.as_str(), route),
+            axum::routing::post( move |axum::Json(p): axum::Json<SuperResPayload>| async move {
+                if !is_snapshot_file( &p.file, max_depth) { return (AxStatusCode::BAD_REQUEST, "invalid snapshot".to_string()).into_response() }
+                if !names.contains( &p.name) { return (AxStatusCode::BAD_REQUEST, format!("unknown model {}", p.name)).into_response() }
+                let Some(ext) = img_exts.iter().find( |ext| dir.join( format!("{}.{ext}", p.file)).is_file()) else {
+                    return (AxStatusCode::NOT_FOUND, "unknown snapshot".to_string()).into_response()
+                };
+
+                let src = dir.join( format!("{}.{ext}", p.file));
+                let dst_file = format!("{}.{ext}", super_res_file( &p.file, &p.name));
+                let dst = dir.join( &dst_file);
+                match create_super_res( &p.name, src, dst, super_res.clone()).await {
+                    Ok(()) => axum::Json( serde_json::json!({ "url": format!("{url_prefix}/{dst_file}") })).into_response(),
+                    Err(msg) => {
+                        eprintln!("super resolution {} of {} failed: {msg}", p.name, p.file);
+                        (AxStatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
+                    }
+                }
+            }))
+    });
+}
+
+async fn create_super_res (name: &str, src: PathBuf, dst: PathBuf, super_res: SuperResFn)->std::result::Result<(),String> {
+    if dst.is_file() { return Ok(()) }
+
+    let lock = SUPER_RES_JOBS.lock().unwrap().entry( dst.clone()).or_default().clone();
+    let _guard = lock.lock().await;
+    let res = if dst.is_file() { // created by a concurrent request
+        Ok(())
+    } else {
+        let (name, dst) = (name.to_string(), dst.clone());
+        tokio::task::spawn_blocking( move || super_res( &name, &src, &dst)).await.unwrap_or_else( |e| Err( e.to_string()))
+    };
+    SUPER_RES_JOBS.lock().unwrap().remove( &dst);
+    res
+}
+
+//--- cuts (sub-images) of snapshot images
+
+/// is `suffix` a valid filename suffix of snapshot cuts: one or more `__<group>` filename groups (see the ODIN filename
+/// conventions) with `[A-Za-z0-9-]` words that are separated by single '_' (e.g. "__2" or "__smoke_1")
+pub fn is_cut_suffix (suffix: &str)->bool {
+    let Some(groups) = suffix.strip_prefix("__") else { return false };
+    !groups.is_empty() && groups.split("__").all( |g| {
+        !g.is_empty() && g.split('_').all( |w| !w.is_empty() && w.chars().all( |c| c.is_ascii_alphanumeric() || c == '-'))
+    })
+}
+
+/// the snapshot file (`<path>/<filename><suffix>`) of the cut `suffix` of snapshot `file` if `suffix` is valid (see
+/// [`is_cut_suffix`]) and the result is a valid snapshot file (see [`snapshot_file`]), None otherwise
+pub fn cut_snapshot_file (file: &str, suffix: &str, max_path_depth: usize)->Option<String> {
+    if !is_cut_suffix( suffix) || !is_snapshot_file( file, max_path_depth) { return None }
+    let cut = format!("{file}{suffix}");
+    is_snapshot_file( &cut, max_path_depth).then_some( cut)
+}
+
+/// POST payload to store the cut (sub-image) `rect` (pixels of the original image) of snapshot `file` as new snapshot
+/// `<file><suffix>` (see [`cut_snapshot_file`]). `rects` (relative to the original image) and `attributes` are the
+/// annotation of the original, which is transferred to the cut (see [`store_cut_annotation`])
+#[derive(Deserialize,Debug)]
+pub struct SnapshotCutPayload {
+    pub file: String,
+    pub suffix: String,
+    pub rect: label::ImageRect,
+    #[serde(default)] pub rects: Option<Vec<label::LabelRect>>,
+    #[serde(default)] pub attributes: Option<String>,
+}
+
+/// store the annotation of a cut `cut` of an image with `src_width` x `src_height` pixels as annotation of the cut image
+/// `img_path`: label rectangles of the original image that are (mostly) within the cut are clipped and converted to
+/// relative coordinates of the cut (see [`label::cut_label_rects`]), attributes are copied
+pub async fn store_cut_annotation (img_path: &Path, rects: Option<&[label::LabelRect]>, attributes: Option<&str>,
+                                   src_width: u32, src_height: u32, cut: &label::ImageRect)->std::io::Result<(bool,bool)> {
+    let rects = rects.map( |rects| label::cut_label_rects( rects, src_width, src_height, cut, label::MIN_CUT_LABEL_FRACTION));
+    label::store_annotation( img_path, rects.as_deref(), attributes).await
 }
 
 /// the reserved filename stem of directory attribute files (`<dir>/_dir.yaml`, e.g. to describe the event of a dataset

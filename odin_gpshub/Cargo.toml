@@ -1,0 +1,23 @@
+[package]
+name = "odin_gpshub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+
+# the executable keeps the tool name
+[[bin]]
+name = "gpshub"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+lazy_static = { workspace = true }
+socket2 = { version = "0.5.9", features = ["all"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+odin_common = { workspace = true }

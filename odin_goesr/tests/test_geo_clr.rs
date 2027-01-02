@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-//! tests for GeoColor geometry, file name parsing, scan grouping and pixel computation (no data files required)
+//! tests for GeoColor projection, file name parsing, scan grouping and pixel computation (no data files required)
 
 use std::path::PathBuf;
 use chrono::{TimeZone, Utc};
@@ -37,51 +37,6 @@ fn test_projection_roundtrip () {
     // PUG L2+ vol 5 example: x = -0.024052, y = 0.095340 (GOES-16 at -75°) is 33.846162°N, 84.690932°W
     let (lat, lon) = proj.lat_lon_from_instrument_angles( -0.024052, 0.095340).unwrap();
     assert!( (lat - 33.846162).abs() < 1e-3 && (lon + 84.690932).abs() < 1e-3, "{lat},{lon}");
-}
-
-#[test]
-fn test_view_geometry () {
-    let proj = goes_east();
-    let v = sat_enu( &proj.sat_ecef(), 0.0, -75.0);
-    assert!( (v[2] - 1.0).abs() < 1e-9); // sub-satellite point: satellite at zenith
-
-    let v = sat_enu( &proj.sat_ecef(), 37.0, -122.0); // California: satellite to the south east
-    assert!( v[0] > 0.0 && v[1] < 0.0 && v[2] > 0.0);
-    let vza = v[2].acos().to_degrees();
-    assert!( vza > 55.0 && vza < 65.0, "{vza}");
-
-    // equinox, local solar noon at the equator: sun at zenith (within declination and equation of time errors)
-    let sun = SunPosition::new( Utc.with_ymd_and_hms( 2026, 3, 20, 12, 7, 0).unwrap());
-    let s = sun.enu( 0.0, 0.0);
-    assert!( s[2].acos().to_degrees() < 1.0, "{s:?}");
-
-    // June solstice noon at 23.44N: sun at zenith
-    let sun = SunPosition::new( Utc.with_ymd_and_hms( 2026, 6, 21, 12, 2, 0).unwrap());
-    assert!( sun.enu( 23.44, 0.0)[2].acos().to_degrees() < 1.0);
-    let s = sun.enu( 23.44, -90.0); // 6:00 local solar time: sun in the north east, sin(elevation) = sin²(23.44°)
-    let sin2 = 23.44f64.to_radians().sin().powi(2);
-    assert!( (s[2] - sin2).abs() < 0.01 && s[0] > 0.8 && s[1] > 0.0, "{s:?}");
-}
-
-#[test]
-fn test_rayleigh () {
-    let (tb, tr, tn) = (rayleigh_optical_depth( 0.47), rayleigh_optical_depth( 0.64), rayleigh_optical_depth( 0.865));
-    println!("tau: {tb:.4} {tr:.4} {tn:.4}");
-    assert!( (tb - 0.185).abs() < 0.005 && (tr - 0.0525).abs() < 0.002 && (tn - 0.0155).abs() < 0.001);
-
-    // no atmosphere is the identity
-    assert!( (rayleigh_correct( 0.3, 0.0, 0.7, 0.8, -0.5, 1.0) - 0.3).abs() < 1e-12);
-
-    // a black surface only sees path reflectance, i.e. the corrected TOA path reflectance is ~0
-    let (mu_s, mu_v, cos_t) = (0.6f64, 0.8f64, -0.3f64);
-    let rho_r = 0.75 * (1.0 + cos_t*cos_t) / (4.0 * (mu_s + mu_v)) * (1.0 - (-tb * (1.0/mu_s + 1.0/mu_v)).exp());
-    assert!( rayleigh_correct( rho_r, tb, mu_s, mu_v, cos_t, 1.0).abs() < 1e-12);
-
-    // correction increases with path length and decreases for high clouds
-    let c1 = rayleigh_correct( 0.2, tb, 0.9, 0.9, -0.8, 1.0);
-    let c2 = rayleigh_correct( 0.2, tb, 0.3, 0.5, -0.8, 1.0);
-    let c3 = rayleigh_correct( 0.2, tb, 0.3, 0.5, -0.8, 0.3);
-    assert!( c2 < c1 && c1 < 0.2 && c3 > c2);
 }
 
 #[test]
@@ -197,36 +152,4 @@ fn test_cached_geoclr_store () {
                 vec!["geoclr__mosaic__2026-11-20-203618z", "geoclr__mosaic__2026-11-20-204118z", "geoclr__mosaic__2026-11-20-204618z"]);
     assert_eq!( std::fs::read_dir( &dir).unwrap().count(), 3); // dropped, tmp and unknown files are removed
     std::fs::remove_dir_all( &dir).unwrap();
-}
-
-/// round trip of the interleaved RGBA strip writer (dataset level RasterIO with a version dependent GDAL byte type)
-#[test]
-fn test_write_geotiff_strips () {
-    let tmp = odin_build::TestDir::new( "geoclr_strips");
-    let path = tmp.join( "rgba.tif");
-
-    let (width, height) = (300, STRIP_ROWS + 88); // two strips, the second one partial
-    let target = GeoClrTarget {
-        width, height,
-        geo_transform: [-120.0, 0.01, 0.0, 40.0, 0.0, -0.01],
-        crs: odin_gdal::Crs::WGS84
-    };
-    let px = |x: usize, y: usize| -> [u8;4] { [(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255] };
-
-    write_geotiff_strips( &path, &target, "DEFLATE", 90, |y, row| {
-        for x in 0..width { row[x*4..x*4+4].copy_from_slice( &px(x, y)) }
-    }).unwrap();
-
-    let raster = odin_gdal::read_raster::<u8>( &path, &[]).unwrap();
-    assert_eq!( (raster.grid.width, raster.grid.height), (width, height));
-    assert_eq!( raster.grid.crs, Some(odin_gdal::Crs::WGS84));
-    assert_eq!( raster.n_bands(), 4);
-    for b in 0..4 {
-        let data = &raster.bands[b];
-        for (x, y) in [(0, 0), (299, 0), (17, 511), (17, 512), (250, height-1)] {
-            assert_eq!( data[y * width + x], px(x, y)[b], "band {} at {x},{y}", b+1);
-        }
-    }
-    let info = odin_gdal::read_raster_info( &path).unwrap();
-    assert_eq!( info.band_info[0].n_overviews, 6); // explicit levels 2..64
 }
